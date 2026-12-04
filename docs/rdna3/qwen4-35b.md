@@ -6,8 +6,9 @@ smaller size: 40 layers (30 GatedDeltaNet, 10 sparse attention), 256 experts per
 residual streams, the n-gram embedding tables read from disk, an MTP draft head and a vision tower. The checkpoint is
 47 GB on disk. The same `ft serve`, the same profiles and the same options serve it; nothing is tuned for it yet.
 
-Everything on this page was measured on the RX 7900 XTX + RX 7900 XT pair with the `xtx-xt-4x262k` profile (K/V in
-host RAM, MTP head on). One-card profiles, `xtx-xt-1m`, `--hybrid` and `--low-ram` have not been run with this model.
+Everything on this page was measured on an RX 7900 XTX + RX 7900 XT machine, MTP head on, with the profiles as shipped:
+`xtx-xt-4x262k` (K/V in host RAM), `xtx-xt`, `xtx` and `xt`. `xtx-xt-1m`, `--hybrid` and `--low-ram` have not been run
+with this model.
 
 ## Running it
 
@@ -16,6 +17,7 @@ rdna3/download.sh qwen4-35b                                             # 47 GB 
 rdna3/serve.sh --check --model ~/models/Qwen4-35B-A3B-NVFP4             # what fits in your RAM
 rdna3/serve.sh xtx-xt-4x262k --model ~/models/Qwen4-35B-A3B-NVFP4       # four conversations of 262,144 tokens
 rdna3/serve.sh xtx-xt-4x262k --model ~/models/Qwen4-35B-A3B-NVFP4 --vision   # the same, with image input
+rdna3/serve.sh xtx --model ~/models/Qwen4-35B-A3B-NVFP4                 # one card (or xt), 131,072 tokens
 ```
 
 The API reports the model as `qwen4-35b-a3b` (`--served-name` changes it). Tool calls and thinking use the parsers of
@@ -42,6 +44,31 @@ were still being read or answered. No error in the server's log.
 
 Decode is greedy unless said; the same prompt gives the same text from one run to the next.
 
+## Depth sweep, two cards and one
+
+One conversation grown to the profile's maximum context, as in [benchmarks.md](benchmarks.md#how-the-numbers-are-taken)
+(`rdna3/bench/depth_sweep.py`, median of two passes, on a second server once the kernels are compiled): TG is greedy
+decode over 256 tokens, PP the speed of reading the new block, the turn the time to the first token of a following
+~1k-token turn.
+
+| Depth | `xtx-xt` TG | PP new | turn | `xtx` TG | PP new | turn | `xt` TG | PP new | turn |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 8.8k | 175.3 | 6821 | 0.22 s | 148.8 | 4859 | 0.27 s | 130.8 | 4359 | 0.32 s |
+| 16.0k | 186.9 | 6457 | 0.22 s | 150.1 | 5124 | 0.26 s | 133.1 | 4611 | 0.31 s |
+| 25.0k | 189.5 | 6567 | 0.21 s | 149.9 | 5215 | 0.27 s | 132.4 | 4712 | 0.32 s |
+| 40.0k | 170.7 | 6873 | 0.23 s | 149.8 | 5112 | 0.27 s | 132.6 | 4564 | 0.32 s |
+| 59.9k | 193.2 | 6680 | 0.23 s | 155.4 | 5001 | 0.27 s | 137.8 | 4483 | 0.32 s |
+| 86.9k | 196.5 | 6588 | 0.24 s | 156.3 | 4902 | 0.28 s | 138.6 | 4381 | 0.34 s |
+| 122.9k / 123.9k | 193.3 | 6563 | 0.23 s | 155.5 | 4819 | 0.28 s | 137.4 | 4323 | 0.34 s |
+| 164.8k | 187.5 | 6487 | 0.24 s | | | | | | |
+| 206.8k | 193.2 | 6299 | 0.25 s | | | | | | |
+| 259.8k | 193.1 | 6096 | 0.25 s | | | | | | |
+
+TG and PP in tok/s. Decode does not slow down with depth on any of the three. On the same servers,
+`rdna3/bench/quick_bench.py` (three runs each: 512 tokens on a short prompt, a cold 8.35k-token read, an agent turn)
+gave 140-149 tok/s, 1.25-1.29 s and 0.22-0.23 s on `xtx-xt`; 119-131 tok/s, 1.75-1.77 s and 0.27-0.29 s on `xtx`;
+112-114 tok/s, 1.93-1.96 s and 0.32-0.34 s on `xt`. No error in the servers' logs.
+
 ## Memory
 
 | | VRAM, XTX (24 GiB) | VRAM, XT (20 GiB) | RAM locked |
@@ -50,8 +77,14 @@ Decode is greedy unless said; the same prompt gives the same text from one run t
 | after the start, with `--vision` | 15.8 GiB | 12.4 GiB | 49.1 GiB |
 | after four 223k-240k conversations, with `--vision` | 17.0 GiB | 13.7 GiB | 49.5 GiB |
 | after the start, `xtx-xt` (K/V in VRAM) | 20.2 GiB | 17.0 GiB | 32.3 GiB |
+| after a depth sweep to 260k, `xtx-xt` | 21.7 GiB | 18.6 GiB | 32.6 GiB |
+| after the start, `xtx` | 20.6 GiB | | 25.6 GiB |
+| after a depth sweep to 124k, `xtx` | 21.8 GiB | | 25.7 GiB |
+| after the start, `xt` | | 16.8 GiB | 25.6 GiB |
+| after a depth sweep to 124k, `xt` | | 18.0 GiB | 25.8 GiB |
 
-Every expert of the model stays in VRAM (the expert cache holds all 10,240 of them), so a decode step waits for none.
+On two cards every expert of the model stays in VRAM (the expert cache holds all 10,240 of them), so a decode step
+waits for none.
 The K/V of this model takes 11,267 bytes per token and card: a 262,144-token conversation costs 5.5 GiB of RAM with
 the K/V in host RAM, and `rdna3/serve.sh --check --model DIR` computes what your machine holds from these figures.
 With `xtx-xt-4x262k` the XTX keeps about 7 GiB free for a desktop.

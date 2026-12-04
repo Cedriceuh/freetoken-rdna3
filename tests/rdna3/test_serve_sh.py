@@ -385,6 +385,8 @@ def test_qwen4_35b_checkpoint_has_its_own_ram_figures(machine, tmp_path):
     assert "Qwen4-35B-A3B NVFP4 checkpoint" in out and "untested here" not in out, out
     assert "Qwen4-35B-A3B NVFP4, xtx-xt (K/V in VRAM): locks ~32 GiB" in out, out
     assert "K/V in RAM: 4 conversations of 262k at once, ~47 GiB" in out, out
+    out = machine(["--check", "--model", str(model)], cards=("xtx",))
+    assert "Qwen4-35B-A3B NVFP4, xtx (K/V in VRAM): locks ~26 GiB" in out, out
     out = machine(["xtx-xt-4x262k", "--model", str(model), "--dry-run"], image_id="sha256:" + "1" * 64)
     assert "--served-model-name qwen4-35b-a3b " in out and "more than this" not in out, out
     out = machine(["xtx-xt-4x262k", "--model", str(model), "--served-name", "mine", "--dry-run"], image_id="sha256:" + "1" * 64)

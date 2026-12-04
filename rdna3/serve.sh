@@ -121,8 +121,9 @@ ckpt_label() { case "$1" in nvfp4) echo NVFP4 ;; nvfp4-35b) echo "Qwen4-35B-A3B 
 # card 7 of 110 MiB, 0.8 GiB), which --low-ram leaves in VRAM. Within 2 GiB of the four measured layouts with the K/V
 # in RAM (EXL3 3.05 bpw 4 x 262k and 1M, NVFP4 3 and 4 x 262k). One 262k conversation takes 262,500 tokens of pool
 # (the decode's spare page included): 6.9 GiB on two cards.
-# Qwen4-35B-A3B NVFP4 (nvfp4-35b), measured on two cards only: 30.5 GiB locked with a 262,528-token K/V pool in RAM,
-# 47.0 with 1,050,048, 32.3 on xtx-xt with the K/V in VRAM. Its K/V takes 11,267 bytes per token and card, its RAM
+# Qwen4-35B-A3B NVFP4 (nvfp4-35b): on two cards 30.5 GiB locked with a 262,528-token K/V pool in RAM, 47.0 with
+# 1,050,048, 32.3 on xtx-xt with the K/V in VRAM; on one card 25.6 (xtx and xt, the whole of it: its split between
+# the experts, the tier and the states was not measured, nor --low-ram). Its K/V takes 11,267 bytes per token and card, its RAM
 # tier 7.3 GiB and its GatedDeltaNet states 1.2 GiB, which leaves 23.8 GiB for the experts and the processes in the
 # three layouts.
 RAM_GDN_HOST=2.2
@@ -132,7 +133,7 @@ ram_tier_two() { case "$1" in nvfp4-35b) echo 7.3 ;; *) echo 9.5 ;; esac; }     
 ram_gdn_two() { case "$1" in nvfp4-35b) echo 1.2 ;; *) echo "$RAM_GDN_HOST" ;; esac; }
 ram_core() {
   case "$1:$2" in
-    2:nvfp4-35b) echo 23.8 ;;
+    2:nvfp4-35b) echo 23.8 ;; 1:nvfp4-35b) echo 19.8 ;;
     2:nvfp4) echo 73.7 ;; 2:exl3-3.05) echo 51.7 ;; 2:exl3-4.05) echo 66.7 ;;
     1:nvfp4) echo 69.2 ;; 1:exl3-3.05) echo 47.2 ;; 1:exl3-4.05) echo 62.2 ;;
   esac
