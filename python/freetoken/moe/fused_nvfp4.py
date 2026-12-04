@@ -280,7 +280,8 @@ def fused_experts_nvfp4(
     tw = topk_weights.reshape(-1).contiguous()
     num_valid = topk_ids.numel()
 
-    ic1 = torch.empty((M, top_k, two_i), device=dev, dtype=dt)
+    cache = torch.empty(M * top_k * max(two_i, H), device=dev, dtype=dt)
+    ic1 = cache[: M * top_k * two_i].view(M, top_k, two_i)
     for align, cfg in parts_up:
         nvfp4_moe.prefill_gemm(
             hidden_states, gate_up_packed, gate_up_scale, gate_up_global, ic1,
@@ -289,7 +290,8 @@ def fused_experts_nvfp4(
         )
     ic2 = torch.empty((M * top_k, inter), device=dev, dtype=dt)
     gated_act_and_mul(activation, ic1.view(-1, two_i), ic2, alpha=act_alpha, limit=act_limit)
-    ic3 = torch.empty((M, top_k, H), device=dev, dtype=dt)
+    # the gate_up output is dead after the activation, so the down output reuses its storage
+    ic3 = cache[: M * top_k * H].view(M, top_k, H)
     for align, cfg in parts_down:
         nvfp4_moe.prefill_gemm(
             ic2, down_packed, down_scale, down_global, ic3,

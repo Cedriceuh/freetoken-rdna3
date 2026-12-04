@@ -352,6 +352,7 @@ def _ensure_experts_hybrid_kernel(
     # ---- Phase 1: active + missing over experts ----
     off_e = tl.arange(0, BLOCK_E)
     e_mask = off_e < num_experts
+    # no tl.histogram here (upstream's form): Triton 3.8's AMD range analysis folds comparisons on its counts to false
     active = tl.zeros((BLOCK_E,), dtype=tl.int32)
     for k0 in tl.static_range(0, BLOCK_K, 16):
         kk = k0 + tl.arange(0, 16)
@@ -388,19 +389,19 @@ def _ensure_experts_hybrid_kernel(
     tl.store(num_indices_ptr, num_fetch.to(tl.int64))
     tl.store(usage_ptr + slot, step, mask=is_hit)
 
-    # Fetch-selection priority: encode (recency desc, id asc) into one strictly-ordered
-    # score so argmax has no ties (rec deltas are multiples of num_experts; the id term
-    # spans only [0, num_experts), so it can only break exact-recency ties).
-    if BY_RECENCY:
-        rec = tl.load(expert_recency_ptr + base + off_e, mask=e_mask, other=-1).to(tl.int64)
-        score = tl.where(
-            is_missing, rec * num_experts + (num_experts - 1 - off_e), -1152921504606846976
-        ).to(tl.int64)
-    else:
-        missing_rank = tl.cumsum(is_missing.to(tl.int32)) - 1
-
     # ---- Phase 2: evict victims by argmin(usage), only for the capped fetches ----
     if num_fetch > 0:
+        # Fetch-selection priority: encode (recency desc, id asc) into one strictly-ordered
+        # score so argmax has no ties (rec deltas are multiples of num_experts; the id term
+        # spans only [0, num_experts), so it can only break exact-recency ties). Only the
+        # fetch path reads it, so a nofetch step skips the 256-wide recency load.
+        if BY_RECENCY:
+            rec = tl.load(expert_recency_ptr + base + off_e, mask=e_mask, other=-1).to(tl.int64)
+            score = tl.where(
+                is_missing, rec * num_experts + (num_experts - 1 - off_e), -1152921504606846976
+            ).to(tl.int64)
+        else:
+            missing_rank = tl.cumsum(is_missing.to(tl.int32)) - 1
         off_k = tl.arange(0, CHUNK)
         tl.debug_barrier()  # the scan below must see the hit stamps
         if SMALL:

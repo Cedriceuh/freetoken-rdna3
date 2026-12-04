@@ -2,7 +2,7 @@
 
 SiTU-GLU activates **both** halves -- ``beta*tanh(gate/beta)*sigmoid(gate)`` times
 ``linear_beta*tanh(up/linear_beta)`` -- unlike the swiglu forms, where ``up`` is a plain multiplier, so it needed its
-own ``ActKind`` (``ACT_SITU``, id 5) and two runtime scalars. This pins the arithmetic against a torch reference on a
+own ``ActKind`` (``ACT_SITU``, id 6) and two runtime scalars. This pins the arithmetic against a torch reference on a
 small bf16 bank (no GPU, no checkpoint) and checks that the compiled extension advertises the id -- the same gate
 ``test_swiglu_clamp.py`` uses, so a stale ``.so`` cannot pass by computing the wrong activation silently.
 """

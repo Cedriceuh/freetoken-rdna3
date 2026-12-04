@@ -129,12 +129,15 @@ def test_offload_moe_layer_prefill_forward_uses_single_layer_cache_view(monkeypa
     assert calls["topk_ids"].tolist() == [[2, 1]]
 
 
-def test_offload_moe_layer_prefill_overlap_prefetches_layers_into_two_buffers(monkeypatch):
+# a looped model runs layers 1-2 twice: each call stages the next call's layer, not the next layer id
+@pytest.mark.parametrize("order", [None, (0, 1, 2, 1, 2, 3)])
+def test_offload_moe_layer_prefill_overlap_prefetches_layers_into_two_buffers(monkeypatch, order):
     from freetoken.moe.offload_cache import OffloadMoeCache
 
     _init_tp()
-    num_layers = 3
+    num_layers = 4
     num_experts = 4
+    calls = order or tuple(range(num_layers))
     layers = [_bf16_offload_layer(layer_id, num_experts, 2, 8, 16) for layer_id in range(num_layers)]
     cache = OffloadMoeCache(
         num_layers=num_layers,
@@ -142,6 +145,7 @@ def test_offload_moe_layer_prefill_overlap_prefetches_layers_into_two_buffers(mo
         cache_size=8,
         device=torch.device("cpu"),
         prefill_overlap=True,
+        layer_order=order,
     )
     gate_up_source = list(torch.arange(num_layers * num_experts * 32 * 8, dtype=torch.float32).reshape(
         num_layers * num_experts, 32, 8
@@ -192,6 +196,7 @@ def test_offload_moe_layer_prefill_overlap_prefetches_layers_into_two_buffers(mo
                 "w2": w2.clone(),
                 "topk_weights": got_topk_weights,
                 "topk_ids": got_topk_ids.clone(),
+                "staged": list(cache._prefill_buffer_layer),
             }
         )
         return hidden_states + layer_id
@@ -199,20 +204,24 @@ def test_offload_moe_layer_prefill_overlap_prefetches_layers_into_two_buffers(mo
     monkeypatch.setattr("freetoken.moe.fused.fused_experts_impl", fake_fused)
 
     out = hidden_states
-    for layer in layers:
-        out = layer.prefill_forward(out, router_logits)
+    for _ in range(2):  # a second forward restarts the order
+        fused_calls.clear()
+        out = hidden_states
+        for layer_id in calls:
+            out = layers[layer_id].prefill_forward(out, router_logits)
 
-    assert torch.allclose(out, hidden_states + 3)
-    for layer_id in range(num_layers):
-        assert fused_calls[layer_id]["topk_weights"] is topk_weights
-        assert fused_calls[layer_id]["topk_ids"].tolist() == [[2, 1]]
-        assert torch.equal(fused_calls[layer_id]["w1"], gate_up_source[layer_id])
-        assert torch.equal(fused_calls[layer_id]["w2"], down_source[layer_id])
-
-    assert fused_calls[0]["w1_ptr"] == fused_calls[2]["w1_ptr"]
-    assert fused_calls[0]["w2_ptr"] == fused_calls[2]["w2_ptr"]
-    assert fused_calls[0]["w1_ptr"] != fused_calls[1]["w1_ptr"]
-    assert fused_calls[0]["w2_ptr"] != fused_calls[1]["w2_ptr"]
+        assert torch.allclose(out, hidden_states + sum(range(len(calls))))
+        for step, layer_id in enumerate(calls):
+            assert fused_calls[step]["topk_weights"] is topk_weights
+            assert fused_calls[step]["topk_ids"].tolist() == [[2, 1]]
+            assert torch.equal(fused_calls[step]["w1"], gate_up_source[layer_id])
+            assert torch.equal(fused_calls[step]["w2"], down_source[layer_id])
+        for step in range(len(calls) - 1):
+            assert fused_calls[step]["staged"][(step + 1) % 2] == calls[step + 1]  # staged while this call computes
+            assert fused_calls[step]["w1_ptr"] != fused_calls[step + 1]["w1_ptr"]
+            assert fused_calls[step]["w2_ptr"] != fused_calls[step + 1]["w2_ptr"]
+        assert fused_calls[0]["w1_ptr"] == fused_calls[2]["w1_ptr"]
+        assert fused_calls[0]["w2_ptr"] == fused_calls[2]["w2_ptr"]
     prefill_gate_up_buffer, prefill_down_buffer = cache.stage_views(0, 0)
     assert prefill_gate_up_buffer.data_ptr() == cache.bank_caches["gate_up"].data_ptr()
     assert prefill_down_buffer.data_ptr() == cache.bank_caches["down"].data_ptr()
@@ -847,7 +856,7 @@ def test_slot_pools_keep_each_layer_in_its_own_slots(target):
     assert [v[0].shape[0] for v in map(cache.pool_bank_views, range(L))] == [8, 8, 24]
 
 
-def _hybrid_ensure_reference(st, layer, ids, weights, num_experts, pool, frac, mode, kernel_fetch):
+def _hybrid_ensure_reference(st, layer, ids, weights, num_experts, pool, frac, mode, kernel_fetch, by_recency=True, fetch_cap=None):
     """One hybrid ensure call on CPU copies of the cache state, written from the LRU contract."""
     base, size = pool
     step = int(st["step"]) + 1
@@ -858,22 +867,27 @@ def _hybrid_ensure_reference(st, layer, ids, weights, num_experts, pool, frac, m
     missing = [e for e in active if slot_for_id[layer, e] < 0]
     m, fq = len(missing), min(1 << 16, max(0, round(frac * (1 << 16))))
     lo, room = (m * fq) >> 16, size - len(hits)
+    cap = num_experts if fetch_cap is None else fetch_cap
     if mode == "min-wait":
         cost_lo = max(lo * ((1 << 16) - fq), (m - lo) * fq)
         cost_hi = max((lo + 1) * ((1 << 16) - fq), (m - lo - 1) * fq)
-        num_fetch = min(m, lo if cost_lo <= cost_hi else lo + 1, room)
+        num_fetch = min(m, lo if cost_lo <= cost_hi else lo + 1, room, cap)
     elif mode == "prefer-fetch":
-        num_fetch = min(m, (m * fq + 0xFFFF) >> 16, room)
+        num_fetch = min(m, (m * fq + 0xFFFF) >> 16, room, cap)
     else:
-        allowed = {min(m, lo, room)} if (m * fq) & 0xFFFF == 0 else {min(m, lo, room), min(m, lo + 1, room)}
+        allowed = {min(m, lo, room, cap)} if (m * fq) & 0xFFFF == 0 else {min(m, lo, room, cap), min(m, lo + 1, room, cap)}
         assert kernel_fetch in allowed
         num_fetch = kernel_fetch
     taken = torch.zeros(size, dtype=torch.bool)
     for e in hits:
         p_usage[slot_for_id[layer, e]] = step
         taken[slot_for_id[layer, e]] = True
+    if by_recency:
+        ordered = sorted(missing, key=lambda e: (-int(recency[layer, e]), e))
+    else:
+        ordered = sorted(missing)
     plan = []
-    for e in sorted(missing, key=lambda e: (-int(recency[layer, e]), e))[:num_fetch]:
+    for e in ordered[:num_fetch]:
         victim = int(torch.argmin(p_usage.masked_fill(taken, torch.iinfo(torch.int64).max)))  # first minimum
         old = int(p_ids[victim])
         if old >= 0:
@@ -883,7 +897,8 @@ def _hybrid_ensure_reference(st, layer, ids, weights, num_experts, pool, frac, m
         p_usage[victim] = step
         taken[victim] = True
         plan.append((victim, e))
-    recency[layer, active] = step
+    if by_recency:
+        recency[layer, active] = step
     st["step"] = torch.tensor(step)
     slots = slot_for_id[layer, ids.long()]
     on_gpu = slots >= 0
@@ -937,6 +952,54 @@ def test_hybrid_ensure_matches_lru_reference(monkeypatch, layout, clamp, mode):
             for name in names:
                 assert torch.equal(getattr(cache, name).cpu(), st[name]), name
         assert bool((cache.id_of_slot >= 0).all())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("rows,top_k,E", [(16, 8, 256), (4, 8, 256), (13, 5, 192)])
+@pytest.mark.parametrize("by_recency", [True, False])
+@pytest.mark.parametrize("fetch_cap", [None, 0, 3])
+@pytest.mark.parametrize("clamp", [False, True])
+def test_hybrid_ensure_matches_lru_reference_wide_batch(monkeypatch, rows, top_k, E, by_recency, fetch_cap, clamp):
+    """The MTP/wide-batch shapes, lowest-id policy and the fetch-cap edges, against the same CPU contract."""
+    from freetoken.moe import offload_kernels
+    from freetoken.moe.offload_cache import OffloadMoeCache
+
+    _init_tp()
+    monkeypatch.setattr(offload_kernels, "_HYBRID_FETCH_ROUND", offload_kernels._HYBRID_FETCH_ROUNDING["prefer-fetch"])
+    monkeypatch.setattr(offload_kernels, "_HYBRID_FETCH_BY_RECENCY", by_recency)
+    torch.manual_seed(0)
+    L, size, frac = 40, 5120, 0.413
+    cache = OffloadMoeCache(
+        num_layers=L, num_experts=E, cache_size=size, device=torch.device("cuda"),
+        decode_target="hybrid", hybrid_max_fetch=1,
+    )
+    popularity = 1.0 / torch.arange(1, E + 1, dtype=torch.float64) ** 0.6
+    names = ["slot_for_id", "id_of_slot", "usage", "step", "expert_recency"]
+
+    # 16 calls exercise a cold cache, several layers sharing the pool and repeated hits/fetches.
+    for call in range(16):
+        layer = call % L
+        ids = torch.stack([torch.multinomial(popularity, top_k) for _ in range(rows)]).to(torch.int32).view(-1)
+        ids[-1] = ids[0]  # a duplicate route must not be rewritten twice or counted twice
+        weights = torch.rand(ids.numel())
+        st = {n: getattr(cache, n).cpu().clone() for n in names}
+        routes = offload_kernels.ensure_experts_hybrid(
+            cache, layer, ids.cuda(), weights.cuda(), 1, frac, clamp=clamp, fetch_cap=fetch_cap
+        )
+        n = int(cache.num_indices)
+        p = cache.pool_of_layer[layer]
+        st, plan, slots, cpu_ids, gpu_w, m, active = _hybrid_ensure_reference(
+            st, layer, ids, weights, E, (cache.pool_bases[p], cache.pool_sizes[p]), frac,
+            "prefer-fetch", n, by_recency=by_recency, fetch_cap=fetch_cap,
+        )
+        assert int(cache.num_missing_full) == m and n == len(plan)
+        assert cache.evict_slots[:n].cpu().tolist() == [v for v, _ in plan]
+        assert cache.src_indices[:n].cpu().tolist() == [e for _, e in plan]
+        assert torch.equal(routes.gpu_slots.cpu(), slots.clamp(min=0) if clamp else slots)
+        assert torch.equal(routes.cpu_ids.cpu(), cpu_ids) and torch.equal(routes.gpu_w.cpu(), gpu_w)
+        assert cache.active_mask.cpu().nonzero().flatten().tolist() == active
+        for name in names:
+            assert torch.equal(getattr(cache, name).cpu(), st[name]), name
 
 
 def _make_split_cache(num_layers=2, locked=(1,), prefill_overlap=False, device="cpu"):

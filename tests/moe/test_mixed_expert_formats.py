@@ -1,7 +1,7 @@
-"""Experts of several formats in one model: bf16 layers next to NVFP4 layers.
+"""Experts of several formats in one model: bf16 and MXFP8 layers next to NVFP4 layers.
 
 A checkpoint may leave some MoE layers unquantized (Muse Spark keeps its first and last layer's
-experts bf16). Each format fills its own layers' banks, the banks merge over the union of roles with
+experts bf16) or store them in another format (Inkling-2 keeps its last layers' experts MXFP8). Each format fills its own layers' banks, the banks merge over the union of roles with
 zero-byte placeholders, the slot cache keeps one pool per format, the FTW stores each layer's own
 banks, and the CPU executor computes each layer in its format.
 """
@@ -18,8 +18,10 @@ from freetoken.distributed import set_tp_info, try_get_tp_info
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 
 E, H, I, TOPK = 8, 256, 128, 2
-FORMATS = ["bf16", "nvfp4", "nvfp4", "nvfp4", "bf16"]
+FORMATS = ["bf16", "nvfp4", "nvfp4", "nvfp4", "bf16", "mxfp8"]
 L = len(FORMATS)
+# (alpha, limit) per expert activation; softcap_swiglu's caps are ones the test inputs reach
+ACTS = {"silu": (1.0, None), "softcap_swiglu": (1.5, 6.0)}
 
 _E2M1 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0])
 
@@ -29,17 +31,22 @@ def _init_tp():
         set_tp_info(rank=0, size=1)
 
 
-def _layer(layer_id: int, fmt: str):
+def _layer(layer_id: int, fmt: str, act: str = "silu"):
     from freetoken.layers.moe import OffloadMoELayer
     from freetoken.layers.quantization import NoQuantConfig, QuantBackend, QuantConfig, set_quant_backend
 
     _init_tp()
     if fmt == "bf16":
         quant = NoQuantConfig()
+    elif fmt == "mxfp8":
+        quant = QuantConfig.from_hf({"quantization_config": {"quant_method": "modelopt", "quant_algo": "MXFP8", "ignore": ["lm_head"]}})
     else:
         set_quant_backend(QuantBackend.parse("moe.nvfp4=triton"))
         quant = QuantConfig.from_hf({"quantization_config": {"quant_method": "modelopt", "quant_algo": "NVFP4", "ignore": ["lm_head"]}})
-    return OffloadMoELayer(layer_id, E, TOPK, H, I, quant_config=quant, prefix=f"model.layers.{layer_id}.mlp.experts")
+    alpha, limit = ACTS[act]
+    return OffloadMoELayer(
+        layer_id, E, TOPK, H, I, activation=act, alpha=alpha, limit=limit, quant_config=quant, prefix=f"model.layers.{layer_id}.mlp.experts"
+    )
 
 
 def _dequant(packed, scale, row_global):
@@ -58,6 +65,14 @@ def _pieces(seed: int = 0):
                 "gate_up": (torch.randn(E, 2 * I, H, generator=g) / 16).to(torch.bfloat16),
                 "down": (torch.randn(E, H, I, generator=g) / 16).to(torch.bfloat16),
             }
+        elif fmt == "mxfp8":
+            # e8m0 codes 119..122 are 2^-8..2^-5, another one per 32 inputs of a row
+            pieces[layer] = {
+                "gate_up": (torch.randn(E, 2 * I, H, generator=g) * 8).to(torch.float8_e4m3fn),
+                "gate_up_scale": torch.randint(119, 123, (E, 2 * I, H // 32), dtype=torch.uint8, generator=g),
+                "down": (torch.randn(E, H, I, generator=g) * 8).to(torch.float8_e4m3fn),
+                "down_scale": torch.randint(119, 123, (E, H, I // 32), dtype=torch.uint8, generator=g),
+            }
         else:
             pieces[layer] = {
                 "gate_up": torch.randint(0, 256, (E, 2 * I, H // 2), dtype=torch.uint8, generator=g),
@@ -74,7 +89,7 @@ def _reader(pieces, kind):
     """A family reader for one storage form: it yields only the layers stored that way."""
     from freetoken.layers.quantization import QuantKind
 
-    want = "bf16" if kind is QuantKind.NONE else "nvfp4"
+    want = {QuantKind.NONE: "bf16", QuantKind.MXFP8: "mxfp8", QuantKind.NVFP4: "nvfp4"}[kind]
     for layer, fmt in enumerate(FORMATS):
         if fmt == want:
             yield layer, 0, E, pieces[layer]
@@ -85,20 +100,29 @@ def _weights(pieces, layer):
     p = pieces[layer]
     if FORMATS[layer] == "bf16":
         return p["gate_up"].float(), p["down"].float()
+    if FORMATS[layer] == "mxfp8":
+        return tuple(p[w].float() * torch.exp2(p[w + "_scale"].float() - 127).repeat_interleave(32, dim=-1) for w in ("gate_up", "down"))
     gu = torch.stack([_dequant(p["gate_up"][e], p["gate_up_scale"][e], p["gate_up_global"][e]) for e in range(E)])
     dn = torch.stack([_dequant(p["down"][e], p["down_scale"][e], p["down_global"][e]) for e in range(E)])
     return gu, dn
 
 
-def _reference(pieces, layer, hidden, weights, ids):
+def _gated(h, act):
+    gate, up = h[:I], h[I:]
+    if act == "silu":
+        return torch.nn.functional.silu(gate) * up
+    alpha, limit = ACTS[act]
+    return alpha * torch.tanh(gate / alpha) * torch.sigmoid(gate) * limit * torch.tanh(up / limit)
+
+
+def _reference(pieces, layer, hidden, weights, ids, act="silu"):
     gu, dn = _weights(pieces, layer)
     out = torch.zeros(hidden.shape, dtype=torch.float32)
     x = hidden.float().cpu()
     for t in range(hidden.shape[0]):
         for k in range(ids.shape[1]):
             e = int(ids[t, k])
-            h = gu[e] @ x[t]
-            out[t] += float(weights[t, k]) * (dn[e] @ (torch.nn.functional.silu(h[:I]) * h[I:]))
+            out[t] += float(weights[t, k]) * (dn[e] @ _gated(gu[e] @ x[t], act))
     return out
 
 
@@ -106,10 +130,10 @@ def _assert_close(out, ref):
     torch.testing.assert_close(out.float().cpu(), ref, rtol=3e-2, atol=0.03 * float(ref.abs().max()))
 
 
-def _mixed_banks(pieces, device, layer_sink=None):
+def _mixed_banks(pieces, device, layer_sink=None, act="silu"):
     from freetoken.moe.expert_banks import build_expert_banks, merge_expert_banks, method_groups
 
-    methods = [_layer(layer, fmt).quant_method for layer, fmt in enumerate(FORMATS)]
+    methods = [_layer(layer, fmt, act).quant_method for layer, fmt in enumerate(FORMATS)]
     parts = [
         build_expert_banks(method, L, _reader(pieces, method.kind), device=device, layer_sink=layer_sink, layers=layers)
         for method, layers in method_groups(methods)
@@ -117,16 +141,16 @@ def _mixed_banks(pieces, device, layer_sink=None):
     return merge_expert_banks(parts, methods, E), methods
 
 
-def _mixed_cache(device, pieces, *, decode_target="gpu", prefill_overlap=False):
+def _mixed_cache(device, pieces, *, decode_target="gpu", prefill_overlap=False, act="silu"):
     from freetoken.moe.offload_cache import OffloadMoeCache, bank_layouts
     from freetoken.moe.pool_policy import group_layers, make_pools, pool_of_layer, split_slots
     from freetoken.engine.cache_budget import layer_slot_bytes
 
-    banks, methods = _mixed_banks(pieces, device)
+    banks, methods = _mixed_banks(pieces, device, act=act)
     slot_bytes = layer_slot_bytes(banks.sources)
     groups = group_layers("unified", bank_layouts(banks.sources, banks.layer_tags), slot_bytes)
     pools = make_pools(groups, E, TOPK, None)
-    sizes = split_slots(4 * E, pools)
+    sizes = split_slots(6 * E, pools)
     cache = OffloadMoeCache(
         num_layers=L, num_experts=E, cache_size=sum(sizes), device=device, quant_format=banks.quant_format,
         decode_target=decode_target, hybrid_max_fetch=1, prefill_overlap=prefill_overlap,
@@ -134,7 +158,7 @@ def _mixed_cache(device, pieces, *, decode_target="gpu", prefill_overlap=False):
     )
     cache.set_bank_sources(banks.sources, layer_tags=banks.layer_tags)
     cache.reset()
-    layers = [_layer(layer, fmt) for layer, fmt in enumerate(FORMATS)]
+    layers = [_layer(layer, fmt, act) for layer, fmt in enumerate(FORMATS)]
     for layer in layers:
         layer.offload_cache = cache
     return cache, layers, banks
@@ -152,10 +176,10 @@ def test_engine_binds_the_most_common_format_and_checks_every_layer():
 
     model = Model()
     methods = offload_layer_methods(model)
-    assert [m.kind for m in methods] == [QuantKind.NONE if f == "bf16" else QuantKind.NVFP4 for f in FORMATS]
+    assert [m.kind for m in methods] == [{"bf16": QuantKind.NONE, "mxfp8": QuantKind.MXFP8, "nvfp4": QuantKind.NVFP4}[f] for f in FORMATS]
     assert shared_offload_method(model).kind is QuantKind.NVFP4
     _check_layer_formats(ExpertBanks("nvfp4", {}, layer_formats=list(FORMATS)), methods)
-    with pytest.raises(ValueError, match=r"MoE layers \[0, 4\]"):
+    with pytest.raises(ValueError, match=r"MoE layers \[0, 4, 5\]"):
         _check_layer_formats(ExpertBanks("nvfp4", {}), methods)
 
 
@@ -171,6 +195,9 @@ def test_mixed_dummy_banks_merge_the_roles_with_placeholders():
         if fmt == "bf16":
             assert banks.sources["gate_up"][layer].shape == (E, 2 * I, H) and banks.sources["gate_up"][layer].dtype == torch.bfloat16
             assert banks.sources["down_scale"][layer].shape == (E, 0)
+        elif fmt == "mxfp8":
+            assert banks.sources["gate_up"][layer].shape == (E, 2 * I, H) and banks.sources["gate_up"][layer].dtype == torch.float8_e4m3fn
+            assert banks.sources["down_scale"][layer].shape == (E, H, I // 32) and banks.sources["down_global"][layer].shape == (E, 0)
         else:
             assert banks.sources["gate_up"][layer].shape == (E, 2 * I, H // 2) and banks.sources["gate_up"][layer].dtype == torch.uint8
     with pytest.raises(ValueError, match="several formats"):
@@ -200,8 +227,8 @@ def test_mixed_banks_give_each_reader_its_layers_and_resolve_every_reader_first(
     monkeypatch.setattr(expert_pieces, "iter_expert_pieces", fake_reader)
     config = SimpleNamespace(num_moe_layers=L, num_experts=E)
     banks = _mixed_expert_banks("", config, methods, torch.device("cpu"), False, False, 8, 0)
-    assert sorted(layers for step, layers in events if step == "resolve") == [[0, 4], [1, 2, 3]]
-    assert [step for step, _ in events[:2]] == ["resolve", "resolve"]
+    assert sorted(layers for step, layers in events if step == "resolve") == [[0, 4], [1, 2, 3], [5]]
+    assert [step for step, _ in events[:3]] == ["resolve", "resolve", "resolve"]
     assert banks.layer_formats == FORMATS
 
 
@@ -211,8 +238,8 @@ def test_mixed_layers_decode_and_prefill_through_their_pools():
     device = torch.device("cuda")
     pieces = _pieces()
     cache, layers, banks = _mixed_cache(device, pieces, prefill_overlap=True)
-    assert len(cache.pool_sizes) == 2 and cache._raw_banks
-    # a staging buffer holds one bf16 layer (the widest rows); two of them still fit the 13 + 19 slots
+    assert len(cache.pool_sizes) == 3 and cache._raw_banks
+    # a staging buffer holds one bf16 layer (the widest rows); two of them still fit the 16 + 8 + 24 slots
     assert cache.prefill_overlap
     hidden = torch.randn(1, H, dtype=torch.bfloat16, device=device) / 4
     weights = torch.rand(1, TOPK, device=device)
@@ -238,31 +265,69 @@ def test_mixed_layers_decode_and_prefill_through_their_pools():
 
 
 @cuda
-def test_cpu_executor_computes_each_layer_in_its_format():
+@pytest.mark.parametrize("buffers", [1, 2])
+def test_the_planned_floor_is_the_fewest_slots_that_stage_a_layer(buffers):
+    # the nvfp4 scale banks hold bytes that cannot stage bf16 weight rows, so the floor is per bank, not per slot;
+    # two buffers are --moe-strategy cpu's prefill double buffer
+    from freetoken.engine.cache_budget import layer_bank_bytes, layer_slot_bytes
+    from freetoken.moe.offload_cache import OffloadMoeCache, bank_layouts
+    from freetoken.moe.pool_policy import group_layers, make_pools, pool_of_layer, split_slots, stage_floor
+
+    device = torch.device("cuda")
+    banks, methods = _mixed_banks(_pieces(), device)
+    pools = make_pools(group_layers("unified", bank_layouts(banks.sources, banks.layer_tags), layer_slot_bytes(banks.sources)), E, TOPK, None)
+    rows = layer_bank_bytes(banks.sources)
+    # expert use that sends every slot past the minimums to the nvfp4 pool
+    counts = torch.tensor([[0.0 if fmt == "bf16" else 1.0] * E for fmt in FORMATS])
+    floor = stage_floor(rows, pools, E, counts, buffers=buffers)
+
+    def build(size):
+        cache = OffloadMoeCache(
+            num_layers=L, num_experts=E, cache_size=size, device=device, quant_format=banks.quant_format,
+            decode_target="gpu", hybrid_max_fetch=1, prefill_overlap=buffers == 2,
+            layer_layouts=[m.layout() for m in methods], pool_of_layer=pool_of_layer(pools, L), pool_sizes=split_slots(size, pools, counts),
+        )
+        cache.set_bank_sources(banks.sources, layer_tags=banks.layer_tags)
+        return cache
+
+    if buffers == 1:
+        build(floor)
+        with pytest.raises(ValueError, match="cannot stage one whole layer"):
+            build(floor - 1)
+    else:
+        # one slot short of the floor, the cache turns the overlap off
+        assert build(floor).prefill_overlap and not build(floor - 1).prefill_overlap
+
+
+@cuda
+@pytest.mark.parametrize("act", list(ACTS))
+def test_cpu_executor_computes_each_layer_in_its_format(act):
     pytest.importorskip("freetoken.kernel._cpu_moe")
     from freetoken.moe.cpu_executor import CpuMoeExecutor
 
     torch.manual_seed(1)
     device = torch.device("cuda")
     pieces = _pieces(seed=1)
-    cache, layers, _ = _mixed_cache(device, pieces, decode_target="hybrid")
+    cache, layers, _ = _mixed_cache(device, pieces, decode_target="hybrid", act=act)
+    alpha, limit = ACTS[act]
     ex = CpuMoeExecutor(
-        cache, top_k=TOPK, activation="silu", apply_router_weight_on_input=False, num_threads=2,
-        max_tokens=4, device=device, layer_formats=[(f, {}) for f in FORMATS],
+        cache, top_k=TOPK, activation=act, apply_router_weight_on_input=False, num_threads=2,
+        max_tokens=4, device=device, swiglu_alpha=alpha, swiglu_limit=limit, layer_formats=[(f, {}) for f in FORMATS],
     )
     cache.set_cpu_executor(ex)
     bs = 3
-    hidden = torch.randn(bs, H, dtype=torch.bfloat16, device=device) / 4
+    # softcap_swiglu: large enough that the gate and up rows reach past the caps
+    hidden = torch.randn(bs, H, dtype=torch.bfloat16, device=device) * (4 if act == "softcap_swiglu" else 0.25)
     weights = torch.rand(bs, TOPK, device=device)
     for layer in range(L):
         ids = torch.stack([torch.randperm(E)[:TOPK] for _ in range(bs)]).to(torch.int32)
-        _assert_close(ex.decode(layer, hidden, weights, ids.to(device)), _reference(pieces, layer, hidden, weights, ids))
+        _assert_close(ex.decode(layer, hidden, weights, ids.to(device)), _reference(pieces, layer, hidden, weights, ids, act))
     # hybrid: capped PCIe fetch on the GPU, the overflow misses on the CPU, per layer format
     for _ in range(3):
         for layer in layers:
             ids = torch.stack([torch.randperm(E)[:TOPK] for _ in range(bs)]).to(torch.int32)
             out = layer._decode_routed(hidden, weights, ids.clone().to(device))
-            _assert_close(out, _reference(pieces, layer.layer_id, hidden, weights, ids))
+            _assert_close(out, _reference(pieces, layer.layer_id, hidden, weights, ids, act))
 
 
 @cuda
