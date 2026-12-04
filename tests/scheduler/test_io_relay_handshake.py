@@ -1,8 +1,9 @@
 """The rank-0 -> rank-N request relay must not lose the first request.
 
 Two real processes, a real gloo group, real ZeroMQ ipc sockets -- the served shape of
-`SchedulerIOMixin.__init__` at TP=2, minus the engine. The failing case is deterministic when rank 1
-builds its SUB after rank 0 has already published: a PUB drops what nobody subscribes to.
+`SchedulerIOMixin.__init__` at TP=2, minus the engine. A PUB drops what nobody subscribes to: this tree's
+handshake closes that window before "ready", and upstream's XPUB holds rank 0's first send until every rank has
+subscribed (utils/mp.py). Both are in the engine; each is checked here.
 """
 from __future__ import annotations
 
@@ -27,6 +28,7 @@ def _config(tmp: str, rank: int, size: int) -> SimpleNamespace:
         zmq_detokenizer_addr=f"ipc://{tmp}/detok",
         backend_create_detokenizer_link=True,
         zmq_scheduler_broadcast_addr=f"ipc://{tmp}/broadcast",
+        distributed_timeout=30,
     )
 
 
@@ -56,7 +58,7 @@ def _rank_main(rank: int, size: int, tmp: str, port: int, delay: dict, handshake
         time.sleep(delay.get(rank, 0.0))
         io = SchedulerIOMixin.__new__(SchedulerIOMixin)
         if not handshake:
-            io._handshake_rank_relay = lambda tp_info: None  # the pre-fix engine
+            io._handshake_rank_relay = lambda tp_info: None  # upstream's relay alone
         SchedulerIOMixin.__init__(io, _config(tmp, rank, size), group)
         if handshake:
             io.sync_all_ranks()  # launch.py: the barrier that precedes "Scheduler is ready"
@@ -115,11 +117,9 @@ def test_first_request_reaches_rank1_with_handshake(tmp_path, delay):
     assert out[1] == PAYLOAD, out[1]
 
 
-def test_without_handshake_a_late_subscriber_loses_the_first_request(tmp_path):
-    """The mechanism the handshake exists for, made deterministic: rank 0 publishes before rank 1's
-    SUB exists (rank 1 is 1 s late), so the PUB has no subscription to match and drops the frame.
-    In the served engine the same loss happens on a subscription that is created but not yet
-    registered at the PUB (measured: 5 hellos / 203 ms on ipc with both ranks together)."""
+def test_without_handshake_the_first_send_waits_for_a_late_subscriber(tmp_path):
+    """Rank 1 builds its SUB 1 s after rank 0 is ready to publish: without the handshake, rank 0's first
+    put_raw waits for rank 1's subscription on the XPUB instead of dropping the frame."""
     out = _run(tmp_path, {1: 1.0}, handshake=False)
     assert out[0] == "sent"
-    assert out[1] is None, "the pre-fix relay delivered the first request; the race did not reproduce"
+    assert out[1] == PAYLOAD, out[1]

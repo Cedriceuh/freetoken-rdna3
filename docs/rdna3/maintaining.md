@@ -4,12 +4,12 @@ How this repository relates to upstream FreeToken and how to keep it current. Fo
 
 ## What this tree is
 
-Upstream [FlashML-org/FreeToken](https://github.com/FlashML-org/FreeToken) at `c84946b` ("perf(cpu-moe): split the
-cpu executor's work by expert when tokens share one (#916)"), plus the changes listed file by file in
+Upstream [FlashML-org/FreeToken](https://github.com/FlashML-org/FreeToken) at `173469a` ("perf(inkling2): split
+decode attention to fill one wave of the GPU (#972)"), plus the changes listed file by file in
 [changes-from-upstream.md](changes-from-upstream.md). The history is upstream's own up to `0d652e7`, then this
 project's commits on top (the first one holds everything up to 0.1.0), a merge of upstream up to `ee9789f`, five
 upstream commits cherry-picked (`74a3877`, `9c635a1`, `7d6490c`, `9b68e00`, `b6193e8`, authors kept), a merge of the
-rest up to `9b68e00`, merges up to `cc56b6b`, `ba31db2`, `e5856ac` and `c84946b`. Once
+rest up to `9b68e00`, merges up to `cc56b6b`, `ba31db2`, `e5856ac`, `c84946b` and `173469a`. Once
 the `upstream` remote is set up (below), `git diff $(git merge-base HEAD upstream/main)` shows every change against the
 upstream version this tree is based on.
 
@@ -19,13 +19,13 @@ upstream version this tree is based on.
 |---|---|---|
 | RCCL for tensor-parallel execution | upstream PR #135 (zihaomu) | #135 merges |
 | LDS clamp of the QSA attend kernel for RDNA's 64 KiB (a fixed 60 KiB budget) | community ROCm port (lukascechovic), upstream issue #349 | beside upstream's clamp (`7d6490c`, #587), which since `27740fe` sizes the tiles with q's itemsize as this one does and reads the device's limit: the same tiles at head_dim 256; can go once checked on both cards |
-| TP>1 relay handshake before the first request | community ROCm port (lukascechovic), upstream issue #364 | upstream fixes #364 |
+| TP>1 relay handshake before the first request | community ROCm port (lukascechovic), upstream issue #364 | beside upstream's own fix since `a15ddda` (rank 0 holds its first send until every rank has subscribed): can go once a two-card server is checked without it |
 | GDN boundary carried across the prefill chunk seam | community ROCm port (lukascechovic) | upstream carries it |
 | qwen4_exp tensor parallelism | rewritten from the community port's | upstream supports qwen4_exp at TP>1 |
 | unequal cards, uneven split, int8 dense, GEMVs, host all-reduce, sampler, tuned tiles, blocked prefill, multi-request, RAM tier, review fixes | this repository | upstream merges it (to be proposed piece by piece) |
 | MTP head, EXL3 checkpoints, K/V in host RAM, short prefills through the expert cache, `--hybrid` on ROCm | this repository | upstream merges it |
 | this tree's MTP decoding (`spec_decode.py`, `models/qwen4_exp/mtp_head.py`) beside upstream's `--speculative-algorithm mtp` (`c2c3e82`, `dacac5f`) | this repository | upstream's verify runs on two cards with overlap scheduling, at this tree's speed and bits |
-| `kernel/triton/moe_align.py` on ROCm, over upstream's staged align (`0bca88f`) | this repository (Triton 3.8 histogram fix) | upstream's align is checked on ROCm's Triton 3.8, or Triton fixes the histogram range |
+| `kernel/triton/moe_align.py` on ROCm, over upstream's staged align (`0bca88f`); the hybrid ensure kernel's 16-wide route loops, over upstream's `tl.histogram` form (`e4fce0d`) | this repository (Triton 3.8 histogram fix) | upstream's align and ensure kernel are checked on ROCm's Triton 3.8, or Triton fixes the histogram range |
 | hybrid publish / merge kernels over pinned flag words; the copies around the doorbell on ROCm | this repository | upstream's kernel IO on ROCm (`9cacd08`) is measured on RDNA3 and matches them |
 | the PLE wait-sync's replayed-wait check; the decode fill's verify rows and draft reads on this tree's fill thread | this repository | upstream's HIP fill (a verify step's rows since `dacac5f`) also reads the drafts ahead |
 | `LaunchKernel::with_attr` refuses `use_pdl=True` on ROCm | this repository | upstream refuses it too |
@@ -93,6 +93,17 @@ K/V to the dummy page (`340db81`). Upstream's DFlash 2 drafts (`08cee44`, `1ba3e
 proposer copies by slot id, so `--speculative-algorithm` with such states refuses `FREETOKEN_GDN_SNAP_HOST`, and a
 draft that reads layer outputs gets them from the plain per-layer forward instead of the fused hyper-connection loop;
 `--speculative-algorithm` stays exclusive with this tree's MTP decoding, untested on RDNA3.
+
+At the merge of `173469a`: upstream serves Inkling 2 mini (`42ccacd`, with its fp8 / int8 K/V readers, DSpark drafts
+and `--moe-strategy hybrid` / `cpu`), added MXFP8 expert kernels for the GPU and the CPU (`3cdcc80`) and `ft bench
+serve` (`bd210ed`); none of it is tried on RDNA3. Its CPU activation `softcap_swiglu` took id 5, so ERNIE 5.5 Flash's
+`situ` is id 6 here (the same expression with its own two scalars: it can fold into upstream's). Upstream vectorized the
+hybrid ensure kernel with a comparison on `tl.histogram` counts (`e4fce0d`), which Triton 3.8 folds to false on ROCm:
+this tree keeps its 16-wide loops over the routes and takes the rest of that commit (the recency score computed only
+when a fetch happens). The NVFP4 prefill's down output reuses the gate_up buffer as upstream's does (`a7a8236`), on
+this tree's tiles and token blocks; it still returns a new tensor where upstream overwrites its input. Upstream's rank
+0 now waits for every rank's subscription before its first send (`a15ddda`): this tree's relay handshake stays beside
+it, and its test of a lost first request became a test that the send waits.
 
 ## Keeping current
 

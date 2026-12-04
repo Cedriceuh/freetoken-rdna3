@@ -145,6 +145,12 @@ What each change measured, and how it was found: [docs/rdna3/journey.md](docs/rd
   step's routes by expert itself (`FREETOKEN_CPU_MOE_GROUP=0` turns that off). On `xtx-xt-4x262k` the same greedy
   answers as before with both checkpoints (twelve short ones, a 255k-token read and the turn after it) at the same
   speeds; `--hybrid` on `xtx` at the same speed.
+- Upstream FreeToken 0.2.3 merged up to `173469a`, the authors' commits kept: among others Inkling 2 mini, MXFP8
+  expert kernels, DSpark drafts and `ft bench serve` (all untested on RDNA3), generations ended when the backend worker
+  dies, the unsupported Anthropic tool type named in the 400. The hybrid ensure kernel keeps this tree's route loops
+  (upstream's new form compares `tl.histogram` counts, which Triton 3.8 folds to false on ROCm). The same greedy
+  answers as before at the same speeds: Qwen3.8-Flash-Next on `xtx-xt-4x262k` with both checkpoints (twelve short
+  ones, a 220k-token read and the turn after it), ERNIE 5.5 Flash on `ernie55-q3km-2x262k` (twelve short ones).
 - Opt-in, not bit-exact: `FREETOKEN_INT8_TP_TILES`. Measured and left off: `FREETOKEN_MOE_COPY_OVERLAP` (33 % slower).
 
 ### Fixed

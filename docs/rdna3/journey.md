@@ -3224,7 +3224,41 @@ graph captures writing their K/V to the dummy page (`340db81`), and the CPU expe
   in the nine servers. The CPU suite passes (the GPU tests skip).
 - Not tried on RDNA3: `--speculative-algorithm dflash`, `--online-quant`, the quantized K/V rows on the other pools.
 
-## 54. Still open
+## 54. Upstream up to 173469a (2026-12-04)
+
+20 commits merged, the authors' kept; 13 files conflicted. What upstream brought: Inkling 2 mini (`42ccacd`, its
+fp8 / int8 K/V readers `90f44fa`, `--moe-strategy hybrid` / `cpu` `81c162b`, verify rows `4378f74`, DSpark drafts
+`aadcbf2`, the decode attention split `173469a`), MXFP8 expert kernels for the GPU and the CPU (`3cdcc80`), `ft bench
+serve` (`bd210ed`), fp8 K/V read as fp16 bit patterns in the gfx11 decode kernel (`73150e4`), rank 0 waiting for
+every rank's subscription before its first send (`a15ddda`), generations ended when the backend worker dies
+(`d819084`), release 0.2.3.
+
+- **Two activations wanted id 5.** Upstream's CPU `softcap_swiglu` (Inkling 2) and this tree's `situ` (ERNIE 5.5
+  Flash) both took the next free id of the CPU expert executor: `situ` is 6 now. Both compute the same expression
+  (cap * tanh(x / cap) on each half, the gate's times its sigmoid), each with its own two scalars.
+- **Upstream's vectorized hybrid ensure kernel (`e4fce0d`) compares `tl.histogram` counts**, the form Triton 3.8
+  folds to false on ROCm (section 18): this tree's 16-wide loops over the routes stay, the rest of the commit is taken.
+- **The NVFP4 prefill** takes upstream's shared buffer for the gate_up and down outputs (`a7a8236`) on this tree's
+  tiles and token blocks, and still returns a new tensor.
+- **Found by a second read of the merge and by the suite:** `tests/scheduler/test_io_relay_handshake.py` (4 tests)
+  built a config without upstream's new `distributed_timeout`, and its test that the first request is lost without
+  this tree's handshake no longer holds: upstream's rank 0 now waits for the subscriptions itself. The test checks
+  that instead; the handshake stays beside upstream's wait until a two-card server is checked without it.
+- **Checked** (the image of the merge against the one before, each model started as the launcher starts it, kernel
+  cache filled, twelve greedy prompts then a long read and the turn after it):
+  - NVFP4 on `xtx-xt-4x262k`: 12 of 12 answers identical, 134.1 tok/s on average against 130.7; a 220,012-token read
+    in 72.4 s against 73.8, the answer after it at 125.9 tok/s against 125.6 and the next turn at 146.7 both, the same
+    texts.
+  - EXL3 3.05 bpw on `xtx-xt-4x262k`: 12 of 12 identical, 140.7 against 140.2; the read in 65.4 s against 65.6, the
+    answer at 112.3 both, the next turn at 130.8 both, the same texts.
+  - ERNIE 5.5 Flash on `ernie55-q3km-2x262k`: 12 of 12 identical, 22.2 against 22.0; a 37,395-token read in 66.7 and
+    61.3 s against 61.5 and 61.8. The answer after that read differs between two starts of one image (both images,
+    two starts each), so it says nothing about the merge.
+  - No GPU fault or error in the eleven servers. The CPU suite passes (the GPU tests skip).
+- Not tried on RDNA3: Inkling 2 mini, MXFP8 experts, DSpark, `ft bench serve`, the fp8 K/V reader (the QSA pool of
+  Qwen3.8-Flash-Next refuses `--kv-cache-dtype` rows).
+
+## 55. Still open
 
 - In NVFP4 the model needs ~63 GiB of RAM for its experts alone (the engine keeps every expert in RAM). The EXL3 3.05
   bpw checkpoint needs 42.6 GiB and serves under a 56 GiB container limit with `serve.sh --low-ram` (section 50), but

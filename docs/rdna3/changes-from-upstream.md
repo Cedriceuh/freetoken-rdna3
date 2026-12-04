@@ -2,9 +2,9 @@
 
 This repository is a modified version of [FlashML-org/FreeToken](https://github.com/FlashML-org/FreeToken) (Apache
 License 2.0), taken at `0d652e7` and merged with upstream up to `ee9789f`, then up to `9b68e00` (five of its commits
-cherry-picked first, then the rest merged), then up to `cc56b6b`, then up to `ba31db2`, then up to `e5856ac`, then up to `c84946b`. Every
+cherry-picked first, then the rest merged), then up to `cc56b6b`, then up to `ba31db2`, then up to `e5856ac`, then up to `c84946b`, then up to `173469a`. Every
 file changed or added relative to upstream is listed here with the reason. Line counts are `added/removed`, against the
-upstream commit a section or row names, `0d652e7` otherwise; `git diff c84946b` gives the current ones. Files the merge made
+upstream commit a section or row names, `0d652e7` otherwise; `git diff 173469a` gives the current ones. Files the merge made
 identical to upstream again are gone from the tables ([maintaining.md](maintaining.md#the-stack-on-top-of-upstream-oldest-first)).
 Who wrote what: [credits.md](credits.md).
 
@@ -449,6 +449,19 @@ own grouping of the CPU expert executor's routes by expert (`5209c8c`, `c84946b`
 | `python/freetoken/engine/engine.py`, `engine/graph.py`, `attention/linear.py` | 782/22, 141/41, 26/10 | `--speculative-algorithm` with a proposer's per-request states refuses `FREETOKEN_GDN_SNAP_HOST` (the proposer copies their track snapshots by slot id on the device tensors); upstream's capture on the dummy page in this tree's capture buffer; the track metadata carries upstream's live slots beside this tree's track rows |
 | `python/freetoken/models/qwen4_exp/model.py`, `layers/embedding.py`, `layers/quantization/int8_weight_only.py` | 136/10, 127/8, 238/0 | a draft that reads layer outputs (DFlash) gets them from the plain per-layer loop, the fused hyper-connection loop otherwise; upstream's kept-rows head beside the local decode logits; the int8 method carries upstream's `online` flag |
 | `tests/models/qwen4_exp/test_qsa_kernels.py`, `tests/kvcache/test_kv_cache_rebuild.py` | 38/6, 5/1 | upstream's quantized-K/V tests skip on QSA; a test that the QSA attend kernel and pool refuse those rows |
+
+## On upstream up to `173469a`
+
+Line counts here are each file's whole difference from `173469a` (the sections above included). Upstream added Inkling
+2 mini (`42ccacd`), MXFP8 expert kernels (`3cdcc80`), DSpark drafts (`aadcbf2`) and `ft bench serve` (`bd210ed`).
+
+| File | Lines | Change |
+|---|---:|---|
+| `python/freetoken/kernel/csrc/cpu_moe/common.h`, `cpu_moe_ext.cpp`, `format.h`, `moe/cpu_executor.py`, `tests/moe/test_cpu_moe_situ.py` | 5/0, 117/10, 27/0, 169/12, new | ERNIE 5.5 Flash's `situ` activation is id 6, after upstream's `softcap_swiglu` (5); the EXL3 format registered beside upstream's MXFP8 one |
+| `python/freetoken/moe/offload_kernels.py` | 150/24 | the hybrid ensure kernel keeps its 16-wide loops over the routes where upstream compares `tl.histogram` counts (`e4fce0d`; Triton 3.8 folds that to false on ROCm), with upstream's recency score computed only when a fetch happens |
+| `python/freetoken/moe/fused_nvfp4.py` | 169/26 | upstream's shared buffer for the gate_up and down outputs (`a7a8236`) on this tree's tiles, tail tiles and token blocks; the result is a new tensor, where upstream overwrites its input |
+| `python/freetoken/engine/engine.py`, `layers/moe.py`, `scheduler/cache.py`, `layers/quantization/configs/__init__.py`, `moe/legacy_format.py` | 782/22, 178/10, 199/12, 4/3, 1/0 | the uneven split's cache plan with upstream's per-format slot floor; the prefill through the slot cache before upstream's prefill step; the pages a verify step allocated ahead beside upstream's window tiers; the EXL3 names beside Inkling 2's and MXFP8's |
+| `tests/scheduler/test_io_relay_handshake.py` | new | on upstream's `distributed_timeout`; without this tree's handshake the first send now waits for a late subscriber (upstream's `a15ddda`) instead of being lost |
 
 ## The states a verify step keeps for its rollback in one flat buffer, a sampled step's token sync without RCCL (bit-exact)
 
