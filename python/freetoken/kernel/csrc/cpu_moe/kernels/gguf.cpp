@@ -35,7 +35,7 @@ namespace {
 class GgufFormat final : public MoeFormat {
  public:
   GgufFormat(const MoeParams& p, const FormatArgs& a, bool scaled)
-      : MoeFormat(p), ggml_(ggml_api()), gate_up_(a.bank("gate_up")), down_(a.bank("down")), scales_(scaled ? a.bank("global") : nullptr) {
+      : MoeFormat(p), ggml_(ggml_api()), gate_up_(a.bank("gate_up")), up_(has_bank(a, "up") ? a.bank("up") : nullptr), down_(a.bank("down")), scales_(scaled ? a.bank("global") : nullptr) {
     static std::once_flag tables;
     std::call_once(tables, ggml_.init);
     gu_ = kernel(static_cast<int>(a.option("gate_up_type")), p.H, "gate_up");
@@ -62,12 +62,18 @@ class GgufFormat final : public MoeFormat {
   }
 
   void gate_up(int layer, int e, int tok, int i0, int i1, const bf16_t* /*x*/, float w_in, bf16_t* g) const override {
-    const uint8_t* w = static_cast<const uint8_t*>(tbl_at(gate_up_, layer)) + static_cast<size_t>(e) * 2 * p.I * gu_.row_bytes;
+    // one fused bank ([E, 2I, row]: an expert's gate rows then its up rows), or with an "up" bank the file's own two
+    // tensors ([E, I, row] each), which lets the rows be read in place from a mapped GGUF
+    const size_t expert_rows = static_cast<size_t>(e) * (up_ == nullptr ? 2 : 1) * p.I;
+    const uint8_t* w = static_cast<const uint8_t*>(tbl_at(gate_up_, layer)) + expert_rows * gu_.row_bytes;
+    const uint8_t* wu = up_ == nullptr ? w + static_cast<size_t>(p.I) * gu_.row_bytes
+                                       : static_cast<const uint8_t*>(tbl_at(up_, layer)) + expert_rows * gu_.row_bytes;
     const uint8_t* xq = xq_.data() + static_cast<size_t>(tok) * gu_.act_row_bytes;
     const float* sc = expert_scales(layer, e);
     gated_rows(p, i0, i1, w_in, g, [&](int row) {
       float s;
-      gu_.vec_dot(p.H, &s, 0, w + static_cast<size_t>(row) * gu_.row_bytes, 0, xq, 0, 1);
+      const uint8_t* wr = row < p.I ? w + static_cast<size_t>(row) * gu_.row_bytes : wu + static_cast<size_t>(row - p.I) * gu_.row_bytes;
+      gu_.vec_dot(p.H, &s, 0, wr, 0, xq, 0, 1);
       return sc == nullptr ? s : s * sc[row < p.I ? 0 : 1];
     });
   }
@@ -86,6 +92,11 @@ class GgufFormat final : public MoeFormat {
   }
 
  private:
+  static bool has_bank(const FormatArgs& a, const char* role) {
+    const auto it = a.banks.find(role);
+    return it != a.banks.end() && it->second != 0;
+  }
+
   // the expert's (gate, up, down, 1) row of the layer's [E, 4] fp32 scale bank, or nullptr without scales
   const float* expert_scales(int layer, int e) const {
     return scales_ == nullptr ? nullptr : static_cast<const float*>(tbl_at(scales_, layer)) + static_cast<size_t>(e) * 4;
@@ -103,6 +114,7 @@ class GgufFormat final : public MoeFormat {
 
   const ft_ggml_cpu_api& ggml_;
   const uint64_t* gate_up_;
+  const uint64_t* up_;  // nullptr: gate_up_ is the fused bank
   const uint64_t* down_;
   const uint64_t* scales_;
   ft_ggml_row_kernel gu_{}, dn_{};

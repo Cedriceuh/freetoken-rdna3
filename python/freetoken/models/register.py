@@ -564,6 +564,21 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         # dynamic quants (unsloth UD); the reader dequantizes and fuses them into the dense module
         unquantized_modules=("*.self_attn.kv_b_proj",),
     ),
+    # ERNIE 5.5 Flash (GGUF architecture ernie5_5, Xylolabs Q3_K_M): 37 HCA layers (one KV entry per
+    # 128 tokens, no kv_b_proj) + 6 MLA-DSA layers (glm_moe_dsa's MLA plus an indexer keeping the top
+    # 2048), 512 sigmoid-routed experts top-10 in a 2048-wide latent space + one shared SiTU-GLU
+    # expert, 4 mHC residual streams, VHA and a MultiMax head. Scaffolded: the metadata parsing, the
+    # config and the tensor map exist; the loader and the forward raise NotImplementedError.
+    "Ernie55GGUFForCausalLM": ModelSpec(
+        "freetoken.models.ernie55",
+        "Ernie55ForCausalLM",
+        parse_config="parse_gguf_config",
+        iter_weights="iter_gguf_weights",
+        # the GGUF scheme reads the stacked experts in (gate, up, down) order
+        packed_modules_mapping=_EXPERTS_W132_PACKED,
+        # the two per-head halves (attn_k_b transposed + attn_v_b) are fused into one bf16 module
+        unquantized_modules=("*.attn.kv_b_proj",),
+    ),
 }
 
 

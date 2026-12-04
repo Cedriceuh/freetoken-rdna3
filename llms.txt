@@ -27,6 +27,10 @@ build).
 
 ## Docs
 
+- [ERNIE 5.5 Flash Preview](docs/rdna3/ernie55.md): the 280B MoE from its Q3_K_M GGUF on the two
+  cards, split by layers (a process a card) -- why the engine's tensor parallel does not fit it, how to run it,
+  and the measured prefill (209-249 tok/s) and decode (6.2 tok/s solo, 10.3-12.8 for two requests).
+
 - [README](README.md): what it is, what you need, quick start, what you can do, which profile and checkpoint, speed
 - [Getting started](docs/rdna3/getting-started.md): machine check (`serve.sh --check`), host settings, image build, model download (`rdna3/download.sh`), first run, options, clients (OpenCode, Claude Code, Python), systemd, updating
 - [Profiles](docs/rdna3/profiles.md): every setting of each hardware profile, why, and how to adapt to other cards

@@ -72,6 +72,7 @@ _ACT_IDS = {
     "gpt_oss_swiglu": 3,
     "swigluoai": 3,
     "swiglu_clamp": 4,
+    "situ": 5,
 }
 
 
@@ -237,6 +238,8 @@ class CpuMoeExecutor:
         graph_enabled: bool = True,
         swiglu_alpha: float = 1.702,
         swiglu_limit: float | None = None,
+        situ_beta: float = 4.0,
+        situ_linear_beta: float = 25.0,
         layer_formats: list[tuple[str, dict[str, int]]] | None = None,
         tp_cpu_group=None,
     ) -> None:
@@ -386,6 +389,8 @@ class CpuMoeExecutor:
             layer_formats=[specs.index(k) for k in keys],
             swiglu_alpha=float(swiglu_alpha),
             swiglu_limit=float(swiglu_limit) if swiglu_limit is not None else float("inf"),
+            situ_beta=float(situ_beta),
+            situ_linear_beta=float(situ_linear_beta),
             core_ids=core_ids,
             x_ptr=self._io["x"].data_ptr(),
             ids_ptr=self._io["ids"].data_ptr(),
@@ -682,14 +687,20 @@ class CpuMoeExecutor:
         from freetoken.layers.quantization.ggml_types import float_dtype, row_bytes, type_name
 
         gate_up, down = banks["gate_up"], banks["down"]
-        H, I = int(down[rep].shape[1]), int(gate_up[rep].shape[1] // 2)
+        # with an "up" bank, gate_up holds the gate rows only ([E, I, row]) and up the up rows: the file's own two
+        # tensors, read in place (a mapped GGUF needs no fused copy)
+        up = banks.get("up")
+        H, I = int(down[rep].shape[1]), int(gate_up[rep].shape[1] // (2 if up is None else 1))
+        split = {} if up is None else {"up": up}
+        if up is not None and (scaled or tuple(up[rep].shape) != tuple(gate_up[rep].shape) or up[rep].dtype != gate_up[rep].dtype):
+            raise ValueError(f"MoE layer {rep}: a separate up bank must match the gate bank {tuple(gate_up[rep].shape)} and has no scaled form")
         for role, t, ggml_type, k in (("gate_up", gate_up[rep], gate_up_type, H), ("down", down[rep], down_type, I)):
             dtype = float_dtype(ggml_type) if float_dtype(ggml_type) is not None else torch.uint8
             if t.dtype != dtype or t.shape[-1] * t.element_size() != row_bytes(ggml_type, k):
                 raise ValueError(f"MoE layer {rep} {role} bank {tuple(t.shape)} {t.dtype} is not {type_name(ggml_type)} rows of {k} values")
         types = {"gate_up_type": gate_up_type, "down_type": down_type}
         if not scaled:
-            return self._tables(gate_up=gate_up, down=down), types, (H, I)
+            return self._tables(gate_up=gate_up, down=down, **split), types, (H, I)
         scales = banks["global"]
         if scales[rep].dtype != torch.float32 or tuple(scales[rep].shape) != (gate_up[rep].shape[0], 4) or not scales[rep].is_contiguous():
             raise ValueError(f"MoE layer {rep} global bank {tuple(scales[rep].shape)} {scales[rep].dtype} is not contiguous [experts, 4] fp32")

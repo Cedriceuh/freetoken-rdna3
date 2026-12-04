@@ -186,6 +186,7 @@ struct CpuMoeExecutor {
                  int hidden_size, int inter_size, int max_tokens_, int activation_id,
                  int apply_router_weight_on_input, std::vector<FormatSpec> formats,
                  std::vector<int> layer_formats, double swiglu_alpha_, double swiglu_limit_,
+                 double situ_beta_, double situ_linear_beta_,
                  std::vector<int> core_ids_, uintptr_t x_ptr, uintptr_t ids_ptr, uintptr_t w_ptr,
                  uintptr_t y_ptr)
       : num_layers(num_layers_),
@@ -207,6 +208,8 @@ struct CpuMoeExecutor {
     for (const int f : layer_formats)
       if (f < 0 || f >= static_cast<int>(fmts.size())) throw std::out_of_range("CPU MoE layer format index out of range");
     layer_fmt = std::move(layer_formats);
+    params.situ_beta = static_cast<float>(situ_beta_);
+    params.situ_linear_beta = static_cast<float>(situ_linear_beta_);
     n_iblk = (params.I + kRowBlock - 1) / kRowBlock;
     n_hblk = (params.H + kRowBlock - 1) / kRowBlock;
     g_scratch.assign(static_cast<size_t>(params.max_tokens) * params.top_k * params.I, 0);
@@ -702,13 +705,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   using freetoken::cpu_moe::GpuSync;
   py::class_<CpuMoeExecutor>(m, "CpuMoeExecutor")
       .def(py::init<int, int, int, int, int, int, int, int, int, std::vector<freetoken::cpu_moe::FormatSpec>,
-                    std::vector<int>, double, double, std::vector<int>, uintptr_t, uintptr_t, uintptr_t,
-                    uintptr_t>(),
+                    std::vector<int>, double, double, double, double, std::vector<int>, uintptr_t, uintptr_t,
+                    uintptr_t, uintptr_t>(),
            py::arg("num_threads"), py::arg("num_layers"), py::arg("num_experts"),
            py::arg("top_k"), py::arg("hidden_size"), py::arg("inter_size"),
            py::arg("max_tokens"), py::arg("activation_id"),
            py::arg("apply_router_weight_on_input"), py::arg("formats"), py::arg("layer_formats"),
            py::arg("swiglu_alpha"), py::arg("swiglu_limit"),
+           py::arg("situ_beta"), py::arg("situ_linear_beta"),
            py::arg("core_ids"), py::arg("x_ptr"), py::arg("ids_ptr"), py::arg("w_ptr"),
            py::arg("y_ptr"))
       .def("submit_with_cuda_stream", &CpuMoeExecutor::submit_with_cuda_stream,
@@ -747,7 +751,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   // accepts id 3 without error and silently computes the wrong activation
   // (act_apply falls through to gelu_tanh); the probe turns a stale extension
   // into a loud rebuild instruction instead of wrong model outputs.
-  m.def("max_generic_act_id", []() { return static_cast<int>(freetoken::cpu_moe::ACT_SWIGLU_CLAMP); });
+  m.def("max_generic_act_id", []() { return static_cast<int>(freetoken::cpu_moe::ACT_SITU); });
   // The ggml-cpu variant the gguf format calls: the kernel table address that freetoken.kernel.ggml_cpu.select() returns.
   m.def("set_ggml_cpu", &freetoken::cpu_moe::set_ggml_cpu, py::arg("api"));
   m.def("weight_formats", []() {

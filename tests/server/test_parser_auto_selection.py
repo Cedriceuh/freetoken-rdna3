@@ -30,6 +30,9 @@ ANON_PATH = "/models/anon"
 # Families with no thinking format of their own. Everything else must resolve to a real reasoning
 # parser, and a new architecture landing here is the bug this file exists to catch.
 NO_REASONING_FORMAT = {
+    # served by its own server (models/ernie55/pair_server.py), whose chat.py renders the template and parses the
+    # thinking and the tool calls itself: the engine's cascade is not what answers for it
+    "Ernie55GGUFForCausalLM",
     "LlamaForCausalLM",
     "LlamaGGUFForCausalLM",
     "MistralForCausalLM",
@@ -40,7 +43,7 @@ NO_REASONING_FORMAT = {
 
 # `llama3` is the end of the cascade -- the answer when nothing matched.
 GENERIC_TOOL_CALL_FALLBACK = "llama3"
-NO_DEDICATED_TOOL_FORMAT = {"LlamaForCausalLM", "LlamaGGUFForCausalLM"}
+NO_DEDICATED_TOOL_FORMAT = {"Ernie55GGUFForCausalLM", "LlamaForCausalLM", "LlamaGGUFForCausalLM"}  # ERNIE: see above
 
 
 class _Config:

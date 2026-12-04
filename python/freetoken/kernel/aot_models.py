@@ -362,6 +362,21 @@ SUPPORTED_MODELS: tuple[AotModel, ...] = (
         aliases=("FutureMLS-Lab/flint-nvfp4-coldgptq",),
         arch_aliases=("FlintGGUFForCausalLM",),
     ),
+    AotModel(
+        # ERNIE 5.5 Flash, served from its llama.cpp GGUF only: both attention geometries keep
+        # latent rows (HCA one per 128 tokens, MLA-DSA one per token) written by their backends,
+        # not store_cache, so no paged-KV store groups; the embedding is ggml get_rows, not
+        # kernel/index.py. The routed experts' ggml types differ per layer (Q3_K gate/up, Q4_K
+        # down) and their rows reach the fused copy as runtime sizes, so there is no fixed
+        # expert-bank row to precompile either.
+        name="Xylolabs/ERNIE-5.5-Flash-Preview-Q3_K_M",
+        architecture="Ernie55GGUFForCausalLM",
+        hidden_size=4096,
+        kv_groups=(),
+        top_k=10,
+        moe_intermediate_size=2048,
+        embed_indexing=False,  # GGUF get_rows
+    ),
     # ---- dense checkpoints (store/index only, no expert banks) ----
     AotModel(
         name="Qwen/Qwen3.6-27B",

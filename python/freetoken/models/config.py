@@ -382,6 +382,10 @@ class ModelConfig:
     # n-gram embedding geometry and the QSA indexer scoring geometry the model module
     # needs. Opaque to model-agnostic engine code; None for every other model.
     qwen4_args: Any | None = None
+    # ERNIE 5.5 Flash (ernie55) payload (Ernie55Args): the two attention geometries (HCA compressor,
+    # MLA-DSA indexer), the grouped output / VHA dims, the latent MoE widths, the mHC knobs and the
+    # MultiMax values. Opaque to model-agnostic engine code; None for every other model.
+    ernie55_args: Any | None = None
     # Gemma-4 E2B / E4B payload (Gemma4EArgs): per-layer input embeddings and KV-shared
     # layers. Opaque to model-agnostic engine code; None for every other model.
     gemma4_e_args: Any | None = None

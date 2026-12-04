@@ -35,6 +35,8 @@ struct MoeParams {
   int act = ACT_SILU;
   float swiglu_alpha = 1.0f;
   float swiglu_limit = INFINITY;  // +inf == no clamp
+  float situ_beta = 4.0f;         // SiTU-GLU's gate-side beta
+  float situ_linear_beta = 25.0f; // SiTU-GLU's up-side beta
 };
 
 // What cpu_executor.py passes for one format, by name: banks map canonical roles (gate_up, gate_up_scale, ...) to per-layer tables, options hold small integers.
@@ -96,6 +98,12 @@ inline void gated_rows(const MoeParams& p, int i0, int i1, float w_in, bf16_t* g
       else if (up < -lim) up = -lim;
       const float glu = gate / (1.0f + std::exp(-gate * alpha));
       g[i] = f32_to_bf16(glu * (up + up_bias));
+    } else if (p.act == ACT_SITU) {
+      // SiTU-GLU (ERNIE 5.5 Flash): each half through beta*tanh(x/beta)*sigmoid(x), the up side by its own beta
+      const float b = p.situ_beta, lb = p.situ_linear_beta;
+      const float glu = b * std::tanh(gate / b) / (1.0f + std::exp(-gate));
+      const float upa = lb * std::tanh(up / lb);
+      g[i] = f32_to_bf16(glu * upa);
     } else {
       g[i] = f32_to_bf16(act_apply(p.act, gate) * up);
     }

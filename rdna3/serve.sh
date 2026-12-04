@@ -481,9 +481,9 @@ while [ $# -gt 0 ]; do
     --host) need "$@"; host="$2"; shift 2 ;;
     --ctx) need "$@"; ctx="$2"; shift 2 ;;
     --gpus) need "$@"; gpus="$2"; shift 2 ;;
-    --image) need "$@"; image="$2"; shift 2 ;;
+    --image) need "$@"; image="$2"; image_set=1; shift 2 ;;
     --name) need "$@"; name="$2"; shift 2 ;;
-    --served-name) need "$@"; served="$2"; shift 2 ;;
+    --served-name) need "$@"; served="$2"; served_set=1; shift 2 ;;
     --memory) need "$@"; memory="$2"; shift 2 ;;
     --vision) mm_args=(--image-max-tokens 1024); shift ;;
     --dry-run) dry=1; shift ;;
@@ -518,8 +518,9 @@ pfile="$HERE/profiles/$profile.env"
 model="$(cd "$model" && pwd)"
 
 # the profile: GPUS / VRAM_GIB / CTX / KV_TOKENS / MEMORY / TESTED / FT_ARGS drive this script, every other KEY=value
-# is container env
-envs=() ft_args=() p_gpus=1 p_vram="" p_ctx=131072 p_kv="" p_memory=110g p_tested=1 p_exl3=0.77
+# is container env. ENTRY=pair runs a family's own server instead of `ft serve` (SLOTS / PARALLEL / GPU_ORDER size it:
+# models/ernie55/pair_server.py, the two-process layer split the engine cannot express)
+envs=() ft_args=() p_gpus=1 p_vram="" p_ctx=131072 p_kv="" p_memory=110g p_tested=1 p_exl3=0.77 p_entry=engine p_slots="" p_chunk="" p_parallel="" p_gpu_order="" p_image="" p_served=""
 while IFS= read -r line || [ -n "$line" ]; do
   case "$line" in ''|\#*) continue ;; esac
   key="${line%%=*}" val="${line#*=}"
@@ -535,6 +536,13 @@ while IFS= read -r line || [ -n "$line" ]; do
     KV_TOKENS) p_kv="$val" ;;
     MEMORY) p_memory="$val" ;;
     EXL3_RATIO) p_exl3="$val" ;;
+    ENTRY) p_entry="$val" ;;
+    SLOTS) p_slots="$val" ;;
+    CHUNK) p_chunk="$val" ;;
+    PARALLEL) p_parallel="$val" ;;
+    GPU_ORDER) p_gpu_order="$val" ;;
+    IMAGE) p_image="$val" ;;
+    SERVED_NAME) p_served="$val" ;;
     FT_ARGS) read -r -a ft_args <<< "$val" ;;
     FREETOKEN_MTP|FREETOKEN_SPEC_*) [ -n "$no_mtp" ] || envs+=(-e "$key=$val") ;;  # --no-mtp drops the head's settings
     *) envs+=(-e "$key=$val") ;;
@@ -544,13 +552,16 @@ user_ctx="$ctx" ctx="${ctx:-$p_ctx}" user_memory="$memory" memory="${memory:-$p_
 # the K/V pool the requests share: the profile's KV_TOKENS, never less than one request's context
 kv="${p_kv:-$ctx}"
 [ "$kv" -ge "$ctx" ] || kv="$ctx"
+if [ -z "${image_set:-}" ] && [ -n "$p_image" ]; then image="$p_image"; fi
+if [ -z "${served_set:-}" ] && [ -n "$p_served" ]; then served="$p_served"; fi
 [ "$p_tested" = 1 ] || echo "note: profile $profile is UNTESTED (derived from measured profiles, see its header); please report what you measure" >&2
 
 # EXL3 checkpoints on two cards: the expert slices round to 384 / 256, so the card holding 384 bounds the
 # expert cache, and at the profiles' 0.80 the 7900 XTX peaked 200 MiB under full VRAM (two agents at 50k tokens: 24,341
 # of 24,560 MiB at 0.78 with 4.05 bpw); 0.77 / 0.76 keep ~0.5 GiB free (xtx-xt). A profile's EXL3_RATIO replaces the
 # 0.77 of the checkpoints below 4 bpw (xtx-xt-4x262k: 0.78, measured with 3.05 bpw). `-- --memory-ratio X` wins.
-cfg="$(tr -d ' \t\n' < "$model/config.json" 2>/dev/null || true)"
+cfg=""
+if [ -f "$model/config.json" ]; then cfg="$(tr -d ' \t\n' < "$model/config.json" 2>/dev/null || true)"; fi
 if [[ "$cfg" == *'"quant_method":"exl3"'* ]] && [ "$p_gpus" = 2 ]; then
   bits="$(grep -o '"bits":[0-9.]*' <<< "$cfg" | head -1 | cut -d: -f2)"
   ratio="$p_exl3"
@@ -640,6 +651,12 @@ if [ -n "$locked" ]; then
   esac
 fi
 
+if [ -z "$gpus" ] && [ -n "$p_gpu_order" ]; then
+  # a profile that pins the order instead of trusting the automatic pick: the ERNIE pair runs a process a card, and the
+  # follower -- which carries the 3.07 GiB head as well as its 21 layers -- wants the larger card. --gpus still wins.
+  gpus="$p_gpu_order"
+  echo "GPUs: $gpus (order pinned by the profile's GPU_ORDER)" >&2
+fi
 if [ -z "$gpus" ]; then
   # one GPU: the smallest card with the profile's VRAM (keeps a bigger card free); several: the largest ones, largest
   # first (the uneven split gives rank 0 the bigger share)
@@ -708,6 +725,21 @@ cmd=("$DOCKER" run --rm --init --name "$name" --network host --ipc=host "${gpu_f
      "${envs[@]}" "${mounts[@]}"
      "$image_id" ft serve --model /models/m --host "$host" --port "$port" --served-model-name "$served" "${mm_args[@]}"
      --max-seq-len-override "$ctx" --kv-reserve-tokens "$kv" "${temp_args[@]}" "${ft_args[@]}" "${extra[@]}")
+if [ "$p_entry" = pair ]; then
+  # A family's own server instead of `ft serve`. ERNIE 5.5 Flash needs it: the engine's multi-GPU is TP-only (no
+  # pipeline mode) and the layout that fits the RAM budget is a two-process layer split, one card a process
+  # (models/ernie55/pair_server.py; work/ernie55/NOTES-s2-pipelined-pair.md). The profile's SLOTS is the expert pool a
+  # card and PARALLEL the session slots; the engine's flags do not apply, so FT_ARGS must be empty and `--` args go to
+  # the pair server (e.g. `-- --stats`).
+  cmd=("$DOCKER" run --rm --init --name "$name" --network host --ipc=host --shm-size=2g "${gpu_flags[@]}"
+       --ulimit memlock=-1 --memory "$memory" "${oom_args[@]}"
+       -e PYTORCH_ALLOC_CONF=expandable_segments:True -e OMP_WAIT_POLICY=PASSIVE -e "HIP_VISIBLE_DEVICES=$gpus"
+       "${envs[@]}" "${mounts[@]}" --entrypoint python3 "$image_id"
+       -m freetoken.models.ernie55.pair_server --model /models/m --host "$host" --port "$port"
+       --served-name "$served" --ctx "$ctx" --slots "${p_slots:-1800}" --chunk "${p_chunk:-1024}" \
+       --parallel "${p_parallel:-2}"
+       "${ft_args[@]}" "${extra[@]}")
+fi
 if [ -n "$dry" ]; then
   echo "# first: $DOCKER rm -f $name  (a container left behind would hold the GPUs and the port)"
   for a in "${cmd[@]}"; do

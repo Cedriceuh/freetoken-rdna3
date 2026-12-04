@@ -23,6 +23,7 @@ GGUF_ARCH_TO_REGISTRY: dict[str, str] = {
     "flint": "FlintGGUFForCausalLM",
     "deepseek4": "DeepseekV4GGUFForCausalLM",
     "deepseek41": "DeepseekV41GGUFForCausalLM",
+    "ernie5_5": "Ernie55GGUFForCausalLM",
     "gemma4": "Gemma4GGUFForCausalLM",
     "gpt-oss": "GptOssGGUFForCausalLM",
     "glm4moe": "Glm4MoeGGUFForCausalLM",

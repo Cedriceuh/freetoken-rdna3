@@ -72,6 +72,11 @@ enum ActKind {
   ACT_GELU_TANH = 2,
   ACT_SWIGLUOAI = 3,
   ACT_SWIGLU_CLAMP = 4,
+  // ACT_SITU is ERNIE 5.5 Flash's SiTU-GLU: BOTH halves are activated --
+  // beta*tanh(gate/beta)*sigmoid(gate) times linear_beta*tanh(up/linear_beta) -- unlike the
+  // swiglu forms, where `up` is a plain multiplier. Its two betas are the runtime scalars
+  // situ_beta / situ_linear_beta (4 and 25 in the checkpoint).
+  ACT_SITU = 5,
 };
 
 inline float act_apply(int act, float x) {

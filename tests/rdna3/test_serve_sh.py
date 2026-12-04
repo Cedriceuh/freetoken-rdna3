@@ -158,6 +158,50 @@ def test_dry_run_without_an_image_keeps_the_temperature(machine):
     assert "--default-temperature 0.6" in out and "predates" not in out, out
 
 
+def test_the_long_context_pair_profiles_size_the_server(machine):
+    """ERNIE 5.5 Flash at 262,144 tokens: one session, or two or three under a 115 GiB cap (each slot given to the
+    caches is 5.7 MiB of experts more in RAM); a launcher's `-- --default-temperature` reaches the pair server."""
+    one = machine(["ernie55-q3km-1x262k", "--model", "MODEL", "--dry-run"], image_id="sha256:" + "2" * 64)
+    assert "--ctx 262144" in one and "--parallel 1" in one and "--slots 1780,2330" in one and "--memory 110g" in one, one
+    two = machine(["ernie55-q3km-2x262k", "--model", "MODEL", "--dry-run", "--", "--default-temperature", "0.6"],
+                  image_id="sha256:" + "2" * 64)
+    assert "--ctx 262144" in two and "--parallel 2" in two and "--slots 1600,2150" in two and "--memory 115g" in two, two
+    assert "--parallel 2 --default-temperature 0.6" in two, two
+    three = machine(["ernie55-q3km-3x262k", "--model", "MODEL", "--dry-run"], image_id="sha256:" + "2" * 64)
+    assert "--ctx 262144" in three and "--parallel 3" in three and "--slots 1600,1930" in three, three
+    assert "--memory 115g" in three, three
+    assert "FREETOKEN_ERNIE_SCRATCH=400,250" in three and "FREETOKEN_ERNIE_ATTN_ROWS=2048" in three, \
+        "the third session fits on a smaller pool on the second card and a bounded attention transient"
+    assert "FREETOKEN_ERNIE_BANK_PIN=1" in three and "FREETOKEN_ERNIE_PREFETCH=1" in three, \
+        "a prompt's read: the RAM experts read where they are, a layer's copied while its attention runs"
+    assert "FREETOKEN_ERNIE_PIN_RESEAT_MIB=512" in three and "FREETOKEN_ERNIE_SHARED_HAND=1" in three, three
+    assert "FREETOKEN_ERNIE_PREFILL_CPU_ROWS=10" in three and "FREETOKEN_ERNIE_SPILL_ROUTES=2000" in three, three
+    assert "FREETOKEN_ERNIE_BANK_PIN" not in two and "FREETOKEN_ERNIE_SHARED_HAND" not in two, two
+    assert "FREETOKEN_ERNIE_DSA_SCORE_KERNEL=1" in three, "the long prompts' scoring kernel"
+    assert "FREETOKEN_ERNIE_RESEAT=1" in three and "FREETOKEN_ERNIE_RESEAT" not in two, "the seats that follow the decode"
+    assert "FREETOKEN_ERNIE_PARK_TOKENS=262144" in three, "a conversation that loses its slot waits in RAM"
+    assert "FREETOKEN_ERNIE_LANES=2" in three, "three requests' decode steps share a card"
+    assert "FREETOKEN_ERNIE_SCRATCH" not in two and "FREETOKEN_ERNIE_ATTN_ROWS" not in two, two
+
+
+def test_the_pair_entry_runs_the_family_server(machine):
+    """ERNIE 5.5 Flash: the engine's multi-GPU is TP-only and the fitting layout is a layer split, so its profile starts
+    the package's own server (`ENTRY=pair`) with its own sizing keys instead of `ft serve`."""
+    out = machine(["ernie55-q3km", "--model", "MODEL", "--dry-run"], image_id="sha256:" + "2" * 64)
+    assert "-m freetoken.models.ernie55.pair_server" in out, out
+    assert "--slots 1950,2500" in out and "--ctx 32768" in out and "--chunk 4096" in out, out
+    assert "FREETOKEN_ERNIE_RESIDENT=1" in out, "the profile's own keys reach the container: no expert is read from the drive after the load"
+    assert "--parallel 2" in out, out
+    assert "HIP_VISIBLE_DEVICES=0,1" in out, "GPU_ORDER pins the order: the follower carries the 3.07 GiB head"
+    assert "ft serve" not in out and "--default-temperature" not in out, "the engine's flags do not reach this server"
+    assert "--entrypoint python3" in out, "the image's command is `ft`; this entrypoint replaces it"
+
+
+def test_a_pinned_order_still_yields_to_gpus(machine):
+    out = machine(["ernie55-q3km", "--model", "MODEL", "--gpus", "1,0", "--dry-run"], image_id="sha256:" + "2" * 64)
+    assert "HIP_VISIBLE_DEVICES=1,0" in out and "pinned by the profile" not in out, out
+
+
 def _exl3(tmp_path, bits):
     d = tmp_path / f"exl3-{bits}"
     d.mkdir(exist_ok=True)
