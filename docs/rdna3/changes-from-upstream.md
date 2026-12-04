@@ -514,6 +514,18 @@ Line counts here are on top of the lines listed in the sections above.
 | `rdna3/tests/vram_release_check.py` | new | GPU check: fill a card, release, allocate again, copy from RAM, read back twice (torch only), or `--engine`: the engine's int8 conversion and compaction on a model of linears |
 | `tests/layers/test_int8_weight_only.py`, `tests/utils/test_vram_release.py`, `tests/models/qwen4_exp/test_ple.py`, `tests/models/qwen4_exp/test_tp_uneven.py`, `tests/rdna3/test_serve_sh.py` | 37/0, new, 23/0, 51/0, 32/4 | the read-back (a copy made again, one that never holds, a late write), the settle time, damaged hash constants, the dense shares and the attention on one rank, an integrated GPU and EXL3 on an even-split profile on the fake machine |
 
+## Qwen4-35B-A3B on the same profiles
+
+| File | Lines | Change |
+|---|---:|---|
+| `python/freetoken/models/register.py`, `kernel/aot_models.py`, `server/args.py` | 11/0, 10/0, 2/2 | `Qwen4MoeForConditionalGeneration` (model type `qwen4_moe`) registered on the Qwen3.8-Flash-Next model, its kernels in the ahead-of-time list, its tool-call and reasoning parsers those of Qwen3.8-Flash-Next |
+| `python/freetoken/utils/hf.py`, `layers/draft_vocab.py` | 17/1, 3/2 | `tokenizer_file`: a checkpoint whose root has no `tokenizer.json` and that ships `tokenizer-compat/` is tokenized, and its chat template read, from that directory |
+| `python/freetoken/kernel/csrc/jit/host_allreduce.cuh`, `kernel/host_allreduce.py` | 1/1, 1/1 | the stream combine inside the host-memory all-reduce takes stream widths from 1,032 (this model's is 2,048); the same text with it on and off |
+| `rdna3/serve.sh`, `rdna3/download.sh` | 28/13, 4/2 | the checkpoint kind `nvfp4-35b` with its measured RAM figures (`--check`, the warning at start), the served name `qwen4-35b-a3b`; `download.sh qwen4-35b` |
+| `tests/tokenizer/test_tokenizer_compat.py`, `tests/server/test_parser_auto_selection.py`, `tests/rdna3/test_serve_sh.py` | new, 7/0, 19/0 | the compat tokenizer and a root tokenizer that wins, the parsers picked for the architecture, the RAM lines and the served name on the fake machine |
+
+Measurements: [qwen4-35b.md](qwen4-35b.md).
+
 ## Tooling and documentation
 
 | File | Change |

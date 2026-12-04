@@ -28,6 +28,19 @@ class DisabledTqdm(tqdm):
         super().__init__(*args, **kwargs)
 
 
+_TOKENIZER_COMPAT = "tokenizer-compat"
+
+
+def tokenizer_file(model_path: str, name: str) -> str:
+    """Path of a tokenizer file of a local checkpoint. Qwen4 releases keep a custom tokenizer class at the root (remote
+    code + tiktoken) and the same vocabulary as a conventional tokenizer, with the Jinja chat template the server
+    renders, in tokenizer-compat/: that copy is used when the root has no tokenizer.json."""
+    compat = os.path.join(model_path, _TOKENIZER_COMPAT)
+    if os.path.isfile(os.path.join(compat, "tokenizer.json")) and not os.path.isfile(os.path.join(model_path, "tokenizer.json")):
+        return os.path.join(compat, name)
+    return os.path.join(model_path, name)
+
+
 def load_tokenizer(model_path: str) -> PreTrainedTokenizerBase:
     from freetoken.models.gguf.reader import gguf_config_source
 
@@ -35,7 +48,10 @@ def load_tokenizer(model_path: str) -> PreTrainedTokenizerBase:
         from freetoken.models.gguf.tokenizer import load_gguf_tokenizer
 
         return load_gguf_tokenizer(gguf_src)
-    tokenizer = AutoTokenizer.from_pretrained(model_path)
+    if tokenizer_file(model_path, "tokenizer.json").startswith(os.path.join(model_path, _TOKENIZER_COMPAT)):
+        tokenizer = AutoTokenizer.from_pretrained(model_path, subfolder=_TOKENIZER_COMPAT)
+    else:
+        tokenizer = AutoTokenizer.from_pretrained(model_path)
     # Some Mistral models store chat_template in a separate JSON file
     if not getattr(tokenizer, "chat_template", None):
         try:

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Download a Qwen3.8-Flash-Next checkpoint with the image's own Hugging Face CLI: nothing to install on the host, the
-# files belong to your user. Run it again after an interruption: files already complete are skipped.
+# Download a Qwen3.8-Flash-Next or Qwen4-35B-A3B checkpoint with the image's own Hugging Face CLI: nothing to install
+# on the host, the files belong to your user. Run it again after an interruption: files already complete are skipped.
 #
 #   rdna3/download.sh <checkpoint> [DIR] [-- extra `hf download` flags]
 #
@@ -8,6 +8,7 @@
 #   nvfp4       RadixArk/Qwen3.8-Flash-Next-NVFP4                            135 GB  ~/models/Qwen3.8-Flash-Next-NVFP4
 #   exl3-3.05   turboderp/Qwen3.8-Flash-Next-exl3, revision 3.05bpw_h5_ng5    85 GB  ~/models/Qwen3.8-Flash-Next-exl3-3.05bpw
 #   exl3-4.05   turboderp/Qwen3.8-Flash-Next-exl3, revision 4.05bpw_h6_ng6   108 GB  ~/models/Qwen3.8-Flash-Next-exl3-4.05bpw
+#   qwen4-35b   RadixArk/Qwen4-35B-A3B-NVFP4 (docs/rdna3/qwen4-35b.md)        47 GB  ~/models/Qwen4-35B-A3B-NVFP4
 #
 # Give the same DIR to `rdna3/serve.sh --model`.
 # HF_TOKEN, when set, is passed on (higher rate limits). --image REF picks another image than freetoken-rdna3:latest.
@@ -31,7 +32,8 @@ case "$which" in
              name=Qwen3.8-Flash-Next-exl3-3.05bpw ;;
   exl3-4.05) repo=turboderp/Qwen3.8-Flash-Next-exl3 rev=4.05bpw_h6_ng6 gb=108 bytes=107463609955
              name=Qwen3.8-Flash-Next-exl3-4.05bpw ;;
-  *) echo "usage: rdna3/download.sh nvfp4|exl3-3.05|exl3-4.05 [DIR]   (see --help)" >&2; exit 2 ;;
+  qwen4-35b) repo=RadixArk/Qwen4-35B-A3B-NVFP4 rev="" gb=47 bytes=46924327472 name=Qwen4-35B-A3B-NVFP4 ;;
+  *) echo "usage: rdna3/download.sh nvfp4|exl3-3.05|exl3-4.05|qwen4-35b [DIR]   (see --help)" >&2; exit 2 ;;
 esac
 dir="${dir:-$HOME/models/$name}"
 

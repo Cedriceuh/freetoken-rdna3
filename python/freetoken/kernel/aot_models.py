@@ -210,6 +210,16 @@ SUPPORTED_MODELS: tuple[AotModel, ...] = (
         arch_aliases=("Qwen4ExpGGUFForCausalLM",),
     ),
     AotModel(
+        # the same architecture as Qwen3.8-Flash-Next at the 35B size (10 QSA of 40 layers)
+        name="RadixArk/Qwen4-35B-A3B-NVFP4",
+        architecture="Qwen4MoeForConditionalGeneration",
+        hidden_size=2048,
+        kv_groups=((2, 256),),
+        top_k=8,
+        moe_intermediate_size=512,
+        expert_formats=(*_NVFP4_FORMATS, "fp8_block"),
+    ),
+    AotModel(
         name="google/gemma-4-26B-A4B-it",
         architecture="Gemma4ForConditionalGeneration",
         hidden_size=2816,

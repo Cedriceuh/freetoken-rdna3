@@ -17,7 +17,7 @@
 #                      profile's VRAM_GIB, a multi-card one the largest cards, largest first)
 #   --image REF        image to run (default freetoken-rdna3:latest, built with Dockerfile.rdna3)
 #   --name NAME        container name (default freetoken-rdna3)
-#   --served-name ID   model id the API reports (default qwen3.8-flash-next)
+#   --served-name ID   model id the API reports (default qwen3.8-flash-next; qwen4-35b-a3b for a Qwen4-35B-A3B checkpoint)
 #   --memory SIZE      container RAM limit (default: the profile's MEMORY)
 #   --vision           accept image input: builds the vision tower on rank 0 (measured on xtx-xt, xtx and xt:
 #                      docs/rdna3/benchmarks.md); images are scaled down to 1024 tokens (one per 32x32 pixels),
@@ -97,17 +97,19 @@ profile_fits() {  # $1 = profile file: true if this machine's GPUs meet its GPUS
   done
 }
 
-ckpt_kind() {  # $1 = checkpoint directory: nvfp4, exl3-<bits> or unknown, from its config.json (nothing without one)
+ckpt_kind() {  # $1 = checkpoint directory: nvfp4, nvfp4-35b (Qwen4-35B-A3B), exl3-<bits> or unknown, from its
+  # config.json (nothing without one)
   local c b
   [ -f "$1/config.json" ] || return 0
   c="$(tr -d ' \t\n' < "$1/config.json")"
   if [[ "$c" == *'"quant_method":"exl3"'* ]]; then
     b="$(grep -o '"bits":[0-9.]*' <<< "$c" | head -1 | cut -d: -f2)"; echo "exl3-${b:-?}"
-  elif [[ "$c" == *'"quant_algo":"NVFP4"'* ]]; then echo nvfp4
+  elif [[ "$c" == *'"quant_algo":"NVFP4"'* ]]; then
+    if [[ "$c" == *'"model_type":"qwen4_moe"'* ]]; then echo nvfp4-35b; else echo nvfp4; fi
   else echo unknown; fi
 }
 
-ckpt_label() { case "$1" in nvfp4) echo NVFP4 ;; exl3-*) echo "EXL3 ${1#exl3-} bpw" ;; *) echo "this checkpoint" ;; esac; }
+ckpt_label() { case "$1" in nvfp4) echo NVFP4 ;; nvfp4-35b) echo "Qwen4-35B-A3B NVFP4" ;; exl3-*) echo "EXL3 ${1#exl3-} bpw" ;; *) echo "this checkpoint" ;; esac; }
 
 # What a server locks in host RAM (all of it is locked), in GiB, right after its start: the experts and the processes
 # (the measured totals of docs/rdna3/limits.md minus the RAM tier, plus 1.2 for what this build keeps in RAM beyond
@@ -119,10 +121,18 @@ ckpt_label() { case "$1" in nvfp4) echo NVFP4 ;; exl3-*) echo "EXL3 ${1#exl3-} b
 # card 7 of 110 MiB, 0.8 GiB), which --low-ram leaves in VRAM. Within 2 GiB of the four measured layouts with the K/V
 # in RAM (EXL3 3.05 bpw 4 x 262k and 1M, NVFP4 3 and 4 x 262k). One 262k conversation takes 262,500 tokens of pool
 # (the decode's spare page included): 6.9 GiB on two cards.
+# Qwen4-35B-A3B NVFP4 (nvfp4-35b), measured on two cards only: 30.5 GiB locked with a 262,528-token K/V pool in RAM,
+# 47.0 with 1,050,048, 32.3 on xtx-xt with the K/V in VRAM. Its K/V takes 11,267 bytes per token and card, its RAM
+# tier 7.3 GiB and its GatedDeltaNet states 1.2 GiB, which leaves 23.8 GiB for the experts and the processes in the
+# three layouts.
 RAM_GDN_HOST=2.2
 RAM_GDN_HOST_ONE=0.8
+ram_kv_bytes() { case "$1" in nvfp4-35b) echo 11267 ;; *) echo 14144 ;; esac; }  # K/V in RAM: bytes per token and card
+ram_tier_two() { case "$1" in nvfp4-35b) echo 7.3 ;; *) echo 9.5 ;; esac; }      # the RAM tier on two cards, GiB
+ram_gdn_two() { case "$1" in nvfp4-35b) echo 1.2 ;; *) echo "$RAM_GDN_HOST" ;; esac; }
 ram_core() {
   case "$1:$2" in
+    2:nvfp4-35b) echo 23.8 ;;
     2:nvfp4) echo 73.7 ;; 2:exl3-3.05) echo 51.7 ;; 2:exl3-4.05) echo 66.7 ;;
     1:nvfp4) echo 69.2 ;; 1:exl3-3.05) echo 47.2 ;; 1:exl3-4.05) echo 62.2 ;;
   esac
@@ -133,11 +143,12 @@ ram_locked() {  # $1 GPUs, $2 checkpoint, $3 K/V pool in host RAM in tokens (0: 
   local c
   c="$(ram_core "$1" "$2")"
   [ -n "$c" ] || return 0
-  LC_ALL=C awk -v c="$c" -v g="$1" -v p="$3" -v h="${4:-262144}" -v s="$RAM_GDN_HOST" -v s1="$RAM_GDN_HOST_ONE" 'BEGIN {
-    t = (h == 0 ? 0 : (g == 2 ? 9.5 : 5 * h / 131072))
+  LC_ALL=C awk -v c="$c" -v g="$1" -v p="$3" -v h="${4:-262144}" -v s="$(ram_gdn_two "$2")" -v s1="$RAM_GDN_HOST_ONE" \
+    -v b="$(ram_kv_bytes "$2")" -v t2="$(ram_tier_two "$2")" 'BEGIN {
+    t = (h == 0 ? 0 : (g == 2 ? t2 : 5 * h / 131072))
     if (g != 2) s = s1
     if (p == 0 && h == 0) s = 0   # --low-ram: the states stay in VRAM
-    printf "%.3f", c + s + (p > 0 ? p * 14144 * g / 1073741824 : t) }'
+    printf "%.3f", c + s + (p > 0 ? p * b * g / 1073741824 : t) }'
 }
 gib() { LC_ALL=C awk -v x="$1" 'BEGIN { printf "%.0f", x }'; }  # a ram_locked value as the messages show it
 # What the machine needs beside the server, measured on the 126 GiB reference machine (journey.md, sections 22 and
@@ -163,8 +174,8 @@ ram_pool_max() {  # $1 GPUs, $2 checkpoint, $3 GiB to leave beside the server: t
   local c
   c="$(ram_core "$1" "$2")"
   [ -n "$c" ] || return 0
-  LC_ALL=C awk -v c="$c" -v g="$1" -v t="$(ram_total)" -v gr="$RAM_GROWTH" -v k="$3" -v s="$RAM_GDN_HOST" \
-    'BEGIN { p = (t - gr - k - c - s) * 1073741824 / (14144 * g); printf "%d", (p > 0 ? p : 0) }'
+  LC_ALL=C awk -v c="$c" -v g="$1" -v t="$(ram_total)" -v gr="$RAM_GROWTH" -v k="$3" -v s="$(ram_gdn_two "$2")" \
+    -v b="$(ram_kv_bytes "$2")" 'BEGIN { p = (t - gr - k - c - s) * 1073741824 / (b * g); printf "%d", (p > 0 ? p : 0) }'
 }
 
 extra_pool() {  # the --kv-reserve-tokens passed after -- (the last one, as ft serve's parser keeps), if any
@@ -182,7 +193,7 @@ conv_line() {  # --check: $2 conversations of 262k with the K/V in RAM for check
   printf '        K/V in RAM: %s, ~%s GiB%s%s: xtx-xt-4x262k%s\n' \
     "$( [ "$2" = 1 ] && echo "1 conversation of 262k" || echo "$2 conversations of 262k at once")" \
     "$(gib "$(ram_locked 2 "$1" $(($2 * 262500)))")" \
-    "$( case "$1:$2" in exl3-3.05:*|nvfp4:[123]) ;; *) echo " (untested)" ;; esac)" "$3" \
+    "$( case "$1:$2" in exl3-3.05:*|nvfp4:[123]|nvfp4-35b:*) ;; *) echo " (untested)" ;; esac)" "$3" \
     "$( [ "$2" = 4 ] || echo " -- --kv-reserve-tokens $(($2 * 262500))")"
 }
 
@@ -332,8 +343,9 @@ check_machine() {  # --check: what this machine has, what is missing, which prof
   kvhost=""
   profile_fits "$HERE/profiles/xtx-xt-4x262k.env" && kvhost=1
   pool="$(extra_pool)"
-  for v in nvfp4 exl3-3.05 exl3-4.05; do
-    [ -z "$kind" ] || [ "$kind" = "$v" ] || continue
+  for v in nvfp4 exl3-3.05 exl3-4.05 nvfp4-35b; do
+    if [ -z "$kind" ]; then [ "$v" != nvfp4-35b ] || continue; else [ "$kind" = "$v" ] || continue; fi
+    [ -n "$(ram_core "$g" "$v")" ] || continue
     locked="$(ram_locked "$g" "$v" 0 "$hk")" n=""
     [ "$(pval "$HERE/profiles/$base.env" TESTED 1)" = 1 ] || n=" (estimated)"
     low="$(ram_locked "$g" "$v" 0 0)"  # --low-ram: without the RAM tier
@@ -446,10 +458,12 @@ check_machine() {  # --check: what this machine has, what is missing, which prof
     else
       case "$kind" in
         nvfp4) ok "Qwen3.8-Flash-Next NVFP4 checkpoint" ;;
+        nvfp4-35b) ok "Qwen4-35B-A3B NVFP4 checkpoint" ;;
         exl3-*) ok "EXL3 checkpoint, ${kind#exl3-} bits per weight" ;;
         *) warn "not one of the checkpoints the profiles are tuned for (NVFP4, EXL3)" ;;
       esac
-      grep -q '"qwen4_exp"' "$model/config.json" || warn "model_type is not qwen4_exp (Qwen3.8-Flash-Next): untested here"
+      grep -q -e '"qwen4_exp"' -e '"qwen4_moe"' "$model/config.json" ||
+        warn "model_type is neither qwen4_exp (Qwen3.8-Flash-Next) nor qwen4_moe (Qwen4-35B-A3B): untested here"
       # every weight file the checkpoint's index names must be there, none half-written
       n=0
       [ ! -f "$model/model.safetensors.index.json" ] ||
@@ -554,6 +568,7 @@ kv="${p_kv:-$ctx}"
 [ "$kv" -ge "$ctx" ] || kv="$ctx"
 if [ -z "${image_set:-}" ] && [ -n "$p_image" ]; then image="$p_image"; fi
 if [ -z "${served_set:-}" ] && [ -n "$p_served" ]; then served="$p_served"; fi
+if [ -z "${served_set:-}" ] && [ -z "$p_served" ] && [ "$(ckpt_kind "$model")" = nvfp4-35b ]; then served="qwen4-35b-a3b"; fi
 [ "$p_tested" = 1 ] || echo "note: profile $profile is UNTESTED (derived from measured profiles, see its header); please report what you measure" >&2
 
 # EXL3 checkpoints on two cards: the expert slices round to 384 / 256, so the card holding 384 bounds the

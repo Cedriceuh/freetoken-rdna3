@@ -25,6 +25,9 @@ profiles turn the MTP head on; `rdna3/serve.sh <profile> --no-mtp` turns it off 
 +46 % on `xtx`, +51 % on `xt`, +2 % on `xtx-xt`, measured on an earlier build than this table
 ([cpu-experts.md](cpu-experts.md)).
 
+The same profiles serve Qwen4-35B-A3B NVFP4, the 35B model of the same family (measured on `xtx-xt-4x262k`:
+[qwen4-35b.md](qwen4-35b.md)).
+
 `ernie55-q3km` (two requests at 32,768 tokens), `ernie55-q3km-1x262k` (one at 262,144), `ernie55-q3km-2x262k` and
 `ernie55-q3km-3x262k` (two and three at 262,144, a 115 GiB container) are another family and do not run `ft serve`:
 the profile sets `ENTRY=pair`

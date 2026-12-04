@@ -10,6 +10,7 @@ connected to it.
 | know if my RAM, GPUs or model will work (FAQ) | [limits.md](limits.md) |
 | understand or adapt a hardware profile | [profiles.md](profiles.md) |
 | serve four 262k conversations at once, or one of 1M | [long-context.md](long-context.md) |
+| run Qwen4-35B-A3B, the 35B model of the same family | [qwen4-35b.md](qwen4-35b.md) |
 | let the CPU compute part of the experts (`--hybrid`, off by default) | [cpu-experts.md](cpu-experts.md) |
 | look up an environment variable this build adds | [options.md](options.md) |
 | see the measurements and how they were taken | [benchmarks.md](benchmarks.md) |

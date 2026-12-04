@@ -12,7 +12,8 @@
   handshake, the GDN boundary carry across prefill chunks, the first qwen4_exp tensor-parallel port that this one was
   rewritten from, and the `Dockerfile.gfx1201` (in that port) that `Dockerfile.rdna3` derives from.
 - **flash-linear-attention**, vendored under `python/freetoken/kernel/fla` as upstream does.
-- **Qwen3.8-Flash-Next** by the Qwen team and its NVFP4 checkpoint by RadixArk; their licenses apply to the weights.
+- **Qwen3.8-Flash-Next** and **Qwen4-35B-A3B** by the Qwen team and their NVFP4 checkpoints by RadixArk; their licenses
+  apply to the weights.
 - **exllamav3** by turboderp ([turboderp-org/exllamav3](https://github.com/turboderp-org/exllamav3), MIT License): the
   EXL3 format and its checkpoints (e.g. turboderp/Qwen3.8-Flash-Next-exl3). The reference codec and the RDNA3 kernels
   here are written from its format description and CUDA sources (bit layout, codebooks, tile order, n-gram rings); no

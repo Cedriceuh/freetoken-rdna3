@@ -372,3 +372,22 @@ def test_exl3_on_an_even_split_profile_gets_a_split(machine, tmp_path):
     assert "FREETOKEN_TP_SPLIT=0.55" in out and "FREETOKEN_TP_SPLIT=0.6" not in out and "TP_SPLIT_DENSE" not in out, out
     out = machine(["xtx-xtx", "--model", "MODEL", "--dry-run"], cards=("xtx", "xtx"))  # NVFP4 halves its 16-row blocks
     assert "FREETOKEN_TP_SPLIT" not in out, out
+
+
+def test_qwen4_35b_checkpoint_has_its_own_ram_figures(machine, tmp_path):
+    # measured on two cards: 32.3 GiB locked on xtx-xt, 47.0 with the 1,050,048-token K/V pool in RAM; the
+    # Qwen3.8-Flash-Next figures (104 GiB for that pool) would call it too much for a 125.7 GiB machine
+    model = tmp_path / "Qwen4-35B-A3B-NVFP4"
+    model.mkdir()
+    (model / "config.json").write_text(
+        '{"model_type": "qwen4_moe", "quantization_config": {"quant_algo": "NVFP4"}}')
+    out = machine(["--check", "--model", str(model)])
+    assert "Qwen4-35B-A3B NVFP4 checkpoint" in out and "untested here" not in out, out
+    assert "Qwen4-35B-A3B NVFP4, xtx-xt (K/V in VRAM): locks ~32 GiB" in out, out
+    assert "K/V in RAM: 4 conversations of 262k at once, ~47 GiB" in out, out
+    out = machine(["xtx-xt-4x262k", "--model", str(model), "--dry-run"], image_id="sha256:" + "1" * 64)
+    assert "--served-model-name qwen4-35b-a3b " in out and "more than this" not in out, out
+    out = machine(["xtx-xt-4x262k", "--model", str(model), "--served-name", "mine", "--dry-run"], image_id="sha256:" + "1" * 64)
+    assert "--served-model-name mine " in out, out
+    out = machine(["xtx-xt-4x262k", "--model", "MODEL", "--dry-run"], image_id="sha256:" + "1" * 64)
+    assert "--served-model-name qwen3.8-flash-next " in out, out

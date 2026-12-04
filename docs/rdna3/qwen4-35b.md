@@ -1,0 +1,74 @@
+# Qwen4-35B-A3B: the 35B model of the same family
+
+Qwen4-35B-A3B ([RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4)) is a
+35B-parameter mixture of experts with about 3B active per token. It has the architecture of Qwen3.8-Flash-Next at a
+smaller size: 40 layers (30 GatedDeltaNet, 10 sparse attention), 256 experts per layer with 8 picked per token, four
+residual streams, the n-gram embedding tables read from disk, an MTP draft head and a vision tower. The checkpoint is
+47 GB on disk. The same `ft serve`, the same profiles and the same options serve it; nothing is tuned for it yet.
+
+Everything on this page was measured on the RX 7900 XTX + RX 7900 XT pair with the `xtx-xt-4x262k` profile (K/V in
+host RAM, MTP head on). One-card profiles, `xtx-xt-1m`, `--hybrid` and `--low-ram` have not been run with this model.
+
+## Running it
+
+```bash
+rdna3/download.sh qwen4-35b                                             # 47 GB into ~/models/Qwen4-35B-A3B-NVFP4
+rdna3/serve.sh --check --model ~/models/Qwen4-35B-A3B-NVFP4             # what fits in your RAM
+rdna3/serve.sh xtx-xt-4x262k --model ~/models/Qwen4-35B-A3B-NVFP4       # four conversations of 262,144 tokens
+rdna3/serve.sh xtx-xt-4x262k --model ~/models/Qwen4-35B-A3B-NVFP4 --vision   # the same, with image input
+```
+
+The API reports the model as `qwen4-35b-a3b` (`--served-name` changes it). Tool calls and thinking use the parsers of
+Qwen3.8-Flash-Next (`qwen3_coder`, `qwen3`), picked automatically; `reasoning_effort` (`low`, `high`, `xhigh`) and
+`chat_template_kwargs: {"enable_thinking": false}` work as the checkpoint's chat template defines them.
+
+## Speeds
+
+One request at a time, `xtx-xt-4x262k`:
+
+| | |
+|---|---|
+| decode, 512 tokens on a short prompt (`rdna3/bench/quick_bench.py`, four runs) | 150-156 tok/s |
+| cold read of 8,352 tokens | 1.26-1.28 s (6,540-6,620 tok/s) |
+| agent turn, ~1.5k new tokens on a cached conversation | 0.22-0.23 s to the first token (0.8-1.1 s the first time after a start) |
+| cold read of 253,124 tokens of source code and documentation | 40.5 s (6,255 tok/s) |
+| decode after those 253k tokens | 174 tok/s (greedy, and at temperature 0.6) |
+| next turn on a cached conversation of 239k-253k tokens | 0.2-1.3 s to the first token |
+
+Four conversations of 223k to 240k tokens started at the same moment (917k tokens in all, real text, `--vision` on):
+all four were read within 147 s, the twelve values asked for at different depths of the four prompts were all
+returned exactly, the following turns started in 0.2-2.1 s and wrote 88-98 tok/s each while the other conversations
+were still being read or answered. No error in the server's log.
+
+Decode is greedy unless said; the same prompt gives the same text from one run to the next.
+
+## Memory
+
+| | VRAM, XTX (24 GiB) | VRAM, XT (20 GiB) | RAM locked |
+|---|---:|---:|---:|
+| after the start, `xtx-xt-4x262k` | 15.4 GiB | 12.4 GiB | 47.0 GiB |
+| after the start, with `--vision` | 15.8 GiB | 12.4 GiB | 49.1 GiB |
+| after four 223k-240k conversations, with `--vision` | 17.0 GiB | 13.7 GiB | 49.5 GiB |
+| after the start, `xtx-xt` (K/V in VRAM) | 20.2 GiB | 17.0 GiB | 32.3 GiB |
+
+Every expert of the model stays in VRAM (the expert cache holds all 10,240 of them), so a decode step waits for none.
+The K/V of this model takes 11,267 bytes per token and card: a 262,144-token conversation costs 5.5 GiB of RAM with
+the K/V in host RAM, and `rdna3/serve.sh --check --model DIR` computes what your machine holds from these figures.
+With `xtx-xt-4x262k` the XTX keeps about 7 GiB free for a desktop.
+
+## What the checkpoint needs from the engine
+
+- **Tokenizer.** The release keeps a tokenizer class of its own at the root (remote code) and a conventional copy with
+  the Jinja chat template in `tokenizer-compat/`. The server loads that copy when the root has no `tokenizer.json`
+  (`freetoken.utils.hf.tokenizer_file`); the draft vocabulary reads the same file.
+- **Architecture name.** `Qwen4MoeForConditionalGeneration` is registered on the Qwen3.8-Flash-Next model class.
+- **Residual streams of 2,048.** The combine of the four streams done inside the host-memory all-reduce
+  (`FREETOKEN_HOST_AR_HC_COMBINE`) accepted widths above 2,048 only; it now takes this model's. With it on and off the
+  model wrote the same text, character for character, on six prompts of about 500 tokens.
+
+## Not measured
+
+- Its answers against the FP8 reference (precision), and any agentic benchmark.
+- The separate draft model published for it (`RadixArk/Qwen4-35B-A3B-Dflash2`): the profiles draft with the
+  checkpoint's own MTP head.
+- A context past 262,144 tokens (the model was trained to 1,048,576).

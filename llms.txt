@@ -27,6 +27,10 @@ build).
 
 ## Docs
 
+- [Qwen4-35B-A3B](docs/rdna3/qwen4-35b.md): the 35B model of the same family from its NVFP4 checkpoint, on the same
+  profiles -- how to run it, the measured speeds (150-156 tok/s, 6.3k tok/s read at 253k tokens) and memory (four
+  262k conversations in ~47 GiB of RAM).
+
 - [ERNIE 5.5 Flash Preview](docs/rdna3/ernie55.md): the 280B MoE from its Q3_K_M GGUF on the two
   cards, split by layers (a process a card) -- why the engine's tensor parallel does not fit it, how to run it,
   and the measured prefill (209-249 tok/s) and decode (6.2 tok/s solo, 10.3-12.8 for two requests).

@@ -712,7 +712,7 @@ struct HostAllReduceHcCombine {
         RuntimeCheck(dt.code == kDLBfloat && dt.bits == 16 && dt.lanes == 1, "hc combine all-reduce: bfloat16");
         const int64_t m = M.unwrap(), hd = H.unwrap(), wn = W.unwrap();
         RuntimeCheck(m >= 1 && m <= 16, "hc combine all-reduce: 1-16 rows");
-        RuntimeCheck(K.unwrap() == 4 * hd && hd % 8 == 0 && hd > 3072 - 1024 && hd <= 4096, "hc combine all-reduce: 4 streams");
+        RuntimeCheck(K.unwrap() == 4 * hd && hd % 8 == 0 && hd > 1024 && hd <= 4096, "hc combine all-reduce: 4 streams");
         RuntimeCheck(C.unwrap() >= 4 && (wn == hd || wn == 4 * hd), "hc combine all-reduce: inject cols, norm weight");
         RuntimeCheck(m * hd * 2 <= slot_bytes && (rank == 0 || rank == 1), "hc combine all-reduce: slot, ranks");
         RuntimeCheck(ahead >= 0 && ahead <= 2, "hc combine all-reduce: ahead must be 0, 1 or 2");

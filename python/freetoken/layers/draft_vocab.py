@@ -19,6 +19,7 @@ import os
 import torch
 
 from freetoken.utils import init_logger
+from freetoken.utils.hf import tokenizer_file
 
 logger = init_logger(__name__)
 
@@ -29,7 +30,7 @@ DRAFT_VOCAB = os.environ.get("FREETOKEN_DRAFT_VOCAB", "0")
 def added_token_ids(model_path: str) -> list[int]:
     """The tokenizer's added tokens (``tokenizer.json``), which the reduced head always scores."""
     try:
-        with open(os.path.join(model_path, "tokenizer.json"), encoding="utf-8") as f:
+        with open(tokenizer_file(model_path, "tokenizer.json"), encoding="utf-8") as f:
             return sorted(int(t["id"]) for t in json.load(f).get("added_tokens", []))
     except (OSError, ValueError, KeyError):
         return []
@@ -55,7 +56,7 @@ def _byte_decoder() -> dict[str, int]:
 def latin_token_ids(model_path: str) -> list[int]:
     """The vocabulary's tokens whose text is Latin script (``_LATIN_RANGES``), and those of a partial UTF-8 character
     (a byte of any script). From ``tokenizer.json``'s byte-level BPE vocabulary."""
-    with open(os.path.join(model_path, "tokenizer.json"), encoding="utf-8") as f:
+    with open(tokenizer_file(model_path, "tokenizer.json"), encoding="utf-8") as f:
         vocab = json.load(f)["model"]["vocab"]
     dec = _byte_decoder()
     out = []

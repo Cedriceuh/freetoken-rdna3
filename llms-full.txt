@@ -182,6 +182,7 @@ connected to it.
 | know if my RAM, GPUs or model will work (FAQ) | [limits.md](limits.md) |
 | understand or adapt a hardware profile | [profiles.md](profiles.md) |
 | serve four 262k conversations at once, or one of 1M | [long-context.md](long-context.md) |
+| run Qwen4-35B-A3B, the 35B model of the same family | [qwen4-35b.md](qwen4-35b.md) |
 | let the CPU compute part of the experts (`--hybrid`, off by default) | [cpu-experts.md](cpu-experts.md) |
 | look up an environment variable this build adds | [options.md](options.md) |
 | see the measurements and how they were taken | [benchmarks.md](benchmarks.md) |
@@ -547,6 +548,9 @@ profiles turn the MTP head on; `rdna3/serve.sh <profile> --no-mtp` turns it off 
 [benchmarks.md](benchmarks.md). `--hybrid` (off by default) has the CPU compute part of the expert misses: NVFP4 decode
 +46 % on `xtx`, +51 % on `xt`, +2 % on `xtx-xt`, measured on an earlier build than this table
 ([cpu-experts.md](cpu-experts.md)).
+
+The same profiles serve Qwen4-35B-A3B NVFP4, the 35B model of the same family (measured on `xtx-xt-4x262k`:
+[qwen4-35b.md](qwen4-35b.md)).
 
 `ernie55-q3km` (two requests at 32,768 tokens), `ernie55-q3km-1x262k` (one at 262,144), `ernie55-q3km-2x262k` and
 `ernie55-q3km-3x262k` (two and three at 262,144, a 115 GiB container) are another family and do not run `ft serve`:
@@ -5457,7 +5461,8 @@ only (more ranks would use RCCL). Nothing beyond two GPUs has been run.
 ## Other models?
 
 The profiles are tuned for Qwen3.8-Flash-Next NVFP4 (the tuned kernel tiles, the chunk sizes and the memory ratios are
-this model's). Other models FreeToken supports ([models.md](../models.md)) should load with upstream's behavior plus
+this model's). Qwen4-35B-A3B NVFP4, the 35B model of the same family, runs on the same profiles: 150-156 tok/s and four
+262k conversations in ~47 GiB of RAM on `xtx-xt-4x262k` ([qwen4-35b.md](qwen4-35b.md)). Other models FreeToken supports ([models.md](../models.md)) should load with upstream's behavior plus
 the ROCm fixes (untested here); the tuning options may or may not apply to them.
 
 ## Images (vision)?
@@ -6536,6 +6541,18 @@ Line counts here are on top of the lines listed in the sections above.
 | `rdna3/tests/vram_release_check.py` | new | GPU check: fill a card, release, allocate again, copy from RAM, read back twice (torch only), or `--engine`: the engine's int8 conversion and compaction on a model of linears |
 | `tests/layers/test_int8_weight_only.py`, `tests/utils/test_vram_release.py`, `tests/models/qwen4_exp/test_ple.py`, `tests/models/qwen4_exp/test_tp_uneven.py`, `tests/rdna3/test_serve_sh.py` | 37/0, new, 23/0, 51/0, 32/4 | the read-back (a copy made again, one that never holds, a late write), the settle time, damaged hash constants, the dense shares and the attention on one rank, an integrated GPU and EXL3 on an even-split profile on the fake machine |
 
+## Qwen4-35B-A3B on the same profiles
+
+| File | Lines | Change |
+|---|---:|---|
+| `python/freetoken/models/register.py`, `kernel/aot_models.py`, `server/args.py` | 11/0, 10/0, 2/2 | `Qwen4MoeForConditionalGeneration` (model type `qwen4_moe`) registered on the Qwen3.8-Flash-Next model, its kernels in the ahead-of-time list, its tool-call and reasoning parsers those of Qwen3.8-Flash-Next |
+| `python/freetoken/utils/hf.py`, `layers/draft_vocab.py` | 17/1, 3/2 | `tokenizer_file`: a checkpoint whose root has no `tokenizer.json` and that ships `tokenizer-compat/` is tokenized, and its chat template read, from that directory |
+| `python/freetoken/kernel/csrc/jit/host_allreduce.cuh`, `kernel/host_allreduce.py` | 1/1, 1/1 | the stream combine inside the host-memory all-reduce takes stream widths from 1,032 (this model's is 2,048); the same text with it on and off |
+| `rdna3/serve.sh`, `rdna3/download.sh` | 28/13, 4/2 | the checkpoint kind `nvfp4-35b` with its measured RAM figures (`--check`, the warning at start), the served name `qwen4-35b-a3b`; `download.sh qwen4-35b` |
+| `tests/tokenizer/test_tokenizer_compat.py`, `tests/server/test_parser_auto_selection.py`, `tests/rdna3/test_serve_sh.py` | new, 7/0, 19/0 | the compat tokenizer and a root tokenizer that wins, the parsers picked for the architecture, the RAM lines and the served name on the fake machine |
+
+Measurements: [qwen4-35b.md](qwen4-35b.md).
+
 ## Tooling and documentation
 
 | File | Change |
@@ -7047,6 +7064,86 @@ The environment switches are in [options.md](options.md#ernie-55-flash-entrypair
 
 ---
 
+<!-- file: docs/rdna3/qwen4-35b.md -->
+
+# Qwen4-35B-A3B: the 35B model of the same family
+
+Qwen4-35B-A3B ([RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4)) is a
+35B-parameter mixture of experts with about 3B active per token. It has the architecture of Qwen3.8-Flash-Next at a
+smaller size: 40 layers (30 GatedDeltaNet, 10 sparse attention), 256 experts per layer with 8 picked per token, four
+residual streams, the n-gram embedding tables read from disk, an MTP draft head and a vision tower. The checkpoint is
+47 GB on disk. The same `ft serve`, the same profiles and the same options serve it; nothing is tuned for it yet.
+
+Everything on this page was measured on the RX 7900 XTX + RX 7900 XT pair with the `xtx-xt-4x262k` profile (K/V in
+host RAM, MTP head on). One-card profiles, `xtx-xt-1m`, `--hybrid` and `--low-ram` have not been run with this model.
+
+## Running it
+
+```bash
+rdna3/download.sh qwen4-35b                                             # 47 GB into ~/models/Qwen4-35B-A3B-NVFP4
+rdna3/serve.sh --check --model ~/models/Qwen4-35B-A3B-NVFP4             # what fits in your RAM
+rdna3/serve.sh xtx-xt-4x262k --model ~/models/Qwen4-35B-A3B-NVFP4       # four conversations of 262,144 tokens
+rdna3/serve.sh xtx-xt-4x262k --model ~/models/Qwen4-35B-A3B-NVFP4 --vision   # the same, with image input
+```
+
+The API reports the model as `qwen4-35b-a3b` (`--served-name` changes it). Tool calls and thinking use the parsers of
+Qwen3.8-Flash-Next (`qwen3_coder`, `qwen3`), picked automatically; `reasoning_effort` (`low`, `high`, `xhigh`) and
+`chat_template_kwargs: {"enable_thinking": false}` work as the checkpoint's chat template defines them.
+
+## Speeds
+
+One request at a time, `xtx-xt-4x262k`:
+
+| | |
+|---|---|
+| decode, 512 tokens on a short prompt (`rdna3/bench/quick_bench.py`, four runs) | 150-156 tok/s |
+| cold read of 8,352 tokens | 1.26-1.28 s (6,540-6,620 tok/s) |
+| agent turn, ~1.5k new tokens on a cached conversation | 0.22-0.23 s to the first token (0.8-1.1 s the first time after a start) |
+| cold read of 253,124 tokens of source code and documentation | 40.5 s (6,255 tok/s) |
+| decode after those 253k tokens | 174 tok/s (greedy, and at temperature 0.6) |
+| next turn on a cached conversation of 239k-253k tokens | 0.2-1.3 s to the first token |
+
+Four conversations of 223k to 240k tokens started at the same moment (917k tokens in all, real text, `--vision` on):
+all four were read within 147 s, the twelve values asked for at different depths of the four prompts were all
+returned exactly, the following turns started in 0.2-2.1 s and wrote 88-98 tok/s each while the other conversations
+were still being read or answered. No error in the server's log.
+
+Decode is greedy unless said; the same prompt gives the same text from one run to the next.
+
+## Memory
+
+| | VRAM, XTX (24 GiB) | VRAM, XT (20 GiB) | RAM locked |
+|---|---:|---:|---:|
+| after the start, `xtx-xt-4x262k` | 15.4 GiB | 12.4 GiB | 47.0 GiB |
+| after the start, with `--vision` | 15.8 GiB | 12.4 GiB | 49.1 GiB |
+| after four 223k-240k conversations, with `--vision` | 17.0 GiB | 13.7 GiB | 49.5 GiB |
+| after the start, `xtx-xt` (K/V in VRAM) | 20.2 GiB | 17.0 GiB | 32.3 GiB |
+
+Every expert of the model stays in VRAM (the expert cache holds all 10,240 of them), so a decode step waits for none.
+The K/V of this model takes 11,267 bytes per token and card: a 262,144-token conversation costs 5.5 GiB of RAM with
+the K/V in host RAM, and `rdna3/serve.sh --check --model DIR` computes what your machine holds from these figures.
+With `xtx-xt-4x262k` the XTX keeps about 7 GiB free for a desktop.
+
+## What the checkpoint needs from the engine
+
+- **Tokenizer.** The release keeps a tokenizer class of its own at the root (remote code) and a conventional copy with
+  the Jinja chat template in `tokenizer-compat/`. The server loads that copy when the root has no `tokenizer.json`
+  (`freetoken.utils.hf.tokenizer_file`); the draft vocabulary reads the same file.
+- **Architecture name.** `Qwen4MoeForConditionalGeneration` is registered on the Qwen3.8-Flash-Next model class.
+- **Residual streams of 2,048.** The combine of the four streams done inside the host-memory all-reduce
+  (`FREETOKEN_HOST_AR_HC_COMBINE`) accepted widths above 2,048 only; it now takes this model's. With it on and off the
+  model wrote the same text, character for character, on six prompts of about 500 tokens.
+
+## Not measured
+
+- Its answers against the FP8 reference (precision), and any agentic benchmark.
+- The separate draft model published for it (`RadixArk/Qwen4-35B-A3B-Dflash2`): the profiles draft with the
+  checkpoint's own MTP head.
+- A context past 262,144 tokens (the model was trained to 1,048,576).
+
+
+---
+
 <!-- file: docs/rdna3/credits.md -->
 
 # Credits
@@ -7063,7 +7160,8 @@ The environment switches are in [options.md](options.md#ernie-55-flash-entrypair
   handshake, the GDN boundary carry across prefill chunks, the first qwen4_exp tensor-parallel port that this one was
   rewritten from, and the `Dockerfile.gfx1201` (in that port) that `Dockerfile.rdna3` derives from.
 - **flash-linear-attention**, vendored under `python/freetoken/kernel/fla` as upstream does.
-- **Qwen3.8-Flash-Next** by the Qwen team and its NVFP4 checkpoint by RadixArk; their licenses apply to the weights.
+- **Qwen3.8-Flash-Next** and **Qwen4-35B-A3B** by the Qwen team and their NVFP4 checkpoints by RadixArk; their licenses
+  apply to the weights.
 - **exllamav3** by turboderp ([turboderp-org/exllamav3](https://github.com/turboderp-org/exllamav3), MIT License): the
   EXL3 format and its checkpoints (e.g. turboderp/Qwen3.8-Flash-Next-exl3). The reference codec and the RDNA3 kernels
   here are written from its format description and CUDA sources (bit layout, codebooks, tile order, n-gram rings); no

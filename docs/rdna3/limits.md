@@ -129,7 +129,8 @@ only (more ranks would use RCCL). Nothing beyond two GPUs has been run.
 ## Other models?
 
 The profiles are tuned for Qwen3.8-Flash-Next NVFP4 (the tuned kernel tiles, the chunk sizes and the memory ratios are
-this model's). Other models FreeToken supports ([models.md](../models.md)) should load with upstream's behavior plus
+this model's). Qwen4-35B-A3B NVFP4, the 35B model of the same family, runs on the same profiles: 150-156 tok/s and four
+262k conversations in ~47 GiB of RAM on `xtx-xt-4x262k` ([qwen4-35b.md](qwen4-35b.md)). Other models FreeToken supports ([models.md](../models.md)) should load with upstream's behavior plus
 the ROCm fixes (untested here); the tuning options may or may not apply to them.
 
 ## Images (vision)?

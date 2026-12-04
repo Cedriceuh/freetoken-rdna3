@@ -64,7 +64,7 @@ def max_bytes() -> int:
 def _module():
     return load_jit(
         "host_allreduce",
-        "v21",  # v2: alignas(16) out buffer; v3: optional wait log; v6: the peer's chunks loaded ahead; v11: all-gather, hc combine; v15: mid-size
+        "v22",  # v22: hc combine for stream widths from 1032; v2: alignas(16) out buffer; v3: optional wait log; v6: the peer's chunks loaded ahead; v11: all-gather, hc combine; v15: mid-size
         cuda_files=["host_allreduce.cuh"],
         cuda_wrappers=[("run", "&HostAllReduce::run"), ("gather", "&HostAllGather::run"),
                        ("hc_combine", "&HostAllReduceHcCombine::run"), ("mid", "&HostAllReduceMid::run"),
