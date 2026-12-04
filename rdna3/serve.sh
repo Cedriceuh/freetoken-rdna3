@@ -97,6 +97,18 @@ profile_fits() {  # $1 = profile file: true if this machine's GPUs meet its GPUS
   done
 }
 
+pair_fits() {  # $1 = an ENTRY=pair profile: true if the machine's cards meet its VRAM_GIB in any order
+  local r=0 m
+  local -a need cards
+  mapfile -t need < <(pval "$1" VRAM_GIB 0 | tr ' ' '\n' | sort -nr)
+  mapfile -t cards < <(pick_gpus | sort -k2,2nr)
+  [ "${#cards[@]}" -ge "${#need[@]}" ] || return 1
+  for m in "${need[@]}"; do
+    LC_ALL=C awk -v v="$(cut -d' ' -f2 <<< "${cards[$r]}")" -v m="$m" 'BEGIN { exit !(v >= m * 1073741824 * 0.97) }' || return 1
+    r=$((r + 1))
+  done
+}
+
 ckpt_kind() {  # $1 = checkpoint directory: nvfp4, nvfp4-35b (Qwen4-35B-A3B), exl3-<bits> or unknown, from its
   # config.json (nothing without one)
   local c b
@@ -316,6 +328,10 @@ check_machine() {  # --check: what this machine has, what is missing, which prof
         fail "profile $profile needs $(pval "$HERE/profiles/$profile.env" GPUS 1) GPU(s) with $(pval "$HERE/profiles/$profile.env" VRAM_GIB 0) GiB"
     else
       printf '        suggested: %s\n' "$best"
+      # the profiles that run a family's own server pin their card order (GPU_ORDER), so the rule above skips them
+      pair="$(for f in "$HERE"/profiles/*.env; do
+        if [ "$(pval "$f" ENTRY engine)" = pair ] && pair_fits "$f"; then basename "$f" .env; fi; done | paste -sd, | sed 's/,/, /g')"
+      [ -z "$pair" ] || printf '        ERNIE 5.5 Flash Preview, a server of its own (docs/rdna3/ernie55.md): %s\n' "$pair"
     fi
   fi
 
@@ -507,13 +523,13 @@ while [ $# -gt 0 ]; do
     --low-ram) low_ram=1; shift ;;
     --check) check=1; shift ;;
     --list)
-      printf '%-14s %-4s %9s %9s  %-8s %s\n' profile GPUs context "K/V pool" status description
+      printf '%-20s %-4s %9s %9s  %-8s %s\n' profile GPUs context "K/V pool" status description
       for f in "$HERE"/profiles/*.env; do
         awk -v n="$(basename "$f" .env)" -F= '
           NR == 1 { sub(/^# /, ""); d = $0 }
           /^(GPUS|CTX|KV_TOKENS|TESTED)=/ { v = $2; sub(/[ \t]*#.*/, "", v); k[$1] = v }
           END { c = k["CTX"] ? k["CTX"] : 131072; s = (k["TESTED"] == "0") ? "untested" : "measured"
-                printf "%-14s %-4s %9s %9s  %-8s %s\n", n, k["GPUS"] ? k["GPUS"] : 1, c, k["KV_TOKENS"] ? k["KV_TOKENS"] : c, s, d }' "$f"
+                printf "%-20s %-4s %9s %9s  %-8s %s\n", n, k["GPUS"] ? k["GPUS"] : 1, c, k["KV_TOKENS"] ? k["KV_TOKENS"] : c, s, d }' "$f"
       done
       exit 0 ;;
     --list-gpus) while read -r v; do
