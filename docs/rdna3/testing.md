@@ -17,6 +17,14 @@ the NVFP4 checkpoint, on an earlier build than the [benchmarks.md](benchmarks.md
 3.86-3.88 s for the cold read and 0.86-0.88 s for the agent turn, tool call parsed. On a fresh image the first run can
 be slower (one-time kernel preparation): run it twice.
 
+## Measuring a server's RAM
+
+`rdna3/tools/ram-locked.sh [CONTAINER] [--samples N] [--every SECONDS]` prints what a running server's container
+locks (and, for comparison, its anonymous and shared memory, its page cache and the machine's `Mlocked` count). The
+docs' RAM figures are its `locked` column read once `/health` answers `ok` and before the first request, rounded to
+the whole GiB; a documented figure changes only when a new reading differs by more than 1 GiB
+([limits.md](limits.md#how-the-ram-figures-are-taken)).
+
 ## CPU test suite
 
 ```bash

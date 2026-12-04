@@ -43,8 +43,8 @@ which pool fits in your RAM.
 ## What they cost
 
 - **RAM.** The K/V takes 14,144 bytes per token on each card, so 6.9 GiB per 262k conversation on two cards and ~26 GiB
-  for 1M tokens, all of it locked. Measured with EXL3 3.05 bpw: ~77 GiB of RAM locked by `xtx-xt-4x262k`, ~75 GiB by
-  `xtx-xt-1m`. The NVFP4 checkpoint's experts alone take 63 GiB: on the 126 GiB reference machine three conversations
+  for 1M tokens, all of it locked. With EXL3 3.05 bpw `xtx-xt-4x262k` locks ~82 GiB (81.7 measured) and `xtx-xt-1m`
+  ~80 GiB by `rdna3/serve.sh --check`'s count (77 and 75 GiB measured on earlier builds). The NVFP4 checkpoint's experts alone take 63 GiB: on the 126 GiB reference machine three conversations
   fit (`rdna3/serve.sh xtx-xt-4x262k --model DIR -- --kv-reserve-tokens 787500`, 97 GiB locked after the start, with
   little else running), or two to keep room (`525000`); four, with benchmark tools beside them, ran it out
   of memory. `xtx-xt-1m` is untested with NVFP4. How to count for your machine:

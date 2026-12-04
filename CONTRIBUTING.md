@@ -19,7 +19,7 @@ Thanks for helping! The most useful contributions right now:
   and time to first token, with the commands.
 - **New behavior behind an environment variable**, off by default unless it is bit-exact or validated on an agentic
   workload, documented in
-  [options.md](docs/rdna3/options.md).
+  [options.md](docs/rdna3/options.md) (a switch that is on by default: [options-internals.md](docs/rdna3/options-internals.md)).
 - **Bug fixes** come with a test that fails before and passes after, where the code allows it.
 - Commit messages: [Conventional Commits](https://www.conventionalcommits.org/) (`fix(sampler): ...`), imperative,
   lowercase.

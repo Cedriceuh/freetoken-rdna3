@@ -261,8 +261,8 @@ RAM: locked while serving;
 | decode, `xtx-xt` / `xtx` / `xt` | 107-133 / 45-54 / 36-42 tok/s | 134-168 / 67-74 / 52-58 tok/s | 118-128 / 46-59 / 36-45 tok/s |
 | reading a new block, `xtx-xt` | 3100-4020 tok/s | 3480-3770 tok/s | 3190-3740 tok/s |
 | agent turn, first token, `xtx-xt` | 0.56-0.65 s | 0.44-0.46 s | 0.57-0.69 s |
-| RAM locked, `xtx-xt` / one card | 85 / 74 GiB | 64 / 53 GiB | 77 / 67 GiB |
-| expert cache per card, `xtx-xt` | 8.1k | 10.1k (an earlier build) | 7.5k (an earlier build) |
+| RAM locked, `xtx-xt` / one card | 85 / 74 GiB | 63 / 53 GiB | 77 / 67 GiB |
+| expert cache per card, `xtx-xt` | 8.1k | 11.3k | 7.5k (an earlier build) |
 | agentic benchmark (29 bugs) | 12 and 18 (two runs) | 13 (one run) | 12 (one run) |
 
 The agentic benchmark scores come from earlier builds than the other rows. The checkpoints answer differently, so the MTP head

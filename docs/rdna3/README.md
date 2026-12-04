@@ -11,8 +11,10 @@ connected to it.
 | understand or adapt a hardware profile | [profiles.md](profiles.md) |
 | serve four 262k conversations at once, or one of 1M | [long-context.md](long-context.md) |
 | run Qwen4-35B-A3B, the 35B model of the same family | [qwen4-35b.md](qwen4-35b.md) |
+| run ERNIE 5.5 Flash Preview, a 280B model with its own server | [ernie55.md](ernie55.md) |
 | let the CPU compute part of the experts (`--hybrid`, off by default) | [cpu-experts.md](cpu-experts.md) |
-| look up an environment variable this build adds | [options.md](options.md) |
+| know what an option costs in RAM and VRAM | [options.md](options.md#at-a-glance-what-each-choice-costs-in-ram-and-vram) |
+| look up an environment variable this build adds | [options.md](options.md) (the ones you or a profile set), [options-internals.md](options-internals.md) (the switches on by default), [ernie55.md](ernie55.md#environment-variables) (ERNIE 5.5 Flash Preview's) |
 | see the measurements and how they were taken | [benchmarks.md](benchmarks.md) |
 | understand what changed in the engine, and why | [how-it-works.md](how-it-works.md), [decisions.md](decisions.md) |
 | know what was tried and dropped (dated history) | [journey.md](journey.md) |
@@ -26,10 +28,13 @@ Upstream FreeToken's own documentation is in the parent directory ([install](../
 
 ## Terms used in these pages
 
+The sizes in this table are Qwen3.8-Flash-Next's, the model most pages describe; Qwen4-35B-A3B has the same parts at
+a smaller size ([qwen4-35b.md](qwen4-35b.md)), ERNIE 5.5 Flash Preview its own ([ernie55.md](ernie55.md)).
+
 | Term | Meaning |
 |---|---|
 | profile | one file in `rdna3/profiles/` with every setting for one GPU setup (`xtx-xt`, `xtx`, ...) |
-| checkpoint | one quantized version of the model's weights: NVFP4, EXL3 3.05 bpw or EXL3 4.05 bpw |
+| checkpoint | one quantized version of a model's weights: NVFP4, EXL3 3.05 bpw or EXL3 4.05 bpw for Qwen3.8-Flash-Next, NVFP4 for Qwen4-35B-A3B, a Q3_K_M GGUF for ERNIE 5.5 Flash Preview |
 | TP | tensor parallelism: every layer split over the GPUs, which work on every token together |
 | TG / decode | generating tokens, in tokens/s |
 | PP / prefill | reading the prompt (prompt processing), in tokens/s or as time to first token |
@@ -49,3 +54,6 @@ Upstream FreeToken's own documentation is in the parent directory ([install](../
 | LDS | the GPU's on-chip shared memory (64 KiB per work group on RDNA3) |
 | FTW | FreeToken's own weight format |
 | RAM tier | this build's copy of evicted conversations in system RAM (`FREETOKEN_HOST_KV`) |
+| K/V in RAM | the profiles that keep the attention K/V of every conversation in system RAM instead of VRAM (`xtx-xt-4x262k`, `xtx-xt-1m`; `FREETOKEN_QSA_KV_HOST`), so several full contexts fit at once ([long-context.md](long-context.md)) |
+| locked RAM | RAM the server holds for good: it cannot be swapped or given back while the server runs |
+| rank | one of the two processes of a two-card server, one per card; rank 0 is the larger card |

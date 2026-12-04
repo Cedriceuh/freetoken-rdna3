@@ -99,9 +99,26 @@ With `xtx-xt-4x262k` the XTX keeps about 7 GiB free for a desktop.
   (`FREETOKEN_HOST_AR_HC_COMBINE`) accepted widths above 2,048 only; it now takes this model's. With it on and off the
   model wrote the same text, character for character, on six prompts of about 500 tokens.
 
+## The DFlash2 draft model: slower than the MTP head here
+
+`RadixArk/Qwen4-35B-A3B-Dflash2` (five layers, 0.4B parameters, a block of 8 tokens a pass) is a causal DFlash 2 draft,
+a variant `--speculative-algorithm dflash` refuses. Tried with an experimental change that is not in the tree (a block
+row attending only the rows before it), on one RX 7900 XTX, since that draft path runs on one card only. Eight greedy
+600-token answers with thinking off (code in three languages, French and English prose, JSON, a proof), the second of
+two rounds:
+
+| `xtx` | tok/s over the eight answers | each answer | tokens kept a step |
+|---|---:|---:|---:|
+| no drafts (`--no-mtp`) | 102.1 | 101.8-102.4 | 1 |
+| MTP head (the profile) | 154.2 | 135-162 | 1.7-2.0 |
+| DFlash2 draft | 100.5 | 72-190 | 1.9-2.8 |
+
+The draft keeps a little more than the MTP head but its step is about twice as long (8 rows verified through the
+per-layer loop, ~22 ms against ~12 ms), so it only wins where the text is very predictable (the proof: 190 tok/s).
+Its card reports 4.3-5.8 tokens a step on math and code benchmarks with thinking on; whether the gap comes from the
+text or from the experimental change was not settled, and its answers were not the same text as the two other rows'.
+
 ## Not measured
 
 - Its answers against the FP8 reference (precision), and any agentic benchmark.
-- The separate draft model published for it (`RadixArk/Qwen4-35B-A3B-Dflash2`): the profiles draft with the
-  checkpoint's own MTP head.
 - A context past 262,144 tokens (the model was trained to 1,048,576).

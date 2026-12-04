@@ -3,9 +3,15 @@
 ## Unreleased
 
 What each change measured, and how it was found: [docs/rdna3/journey.md](docs/rdna3/journey.md); every switch:
-[docs/rdna3/options.md](docs/rdna3/options.md).
+[docs/rdna3/options.md](docs/rdna3/options.md) and
+[docs/rdna3/options-internals.md](docs/rdna3/options-internals.md).
 
 ### New
+
+- `rdna3/tools/ram-locked.sh`: the RAM a running server locks, counted on its container alone; the docs' RAM figures
+  are taken with it, one way ([limits.md](docs/rdna3/limits.md#how-the-ram-figures-are-taken)).
+- `rdna3/serve.sh --check` names the ERNIE 5.5 Flash Preview profiles the machine's cards can run; `--list` shows them
+  as measured.
 
 - EXL3 checkpoints of Qwen3.8-Flash-Next (`turboderp/Qwen3.8-Flash-Next-exl3`, 3.05 and 4.05 bpw), nothing to switch
   on: the routed experts stay in EXL3 behind Triton kernels for gfx1100, the other linears are decoded to bf16 at load.

@@ -2,11 +2,13 @@
 
 > A tuned build of the FreeToken Mixture-of-Experts inference engine for AMD Radeon RX 7900 XTX / 7900 XT (RDNA3,
 > gfx1100, ROCm), serving Qwen3.8-Flash-Next (125B-parameter MoE) from its NVFP4 checkpoint or EXL3 checkpoints at
-> 3.05 / 4.05 bits per weight, on one or two consumer GPUs, with an OpenAI- and Anthropic-compatible API. With NVFP4
+> 3.05 / 4.05 bits per weight, on one or two consumer GPUs, with an OpenAI- and Anthropic-compatible API; the same
+> profiles serve Qwen4-35B-A3B (NVFP4), and ERNIE 5.5 Flash Preview (280B, Q3_K_M GGUF) has a server and profiles of
+> its own. The figures below are Qwen3.8-Flash-Next's. With NVFP4
 > on an RX 7900 XTX + RX 7900 XT and the model's MTP head drafting tokens (on by default): 122 tok/s decode at the
 > sampling `rdna3/serve.sh` gives (79 without the head), 107-133 tok/s greedy up to 260k tokens of context, 2.36 s to
-> read a cold 8.3k-token prompt (~3530 tok/s), up to 4 concurrent requests; uses ~83 GiB of system RAM for this model.
-> EXL3 3.05 bpw on the same cards: 134-168 tok/s greedy up to 260k tokens, ~62 GiB of RAM.
+> read a cold 8.3k-token prompt (~3530 tok/s), up to 4 concurrent requests; locks ~85 GiB of system RAM for this model.
+> EXL3 3.05 bpw on the same cards: 134-168 tok/s greedy up to 260k tokens, ~63 GiB of RAM.
 
 Key facts: the engine keeps every expert in pinned system RAM (~63 GiB for this model in NVFP4, ~43 GiB with the EXL3
 3.05 bpw checkpoint; each rank pins its own share) and caches the most used experts in VRAM; two cards run
@@ -36,10 +38,11 @@ build).
   cards, split by layers (a process a card) -- why the engine's tensor parallel does not fit it, how to run it,
   and the measured prefill (209-249 tok/s) and decode (6.2 tok/s solo, 10.3-12.8 for two requests).
 
-- [README](README.md): what it is, what you need, quick start, what you can do, which profile and checkpoint, speed
+- [README](README.md): what it is, which model, what you need, quick start, what you can do, which profile and checkpoint, what the options cost, speed
 - [Getting started](docs/rdna3/getting-started.md): machine check (`serve.sh --check`), host settings, image build, model download (`rdna3/download.sh`), first run, options, clients (OpenCode, Claude Code, Python), systemd, updating
 - [Profiles](docs/rdna3/profiles.md): every setting of each hardware profile, why, and how to adapt to other cards
-- [Options](docs/rdna3/options.md): every environment variable this build adds, default, measured effect, exactness
+- [Options](docs/rdna3/options.md): first a table of what each launcher flag and profile setting costs in system RAM and VRAM, then the environment variables a user or a profile sets, default, measured effect, exactness
+- [Options, internals](docs/rdna3/options-internals.md): the kernel and path switches that are on by default, each with its measured effect and exactness; to bisect a problem, not to run a server
 - [Benchmarks](docs/rdna3/benchmarks.md): method, depth sweeps per profile, parallel agents, precision, memory
 - [How it works](docs/rdna3/how-it-works.md): memory layout, decode step, split, all-reduce, prefill, sampler, RAM tier, EXL3 checkpoints
 - [Decisions](docs/rdna3/decisions.md): each design choice with alternatives, pros, cons and the deciding measurement
@@ -59,6 +62,7 @@ build).
 
 - [rdna3/serve.sh](rdna3/serve.sh): launcher (profile -> docker run + ft serve; GPU choice from the KFD topology; `--check` inspects the machine and suggests a profile)
 - [rdna3/download.sh](rdna3/download.sh): checkpoint download with the image's Hugging Face CLI
+- [rdna3/tools/ram-locked.sh](rdna3/tools/ram-locked.sh): the RAM a running server locks, counted on its container alone (how the docs' RAM figures are taken)
 - [rdna3/profiles/](rdna3/profiles/): one env file per hardware setup (`TESTED=0` marks derived, unmeasured ones)
 - [Dockerfile.rdna3](Dockerfile.rdna3): the ROCm image (base pinned by digest, records its commit)
 - [distributed/split.py](python/freetoken/distributed/split.py): uneven tensor-parallel split
@@ -68,7 +72,8 @@ build).
 - [kvcache/host_kv_pool.py](python/freetoken/kvcache/host_kv_pool.py) + [kvcache/hybrid_radix_cache.py](python/freetoken/kvcache/hybrid_radix_cache.py): conversations kept in RAM
 - [moe/fused_nvfp4.py](python/freetoken/moe/fused_nvfp4.py): the NVFP4 expert path, tuned prefill tiles, blocked prefill; [kernel/nvfp4_moe.py](python/freetoken/kernel/nvfp4_moe.py): its launches and the tuned decode tiles
 - [kernel/triton/exl3.py](python/freetoken/kernel/triton/exl3.py) + [layers/quantization/exl3_codec.py](python/freetoken/layers/quantization/exl3_codec.py): EXL3 checkpoints: trellis kernels for gfx1100 and the torch reference; [models/exl3_weights.py](python/freetoken/models/exl3_weights.py) loads them
-- [models/qwen4_exp/](python/freetoken/models/qwen4_exp/): Qwen3.8-Flash-Next (tensor-parallel port, PLE)
+- [models/qwen4_exp/](python/freetoken/models/qwen4_exp/): Qwen3.8-Flash-Next and Qwen4-35B-A3B (tensor-parallel port, PLE)
+- [models/ernie55/](python/freetoken/models/ernie55/): ERNIE 5.5 Flash Preview and its server (`pair_server.py`, a layer split with a process a card)
 - [engine/engine.py](python/freetoken/engine/engine.py): memory planning, rank token broadcast, int8 conversion
 - [rdna3/tests/](rdna3/tests/), [rdna3/bench/](rdna3/bench/): GPU checks and micro-benchmarks; `rdna3/bench/quick_bench.py` measures a running server
 

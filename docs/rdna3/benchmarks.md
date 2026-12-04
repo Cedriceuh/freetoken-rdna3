@@ -102,7 +102,7 @@ prompt's tokens ([how-it-works.md](how-it-works.md#short-chunks-agent-turns)).
 | 123.9k | 45.9 / 39.4 | 2535 / 2609 | 1.27 / 1.28 s | 36.1 / 32.4 | 2313 / 2371 | 1.39 / 1.42 s |
 
 PP is the same with and without the head within 5 %; one card reads 8k-token chunks (16k on two). Without the head
-the servers fill the PLE rows before each launch (`FREETOKEN_PLE_SYNC` in [options.md](options.md)).
+the servers fill the PLE rows before each launch (`FREETOKEN_PLE_SYNC` in [options-internals.md](options-internals.md#qwen38-flash-next-specifics)).
 
 ## Depth sweep, EXL3 checkpoints
 
@@ -349,19 +349,20 @@ passes (first token in 3.2-3.3 s).
 
 VRAM is the driver's count (`mem_info_vram_used`) sampled twice a second over a depth sweep to 248k: the ~2 GiB left
 free per card while decoding is the prefill's working memory, which a deep 16k-token chunk uses almost entirely (56 MiB
-left on the XT). Host RAM is the kernel's `Mlocked` count after start.
+left on the XT). Host RAM is what the server's container locks after its start
+([how it is counted](limits.md#how-the-ram-figures-are-taken)).
 
-**Every profile and checkpoint** (one server each, `rdna3/serve.sh`): RAM is the growth of the kernel's `Mlocked` count
-from before the start to after it, and the expert cache the planned size, of 24,576 experts (the same on both cards:
+**Every profile and checkpoint** (one server each, `rdna3/serve.sh`): RAM is what the server locks after its start, to the
+whole GiB ([how it is counted](limits.md#how-the-ram-figures-are-taken)), and the expert cache the planned size, of 24,576 experts (the same on both cards:
 each rank plans on its own free memory, then both take the smaller plan), both from the servers of the summary above
-(`xtx-xt` at 262,144 tokens of context); VRAM, from an earlier build, is the highest `mem_info_vram_used` sampled every
+(`xtx-xt` at 262,144 tokens of context; the `xtx-xt` figures of NVFP4 and EXL3 3.05 bpw are the current build's); VRAM, from an earlier build, is the highest `mem_info_vram_used` sampled every
 50 ms over an agent-like first turn (a title request decoding while a ~21k-token prompt is read), the decode answers,
 `quick_bench.py` and the depth sweep, the desktop's share included.
 
 | | NVFP4 | EXL3 3.05 bpw | EXL3 4.05 bpw |
 |---|---:|---:|---:|
-| RAM locked, `xtx-xt` / `xtx` / `xt` | 85 / 74 / 74 GiB | 64 / 53 / 53 GiB | 77 / 67 / 67 GiB |
-| Expert cache, `xtx-xt` / `xtx` / `xt` | 7,307 / 4,003 / 2,774 | 10,102 / 5,567 / 3,732 | 7,464 / 4,186 / 2,806 |
+| RAM locked, `xtx-xt` / `xtx` / `xt` | 85 / 74 / 74 GiB | 63 / 53 / 53 GiB | 77 / 67 / 67 GiB |
+| Expert cache, `xtx-xt` / `xtx` / `xt` | 8,114 / 4,003 / 2,774 | 11,261 / 5,567 / 3,732 | 7,464 / 4,186 / 2,806 |
 | VRAM peak, `xtx-xt` (XTX / XT of 24,560 / 20,464 MiB) | 23,524 / 20,291 MiB | 24,284 / 19,228 MiB | 24,035 / 19,197 MiB |
 | VRAM peak, `xtx` / `xt` | 23,506 / 19,367 MiB | 22,943 / 19,072 MiB | 22,868 / 19,081 MiB |
 

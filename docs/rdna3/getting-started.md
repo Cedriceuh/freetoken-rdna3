@@ -1,14 +1,19 @@
 # Getting started
 
 From a Linux machine with one or two RX 7900 cards to a running server and your tools connected to it. Each step says
-how to check that it worked. The two downloads (a 25 GB base image, an 85-135 GB model) take most of the time.
+how to check that it worked. The two downloads (a 25 GB base image, a 47-135 GB model) take most of the time.
+
+The steps below use Qwen3.8-Flash-Next. Qwen4-35B-A3B, the 35B model of the same family, follows the same steps with
+`rdna3/download.sh qwen4-35b` and `--model ~/models/Qwen4-35B-A3B-NVFP4`: a 47 GB download and 32 GiB of RAM locked on
+two cards, 26 on one ([qwen4-35b.md](qwen4-35b.md)). ERNIE 5.5 Flash Preview has its own profiles and steps
+([ernie55.md](ernie55.md)).
 
 ## 1. Check your machine
 
 | | Two cards (`xtx-xt`) | One card (`xtx` or `xt`) |
 |---|---|---|
 | GPUs | RX 7900 XTX 24 GB + RX 7900 XT 20 GB | one RX 7900 XTX 24 GB or RX 7900 XT 20 GB |
-| System RAM the server locks: NVFP4; EXL3 3.05 / 4.05 bpw (keep ~30 GiB more for the system) | ~85 GiB; ~63 / ~78 GiB: a **128 GB** machine | ~74 GiB; ~52 / ~67 GiB |
+| System RAM the server locks: NVFP4; EXL3 3.05 / 4.05 bpw (keep ~30 GiB more for the system) | ~85 GiB; ~63 / ~77 GiB: a **128 GB** machine | ~74 GiB; ~53 / ~67 GiB |
 | With 64 GB of RAM | EXL3 3.05 bpw with `--low-ram`, on a machine kept for the server: ~52 GiB locked ([64 GB](limits.md#can-it-run-with-64-gb-of-ram)) | the same: ~47 GiB (not measured) |
 | Disk | 135 GB for the NVFP4 model (85 / 108 GB in EXL3 3.05 / 4.05 bpw), ~27 GB for the image, ~29 GB more while building | same |
 | Software | Linux x86_64 with the in-kernel `amdgpu` driver (`/dev/kfd` present), Docker | same |
@@ -78,7 +83,7 @@ profiles: [which checkpoint](../../README.md#which-checkpoint)).
 |---|---:|---:|---:|
 | `rdna3/download.sh` name | `nvfp4` | `exl3-3.05` | `exl3-4.05` |
 | Download | 135 GB | 85 GB | 108 GB |
-| RAM locked: two cards; one card | ~85 GiB; ~74 GiB | ~64 GiB; ~53 GiB | ~77 GiB; ~67 GiB |
+| RAM locked: two cards; one card | ~85 GiB; ~74 GiB | ~63 GiB; ~53 GiB | ~77 GiB; ~67 GiB |
 | Decode, `xtx-xt` / `xtx` / `xt` | 107-133 / 45-54 / 36-42 tok/s | 134-168 / 67-74 / 52-58 tok/s | 118-128 / 46-59 / 36-45 tok/s |
 
 EXL3 3.05 bpw is the smallest, needs the least RAM and decodes the fastest on every measured profile (its experts are
@@ -142,11 +147,12 @@ loading: that once left GPU memory held until a reboot
 | `--no-mtp` | turn off the MTP draft head: the head speeds up a request decoding alone (+35 % on `xtx-xt`) and up to four at once on `xtx-xt` and its K/V-in-RAM variants; it costs 3-4 % where more requests decode than it verifies (the other profiles, an earlier build; [limits](limits.md#speculative-decoding-mtp)) |
 | `--hybrid` | the CPU computes part of the experts missing from VRAM; off by default, not agent-validated. Measured on an earlier build: NVFP4 +46 % decode on `xtx`, +51 % on `xt`, on `xtx-xt` +2 % for one request and +15 % each with four; EXL3 3.05 bpw +5 % on `xtx`, even on `xtx-xt` ([cpu-experts](cpu-experts.md)) |
 | `--low-ram` | for a machine with ~64 GB of RAM and an EXL3 3.05 bpw checkpoint, on `xtx-xt`, `xtx` or `xt`: no RAM tier, the experts loaded one file at a time, the container limited to the machine's RAM minus 6 GiB ([limits](limits.md#can-it-run-with-64-gb-of-ram)) |
-| `--served-name ID` | the model id `/v1/models` reports (default `qwen3.8-flash-next`) |
+| `--served-name ID` | the model id `/v1/models` reports (default `qwen3.8-flash-next`; `qwen4-35b-a3b` for a Qwen4-35B-A3B checkpoint) |
 | `--name NAME`, `--image REF`, `--memory SIZE` | container name, image, container RAM limit |
 | `-- <flags>` | anything after `--` goes to `ft serve` (upstream's [CLI reference](../cli.md)) |
 
-`rdna3/serve.sh --help` lists them all.
+`rdna3/serve.sh --help` lists them all. What each one costs in RAM and VRAM:
+[options at a glance](options.md#at-a-glance-what-each-choice-costs-in-ram-and-vram).
 
 ## 6. First request
 

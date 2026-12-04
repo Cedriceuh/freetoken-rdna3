@@ -14,13 +14,18 @@ optimization.
   change, never accept it alone ([testing.md](docs/rdna3/testing.md)).
 - **Everything new is an environment variable, off by default** unless it is bit-exact or agent-validated, so
   upstream's behavior stays one setting away.
-  Document it in [docs/rdna3/options.md](docs/rdna3/options.md) with its measured effect.
+  Document it with its measured effect: in [docs/rdna3/options.md](docs/rdna3/options.md) when a user or a profile
+  sets it (and in its table of RAM and VRAM costs when it moves memory), in
+  [docs/rdna3/options-internals.md](docs/rdna3/options-internals.md) when it is a switch that is on by default.
 - **Docs describe the current build, undated.** No dates, image ids or "measured on ... with the image of ..." in the
   docs: state what a feature does, when to use it and its measured effect, replace a number when it is re-measured,
   and say "earlier build" when a number that helps decide was not re-measured. History (what was tried, older numbers,
   dates) goes to [journey.md](docs/rdna3/journey.md), the only dated page; [CHANGELOG.md](CHANGELOG.md) dates its
   releases only. Commit ids stay where a maintainer needs them (upstream bases and authors, the line counts of
   [changes-from-upstream.md](docs/rdna3/changes-from-upstream.md)).
+- **RAM figures are taken one way.** What the server's container locks after its start, before any request, to the
+  whole GiB (`rdna3/tools/ram-locked.sh`); a documented figure is replaced only when a new reading differs from it by
+  more than 1 GiB ([limits.md](docs/rdna3/limits.md#how-the-ram-figures-are-taken)).
 - **Report only what was run.** Never state a test or benchmark result that was not produced on real hardware in this
   session; say "untested" otherwise, as the `TESTED=0` profiles do.
 - **Do not push, open pull requests or issues, or publish anything on the user's behalf.** The human owns every line
@@ -35,7 +40,8 @@ python/freetoken/      the engine (upstream layout: server/, scheduler/, kvcache
   kernel/host_allreduce.py    host-memory all-reduce
   kernel/triton/              RDNA3 GEMVs, top-k-first sampler, sampling (ROCm sorted threshold)
   kvcache/host_kv_pool.py     conversations kept in RAM (with kvcache/hybrid_radix_cache.py)
-  models/qwen4_exp/           Qwen3.8-Flash-Next, tensor-parallel port
+  models/qwen4_exp/           Qwen3.8-Flash-Next and Qwen4-35B-A3B, tensor-parallel port
+  models/ernie55/             ERNIE 5.5 Flash Preview and its own server (a layer split, one process a card)
 tests/                 CPU tests, mirroring python/freetoken/
 rdna3/                 profiles, serve.sh, GPU checks (tests/), micro-benchmarks (bench/), tools/
 docs/rdna3/            this repository's documentation; docs/*.md is upstream's

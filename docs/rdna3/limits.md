@@ -18,12 +18,16 @@ So between 25 and 30 GiB left, a setup only fits with little else running; below
 desktop needs less (untested). `rdna3/serve.sh --check` does this arithmetic for your machine (with `--model DIR`,
 for your checkpoint) and gives the command for what fits; `serve.sh` warns at start when a server would not fit.
 
-What the server locks after its start (the growth of the kernel's `Mlocked` count):
+What the server locks after its start ([how these figures are taken](#how-the-ram-figures-are-taken)):
 
 | | NVFP4 | EXL3 3.05 bpw | EXL3 4.05 bpw |
 |---|---:|---:|---:|
-| two cards, the K/V in VRAM (`xtx-xt`) | 85 GiB | 64 GiB | 77 GiB |
+| two cards, the K/V in VRAM (`xtx-xt`) | 85 GiB | 63 GiB | 77 GiB |
 | one card (`xtx`, `xt`) | 74 GiB | 53 GiB | 67 GiB |
+
+Qwen4-35B-A3B NVFP4 locks 32 GiB on `xtx-xt`, 26 GiB on one card and 47 GiB on `xtx-xt-4x262k` with four
+conversations ([qwen4-35b.md](qwen4-35b.md#memory)); the rest of this section is Qwen3.8-Flash-Next's. What each option
+adds or frees: [options.md](options.md#at-a-glance-what-each-choice-costs-in-ram-and-vram).
 
 1.2 GiB of each is the input embedding kept in RAM rather than VRAM (`FREETOKEN_EMBED_HOST`) and a RAM cache of the PLE
 rows prefills read (`FREETOKEN_PLE_ROW_CACHE_ROWS`): +1.18 GiB measured on `xtx-xt` with NVFP4, +1.19 GiB on one card
@@ -41,10 +45,34 @@ The untested two-card profiles (`xtx-xtx`, `xt-xt`) should lock about what `xtx-
 14,144 bytes per token on each card, so **6.9 GiB per 262k conversation** on two cards and 26 GiB for 1M tokens
 (estimates within 2 GiB of the measured layouts). On the 125.7 GiB reference machine:
 
-- EXL3 3.05 bpw: 62 - 9.5 + 1.2 + 4 x 6.9 = ~81 GiB for four conversations of 262k (81.7 measured): ~41 GiB left, fits.
+- EXL3 3.05 bpw: 63 - 9.5 + 4 x 6.9 = ~81 GiB for four conversations of 262k (81.7 measured): ~44 GiB left, fits.
 - NVFP4: two conversations, ~90 GiB: fits. Three, ~97 GiB (97.0 measured after the start, 97.6 after a first long
   read): fits with little else running; `rdna3/serve.sh xtx-xt-4x262k --model DIR -- --kv-reserve-tokens 787500` sizes the pool for
   three (262,500 tokens each). Four, ~104 GiB: does not.
+
+### How the RAM figures are taken
+
+A RAM figure in these pages is **what the server's container locks, read once `/health` answers `ok` and before the
+first request, rounded to the whole GiB**:
+
+```bash
+rdna3/tools/ram-locked.sh            # the container serve.sh started (another --name: give it as argument)
+```
+
+It reads the container's own memory group, so what else runs on the machine does not count: with a program holding
+4 GiB beside the server the figure did not move. What does move it, on one server (`xtx-xt`):
+
+| | NVFP4 | EXL3 3.05 bpw |
+|---|---:|---:|
+| the container, after the start (the figure of these pages) | 85.1 GiB | 63.2 GiB |
+| the container, after a few requests and a 42k-token prompt | 85.4 GiB | 63.5 GiB |
+| the whole machine's `Mlocked` count, at the same two moments | 85.6; 85.9 GiB | 63.7; 64.0 GiB |
+
+So one server reads 63 or 64 GiB depending on the counter and the moment, which is why the figures are rounded and
+taken one way. A figure of these pages is replaced only when a new reading taken that way differs from it by more than
+1 GiB. Over hours of use a server grows by ~3 GiB, which `rdna3/serve.sh --check` counts apart. The figures that were
+not read again this way (one card, EXL3 4.05 bpw, the profiles with the K/V in RAM, Qwen4-35B-A3B) are the machine's `Mlocked` count
+after the start, which reads ~0.5 GiB higher.
 
 ## Can it run with 64 GB of RAM?
 
@@ -130,7 +158,9 @@ only (more ranks would use RCCL). Nothing beyond two GPUs has been run.
 
 The profiles are tuned for Qwen3.8-Flash-Next NVFP4 (the tuned kernel tiles, the chunk sizes and the memory ratios are
 this model's). Qwen4-35B-A3B NVFP4, the 35B model of the same family, runs on the same profiles: 150-156 tok/s and four
-262k conversations in ~47 GiB of RAM on `xtx-xt-4x262k` ([qwen4-35b.md](qwen4-35b.md)). Other models FreeToken supports ([models.md](../models.md)) should load with upstream's behavior plus
+262k conversations in ~47 GiB of RAM on `xtx-xt-4x262k` ([qwen4-35b.md](qwen4-35b.md)). ERNIE 5.5 Flash Preview, a
+280B model of another family, runs from its Q3_K_M GGUF on the two cards through a server and profiles of its own
+([ernie55.md](ernie55.md)). Other models FreeToken supports ([models.md](../models.md)) should load with upstream's behavior plus
 the ROCm fixes (untested here); the tuning options may or may not apply to them.
 
 ## Images (vision)?
