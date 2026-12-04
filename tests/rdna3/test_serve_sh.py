@@ -231,9 +231,10 @@ def test_check_offers_low_ram_on_64_gb(machine, tmp_path):
     assert "FAIL  NVFP4, xtx-xt: locks ~85 GiB" in out, out
     assert "an EXL3 3.05 bpw checkpoint fits this machine with --low-ram (~52 GiB locked)" in out, out
     assert not any(line.startswith("Next: ") and "--low-ram" in line for line in out.splitlines()), out
-    # 4.05 bpw does not fit either way
-    out = machine(["--check", "--model", _exl3(tmp_path, 4.05)], ram_gib=62.7, image_id=img)
-    assert "FAIL  EXL3 4.05 bpw, xtx-xt" in out and "with --low-ram (no RAM tier" not in out, out
+    # an EXL3 checkpoint of another size has no measured figures: said, and no RAM verdict for it
+    out = machine(["--check", "--model", _exl3(tmp_path, 5.0)], ram_gib=62.7, image_id=img)
+    assert "only 3.05 bpw is measured here" in out and "with --low-ram (no RAM tier" not in out, out
+    assert "EXL3 5.0 bpw, xtx-xt" not in out, out
     # the container's limit (whole GiB, the machine's RAM minus 6) must hold the ~52 GiB locked plus 3 of growth
     out = machine(["--check", "--model", model], ram_gib=61.0, image_id=img)
     assert "with --low-ram (no RAM tier" in out, out
@@ -329,8 +330,8 @@ def test_provenance_without_a_tree_compares_the_commit(machine, repo):
 
 
 def test_exl3_ratio_follows_the_profile(machine, tmp_path):
-    # an EXL3 checkpoint on two cards gets serve.sh's own --memory-ratio after the profile's: 0.77 below 4 bpw unless
-    # the profile sets EXL3_RATIO (xtx-xt-4x262k: 0.78), 0.76 from 4 bpw whatever the profile says
+    # an EXL3 checkpoint on two cards gets serve.sh's own --memory-ratio after the profile's: 0.77 unless
+    # the profile sets EXL3_RATIO (xtx-xt-4x262k: 0.78); a heavier checkpoint than the measured one, 0.76 whatever it says
     def last_ratio(profile, bits=None):
         model = "MODEL"
         if bits is not None:
@@ -344,7 +345,7 @@ def test_exl3_ratio_follows_the_profile(machine, tmp_path):
         return re.findall(r"--memory-ratio (\S+)", cmd)[-1]
 
     assert last_ratio("xtx-xt", 3.05) == "0.77" and last_ratio("xtx-xt-4x262k", 3.05) == "0.78"
-    assert last_ratio("xtx-xt", 4.05) == "0.76" and last_ratio("xtx-xt-4x262k", 4.05) == "0.76"
+    assert last_ratio("xtx-xt", 5.0) == "0.76" and last_ratio("xtx-xt-4x262k", 5.0) == "0.76"
     assert last_ratio("xtx-xt") == "0.80" and last_ratio("xtx-xt-4x262k") == "0.81"  # NVFP4: the profiles' own
 
 

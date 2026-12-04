@@ -43,14 +43,11 @@ they are measured again with the next release.
 | `xt` | 42.9 / 41-45 tok/s | 36-42 tok/s | 3.83 s, ~2180 tok/s | 2170-2620 tok/s | 1.34 -> 1.39 s | 124k |
 | `xt --no-mtp` | 37.7 / 36-40 tok/s | 31-37 tok/s | 3.73 s, ~2240 tok/s | 2220-2620 tok/s | 1.33 -> 1.42 s | 124k |
 | `xtx-xt`, EXL3 3.05 bpw | 134.9 / 120-131 tok/s | 134-168 tok/s | 2.29 s, ~3640 tok/s | 3480-3770 tok/s | 0.44 -> 0.46 s | 260k |
-| `xtx-xt`, EXL3 4.05 bpw | 116.8 / 102-115 tok/s | 118-128 tok/s | 2.34 s, ~3560 tok/s | 3190-3740 tok/s | 0.57 -> 0.69 s | 260k |
 | `xtx`, EXL3 3.05 bpw | 68.9 / 70-71 tok/s | 67-74 tok/s | 3.56 s, ~2340 tok/s | 2380-2670 tok/s | 0.79 -> 0.91 s | 124k |
-| `xtx`, EXL3 4.05 bpw | 55.2 / 53-57 tok/s | 46-59 tok/s | 3.75 s, ~2230 tok/s | 2260-2690 tok/s | 1.14 -> 1.18 s | 124k |
 | `xt`, EXL3 3.05 bpw | 54.1 / 54-57 tok/s | 52-58 tok/s | 3.91 s, ~2140 tok/s | 2150-2400 tok/s | 0.91 -> 1.04 s | 124k |
-| `xt`, EXL3 4.05 bpw | 43.7 / 41-45 tok/s | 36-45 tok/s | 4.10 s, ~2040 tok/s | 2050-2410 tok/s | 1.27 -> 1.30 s | 124k |
 
 The EXL3 rows ([how-it-works.md](how-it-works.md#exl3-checkpoints)) were measured the same way, one server per row
-started by `rdna3/serve.sh` (on two cards it lowers `--memory-ratio` to 0.77 / 0.76 for EXL3), MTP head on, the same
+started by `rdna3/serve.sh` (on two cards it lowers `--memory-ratio` to 0.77 for EXL3), MTP head on, the same
 scripts: the 12 sampled and 3 greedy answers, `quick_bench.py` for the cold read, the depth sweep. The checkpoints
 answer differently, so the MTP head keeps a different share of its guesses: read the decode columns across checkpoints
 as an order of magnitude. The `xtx --no-mtp` decode answers come from a second server: the first decoded them at
@@ -108,28 +105,28 @@ the servers fill the PLE rows before each launch (`FREETOKEN_PLE_SYNC` in [optio
 
 Median of two passes, MTP head on:
 
-| Depth | `xtx-xt` 3.05 bpw TG / PP new / turn | `xtx-xt` 4.05 bpw TG / PP new / turn |
-|---:|---:|---:|
-| 8.8k | 133.7 / 3692 / 0.44 s | 117.9 / 3639 / 0.57 s |
-| 16.0k | 152.5 / 3509 / 0.46 s | 118.7 / 3186 / 0.61 s |
-| 25.0k | 160.1 / 3596 / 0.46 s | 127.5 / 3515 / 0.62 s |
-| 40.0k | 149.7 / 3769 / 0.45 s | 125.2 / 3740 / 0.64 s |
-| 60.0k | 167.5 / 3684 / 0.45 s | 128.0 / 3503 / 0.65 s |
-| 86.9k | 147.5 / 3742 / 0.44 s | 125.8 / 3722 / 0.66 s |
-| 122.9k | 164.5 / 3670 / 0.45 s | 127.7 / 3551 / 0.66 s |
-| 164.9k | 143.0 / 3643 / 0.45 s | 126.7 / 3634 / 0.67 s |
-| 206.9k | 144.8 / 3563 / 0.46 s | 124.9 / 3555 / 0.69 s |
-| 259.8k | 157.7 / 3482 / 0.46 s | 128.2 / 3450 / 0.69 s |
+| Depth | `xtx-xt` 3.05 bpw TG / PP new / turn |
+|---:|---:|
+| 8.8k | 133.7 / 3692 / 0.44 s |
+| 16.0k | 152.5 / 3509 / 0.46 s |
+| 25.0k | 160.1 / 3596 / 0.46 s |
+| 40.0k | 149.7 / 3769 / 0.45 s |
+| 60.0k | 167.5 / 3684 / 0.45 s |
+| 86.9k | 147.5 / 3742 / 0.44 s |
+| 122.9k | 164.5 / 3670 / 0.45 s |
+| 164.9k | 143.0 / 3643 / 0.45 s |
+| 206.9k | 144.8 / 3563 / 0.46 s |
+| 259.8k | 157.7 / 3482 / 0.46 s |
 
-| Depth | `xtx` 3.05 bpw | `xtx` 4.05 bpw | `xt` 3.05 bpw | `xt` 4.05 bpw |
-|---:|---:|---:|---:|---:|
-| 8.8k | 74.0 / 2422 / 0.79 s | 58.9 / 2277 / 1.14 s | 58.4 / 2191 / 0.91 s | 45.4 / 2069 / 1.27 s |
-| 16.0k | 73.2 / 2606 / 0.83 s | 56.0 / 2609 / 1.22 s | 58.2 / 2335 / 0.96 s | 43.4 / 2338 / 1.34 s |
-| 25.0k | 72.7 / 2670 / 0.87 s | 51.7 / 2686 / 1.24 s | 58.1 / 2403 / 0.99 s | 40.3 / 2413 / 1.37 s |
-| 40.0k | 69.1 / 2616 / 0.88 s | 48.4 / 2611 / 1.23 s | 54.7 / 2344 / 1.00 s | 37.8 / 2338 / 1.35 s |
-| 60.0k | 69.8 / 2469 / 0.90 s | 49.8 / 2301 / 1.26 s | 55.0 / 2228 / 1.03 s | 39.2 / 2097 / 1.38 s |
-| 86.9k | 69.0 / 2378 / 0.89 s | 46.5 / 2255 / 1.19 s | 54.3 / 2148 / 1.02 s | 36.6 / 2051 / 1.31 s |
-| 123.9k | 66.8 / 2512 / 0.91 s | 45.9 / 2417 / 1.18 s | 52.2 / 2266 / 1.04 s | 36.4 / 2192 / 1.30 s |
+| Depth | `xtx` 3.05 bpw | `xt` 3.05 bpw |
+|---:|---:|---:|
+| 8.8k | 74.0 / 2422 / 0.79 s | 58.4 / 2191 / 0.91 s |
+| 16.0k | 73.2 / 2606 / 0.83 s | 58.2 / 2335 / 0.96 s |
+| 25.0k | 72.7 / 2670 / 0.87 s | 58.1 / 2403 / 0.99 s |
+| 40.0k | 69.1 / 2616 / 0.88 s | 54.7 / 2344 / 1.00 s |
+| 60.0k | 69.8 / 2469 / 0.90 s | 55.0 / 2228 / 1.03 s |
+| 86.9k | 69.0 / 2378 / 0.89 s | 54.3 / 2148 / 1.02 s |
+| 123.9k | 66.8 / 2512 / 0.91 s | 52.2 / 2266 / 1.04 s |
 
 Each cell: TG (tok/s) / PP of the new block (tok/s) / agent turn. On two cards the agent turns take 0.44-0.46 s at 3.05
 bpw against 0.56-0.65 s with NVFP4: such a turn copies the routed experts the cache lacks
@@ -244,9 +241,8 @@ its KV (now 2 rows each in `xtx-xt` and its K/V-in-RAM variants, [above](#severa
   rework for requests without a small `top_k`, rank
   0's token broadcast, the MTP head's drafts drawn under each request's sampling (exact speculative sampling) and three
   or four requests verifying 2 rows each on `xtx-xt-4x262k` (greedy answers unchanged). The one-card profiles were not
-  run on it. A build on ROCm 10 with the MTP head (`xtx-xt`) scored 12 and 18 in two runs; the same build with the EXL3
-  checkpoints ([how-it-works.md](how-it-works.md#exl3-checkpoints)) scored 13 at 3.05 bpw and 12 at 4.05 bpw, one run
-  each.
+  run on it. A build on ROCm 10 with the MTP head (`xtx-xt`) scored 12 and 18 in two runs; the same build with the EXL3 3.05 bpw
+  checkpoint ([how-it-works.md](how-it-works.md#exl3-checkpoints)) scored 13 in one run.
 - **Exactness checks**: a fixed set of 120 greedy prompts (not published) gave identical answers for the host-memory
   all-reduce, the tuned NVFP4 tiles (prefill and decode), expert reuse in prefill, a single request on the 4-request
   build, and the review-fix branch against the swept one. Kernel checks prove the blocked prefill MoE and batched decode
@@ -359,14 +355,13 @@ each rank plans on its own free memory, then both take the smaller plan), both f
 50 ms over an agent-like first turn (a title request decoding while a ~21k-token prompt is read), the decode answers,
 `quick_bench.py` and the depth sweep, the desktop's share included.
 
-| | NVFP4 | EXL3 3.05 bpw | EXL3 4.05 bpw |
-|---|---:|---:|---:|
-| RAM locked, `xtx-xt` / `xtx` / `xt` | 85 / 74 / 74 GiB | 63 / 53 / 53 GiB | 77 / 67 / 67 GiB |
-| Expert cache, `xtx-xt` / `xtx` / `xt` | 8,114 / 4,003 / 2,774 | 11,261 / 5,567 / 3,732 | 7,464 / 4,186 / 2,806 |
-| VRAM peak, `xtx-xt` (XTX / XT of 24,560 / 20,464 MiB) | 23,524 / 20,291 MiB | 24,284 / 19,228 MiB | 24,035 / 19,197 MiB |
-| VRAM peak, `xtx` / `xt` | 23,506 / 19,367 MiB | 22,943 / 19,072 MiB | 22,868 / 19,081 MiB |
+| | NVFP4 | EXL3 3.05 bpw |
+|---|---:|---:|
+| RAM locked, `xtx-xt` / `xtx` / `xt` | 85 / 74 / 74 GiB | 63 / 53 / 53 GiB |
+| Expert cache, `xtx-xt` / `xtx` / `xt` | 8,114 / 4,003 / 2,774 | 11,261 / 5,567 / 3,732 |
+| VRAM peak, `xtx-xt` (XTX / XT of 24,560 / 20,464 MiB) | 23,524 / 20,291 MiB | 24,284 / 19,228 MiB |
+| VRAM peak, `xtx` / `xt` | 23,506 / 19,367 MiB | 22,943 / 19,072 MiB |
 
-No GPU queue was stopped by a full VRAM in those VRAM runs; the two 4.05 bpw one-card servers stopped their queues
-once, for 47-59 ms, on their first request (the VRAM was 1.7 GiB from full; the cause was not traced).
+No GPU queue was stopped by a full VRAM in those VRAM runs.
 
 How to reproduce or check a change: [testing.md](testing.md).

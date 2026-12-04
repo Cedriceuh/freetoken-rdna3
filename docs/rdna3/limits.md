@@ -20,10 +20,10 @@ for your checkpoint) and gives the command for what fits; `serve.sh` warns at st
 
 What the server locks after its start ([how these figures are taken](#how-the-ram-figures-are-taken)):
 
-| | NVFP4 | EXL3 3.05 bpw | EXL3 4.05 bpw |
-|---|---:|---:|---:|
-| two cards, the K/V in VRAM (`xtx-xt`) | 85 GiB | 63 GiB | 77 GiB |
-| one card (`xtx`, `xt`) | 74 GiB | 53 GiB | 67 GiB |
+| | NVFP4 | EXL3 3.05 bpw |
+|---|---:|---:|
+| two cards, the K/V in VRAM (`xtx-xt`) | 85 GiB | 63 GiB |
+| one card (`xtx`, `xt`) | 74 GiB | 53 GiB |
 
 Qwen4-35B-A3B NVFP4 locks 32 GiB on `xtx-xt`, 26 GiB on one card and 47 GiB on `xtx-xt-4x262k` with four
 conversations ([qwen4-35b.md](qwen4-35b.md#memory)); the rest of this section is Qwen3.8-Flash-Next's. What each option
@@ -71,7 +71,7 @@ It reads the container's own memory group, so what else runs on the machine does
 So one server reads 63 or 64 GiB depending on the counter and the moment, which is why the figures are rounded and
 taken one way. A figure of these pages is replaced only when a new reading taken that way differs from it by more than
 1 GiB. Over hours of use a server grows by ~3 GiB, which `rdna3/serve.sh --check` counts apart. The figures that were
-not read again this way (one card, EXL3 4.05 bpw, the profiles with the K/V in RAM, Qwen4-35B-A3B) are the machine's `Mlocked` count
+not read again this way (one card, the profiles with the K/V in RAM, Qwen4-35B-A3B) are the machine's `Mlocked` count
 after the start, which reads ~0.5 GiB higher.
 
 ## Can it run with 64 GB of RAM?
@@ -111,8 +111,7 @@ and a light desktop the machine's other ~6 GiB: keep the machine for the server.
 
 Not with the NVFP4 checkpoint: its experts alone need ~63 GiB of RAM, and the engine has no mode that reads experts from
 disk. The EXL3 3.05 bpw checkpoint needs 42.6 GiB for them (63.3 in NVFP4; 43.5 and ~64.6 with the MTP head's experts,
-which an NVFP4 checkpoint stores in bf16, 4.7 GiB, and the engine quantizes to NVFP4 at load); the 4.05 bpw one locks
-~67 GiB without the RAM tier. On one card the 3.05 bpw checkpoint should lock ~47 GiB with `--low-ram` (the two-card
+which an NVFP4 checkpoint stores in bf16, 4.7 GiB, and the engine quantizes to NVFP4 at load). On one card the 3.05 bpw checkpoint should lock ~47 GiB with `--low-ram` (the two-card
 arithmetic, not measured). For the profile as it is, `serve.sh --check` keeps 25-30 GiB beside a server for a desktop
 and its programs, which 64 GB cannot give: hence the option. On the agentic benchmark the 3.05 bpw checkpoint fixed
 13 of 29 bugs (one run; NVFP4: 12 and 18 in two runs).
@@ -193,14 +192,14 @@ On in the profiles except `gre` (`FREETOKEN_MTP=1 FREETOKEN_SPEC_VERIFY_M=4`); `
 ([options.md](options.md#speculative-decoding-with-the-mtp-head-qwen38-flash-next)). Measured on `xtx-xt`,
 `xtx` and `xt` with Qwen3.8-Flash-Next ([benchmarks.md](benchmarks.md#speculative-decoding-mtp-head)):
 
-- **One request gains the most.** On `xtx-xt`, a request alone decodes 35 % faster at the sampling `rdna3/serve.sh`
-  gives and 35-60 % faster greedy along a sweep to 260k of context.
+- **One request gains the most.** On `xtx-xt`, a request alone decodes 55 % faster at the sampling `rdna3/serve.sh`
+  gives (122 against 79 tok/s) and 48-74 % faster greedy along a sweep to 260k of context.
 - **Up to four at once in `xtx-xt` and its K/V-in-RAM variants.** There up to four requests decoding together verify
   drafts (`FREETOKEN_SPEC_BS_MAX=4`), 2 rows each past two (`FREETOKEN_SPEC_BS_DEEP=2`): on `xtx-xt-4x262k` +6-9 % each
   at three, +3-6 % at four greedy (-0.3 to +2.5 % at T 0.6). Where more requests decode than `FREETOKEN_SPEC_BS_MAX`
   allows (1 in the other profiles), steps run one row per request: on `xtx-xt` with `1`, 3-4 requests took 3-4 % longer
   than without the head (an earlier build).
-- **One card gains less**: +6-13 % at `rdna3/serve.sh`'s sampling and +9-16 % greedy on `xtx` or `xt`. Its step costs
+- **One card gains less**: +14-19 % at `rdna3/serve.sh`'s sampling and +9-18 % greedy on `xtx` or `xt`. Its step costs
   keep the verify steps mostly at 2 rows: the extra rows' missing experts cross PCIe there.
 - **Greedy answers are unchanged**: identical to plain decode on every profile (chat prompts, 60 code and math items,
   108k-token turns, the functional checks), with the default fp32 GDN state (`FREETOKEN_MAMBA_SSM_DTYPE`). Sampled requests use exact speculative sampling: the same

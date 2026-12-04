@@ -34,7 +34,7 @@ a smaller size ([qwen4-35b.md](qwen4-35b.md)), ERNIE 5.5 Flash Preview its own (
 | Term | Meaning |
 |---|---|
 | profile | one file in `rdna3/profiles/` with every setting for one GPU setup (`xtx-xt`, `xtx`, ...) |
-| checkpoint | one quantized version of a model's weights: NVFP4, EXL3 3.05 bpw or EXL3 4.05 bpw for Qwen3.8-Flash-Next, NVFP4 for Qwen4-35B-A3B, a Q3_K_M GGUF for ERNIE 5.5 Flash Preview |
+| checkpoint | one quantized version of a model's weights: NVFP4 or EXL3 3.05 bpw for Qwen3.8-Flash-Next, NVFP4 for Qwen4-35B-A3B, a Q3_K_M GGUF for ERNIE 5.5 Flash Preview |
 | TP | tensor parallelism: every layer split over the GPUs, which work on every token together |
 | TG / decode | generating tokens, in tokens/s |
 | PP / prefill | reading the prompt (prompt processing), in tokens/s or as time to first token |
@@ -46,7 +46,7 @@ a smaller size ([qwen4-35b.md](qwen4-35b.md)), ERNIE 5.5 Flash Preview its own (
 | KV cache, K/V | the attention layers' keys and values for every token of a conversation |
 | PLE | per-layer n-gram embeddings: big lookup tables (51 GB; 33 GB in EXL3 3.05 bpw) read from disk |
 | NVFP4 | 4-bit floating-point weights with shared scales, the experts' format in the RadixArk checkpoint |
-| EXL3 | exllamav3's trellis format (3 or 4 bits per weight here), read by this build for its EXL3 checkpoints ([how-it-works.md](how-it-works.md#exl3-checkpoints)) |
+| EXL3 | exllamav3's trellis format (3.05 bits per weight here), read by this build for the EXL3 checkpoint ([how-it-works.md](how-it-works.md#exl3-checkpoints)) |
 | MTP | multi-token prediction, the model's speculative-decoding head: it drafts tokens that one step checks (on in the profiles, `rdna3/serve.sh --no-mtp` turns it off: [options.md](options.md#speculative-decoding-with-the-mtp-head-qwen38-flash-next)) |
 | greedy | decoding that always takes the most likely token (temperature 0): a request alone gives the same answer to the same prompt, which is how exactness is checked |
 | bit-exact | a change that gives the same greedy answers as without it |

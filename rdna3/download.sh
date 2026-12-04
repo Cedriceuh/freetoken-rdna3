@@ -7,7 +7,6 @@
 # checkpoints (docs/rdna3/getting-started.md#which-checkpoint), with their default DIR:
 #   nvfp4       RadixArk/Qwen3.8-Flash-Next-NVFP4                            135 GB  ~/models/Qwen3.8-Flash-Next-NVFP4
 #   exl3-3.05   turboderp/Qwen3.8-Flash-Next-exl3, revision 3.05bpw_h5_ng5    85 GB  ~/models/Qwen3.8-Flash-Next-exl3-3.05bpw
-#   exl3-4.05   turboderp/Qwen3.8-Flash-Next-exl3, revision 4.05bpw_h6_ng6   108 GB  ~/models/Qwen3.8-Flash-Next-exl3-4.05bpw
 #   qwen4-35b   RadixArk/Qwen4-35B-A3B-NVFP4 (docs/rdna3/qwen4-35b.md)        47 GB  ~/models/Qwen4-35B-A3B-NVFP4
 #
 # Give the same DIR to `rdna3/serve.sh --model`.
@@ -30,10 +29,8 @@ case "$which" in
   nvfp4) repo=RadixArk/Qwen3.8-Flash-Next-NVFP4 rev="" gb=135 bytes=135253765159 name=Qwen3.8-Flash-Next-NVFP4 ;;
   exl3-3.05) repo=turboderp/Qwen3.8-Flash-Next-exl3 rev=3.05bpw_h5_ng5 gb=85 bytes=85139450503
              name=Qwen3.8-Flash-Next-exl3-3.05bpw ;;
-  exl3-4.05) repo=turboderp/Qwen3.8-Flash-Next-exl3 rev=4.05bpw_h6_ng6 gb=108 bytes=107463609955
-             name=Qwen3.8-Flash-Next-exl3-4.05bpw ;;
   qwen4-35b) repo=RadixArk/Qwen4-35B-A3B-NVFP4 rev="" gb=47 bytes=46924327472 name=Qwen4-35B-A3B-NVFP4 ;;
-  *) echo "usage: rdna3/download.sh nvfp4|exl3-3.05|exl3-4.05|qwen4-35b [DIR]   (see --help)" >&2; exit 2 ;;
+  *) echo "usage: rdna3/download.sh nvfp4|exl3-3.05|qwen4-35b [DIR]   (see --help)" >&2; exit 2 ;;
 esac
 dir="${dir:-$HOME/models/$name}"
 

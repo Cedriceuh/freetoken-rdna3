@@ -1,8 +1,8 @@
 # freetoken-rdna3
 
 > A tuned build of the FreeToken Mixture-of-Experts inference engine for AMD Radeon RX 7900 XTX / 7900 XT (RDNA3,
-> gfx1100, ROCm), serving Qwen3.8-Flash-Next (125B-parameter MoE) from its NVFP4 checkpoint or EXL3 checkpoints at
-> 3.05 / 4.05 bits per weight, on one or two consumer GPUs, with an OpenAI- and Anthropic-compatible API; the same
+> gfx1100, ROCm), serving Qwen3.8-Flash-Next (125B-parameter MoE) from its NVFP4 checkpoint or an EXL3 checkpoint at
+> 3.05 bits per weight, on one or two consumer GPUs, with an OpenAI- and Anthropic-compatible API; the same
 > profiles serve Qwen4-35B-A3B (NVFP4), and ERNIE 5.5 Flash Preview (280B, Q3_K_M GGUF) has a server and profiles of
 > its own. The figures below are Qwen3.8-Flash-Next's. With NVFP4
 > on an RX 7900 XTX + RX 7900 XT and the model's MTP head drafting tokens (on by default): 122 tok/s decode at the

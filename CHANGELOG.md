@@ -13,9 +13,9 @@ What each change measured, and how it was found: [docs/rdna3/journey.md](docs/rd
 - `rdna3/serve.sh --check` names the ERNIE 5.5 Flash Preview profiles the machine's cards can run; `--list` shows them
   as measured.
 
-- EXL3 checkpoints of Qwen3.8-Flash-Next (`turboderp/Qwen3.8-Flash-Next-exl3`, 3.05 and 4.05 bpw), nothing to switch
+- An EXL3 checkpoint of Qwen3.8-Flash-Next (`turboderp/Qwen3.8-Flash-Next-exl3`, 3.05 bpw), nothing to switch
   on: the routed experts stay in EXL3 behind Triton kernels for gfx1100, the other linears are decoded to bf16 at load.
-  Agentic benchmark, one run each: 13 of 29 at 3.05 bpw, 12 at 4.05 (NVFP4: 12 and 18).
+  Agentic benchmark: 13 of 29 in one run (NVFP4: 12 and 18).
 - Speculative decoding with the checkpoint's MTP head, on in the profiles except `gre` (`rdna3/serve.sh --no-mtp` turns
   it off): an adaptive 2-4 rows per step, greedy answers identical to plain decode, exact speculative sampling with the
   drafts drawn under each request's sampling. One request on `xtx-xt` +35 % decode; in `xtx-xt`, `xtx-xt-1m` and

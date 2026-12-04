@@ -59,7 +59,7 @@ tree added by loading them at run time: that part left the stack; this tree's ch
 replays runs after upstream's probe, and its decode fill (the verify rows, the draft reads) runs on a thread started
 before the launch as upstream's does (upstream's HIP worker fills one row a request). Upstream's ROCm batch copy (`cc4aa08`) sits beside this tree's own module, which keeps its per-copy
 fallback. Upstream's loader lists only the shards the index names (`0bf7dbb`); qwen4_exp also reads the safetensors
-files beside the index, where the EXL3 checkpoints keep their n-gram hash constants, MTP mixer and vision patch. The
+files beside the index, where the EXL3 checkpoints keep their n-gram hash constants and MTP mixer. The
 hybrid ensure kernel took upstream's fetch cap, rounding modes and chunked scan, the router body upstream's sigmoid
 routing.
 

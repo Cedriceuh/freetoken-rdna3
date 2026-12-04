@@ -228,7 +228,7 @@ branch `3.05bpw_h5_ng5` (routed experts at 3 bits per weight, most other linears
   GPU as it loads (a few seconds), then follows the usual path: `FREETOKEN_INT8_DENSE=1` converts it to int8 as for
   NVFP4 (the vision tower stays bf16, as it does with NVFP4). exllamav3 zero-pads a linear to 128-multiples (the
   vision MLP: 4304 -> 4352); the loader cuts it back. Codebook markers are looked up in every file of the checkpoint,
-  the index and the files beside it (4.05 bpw keeps its vision tower in `vision_k6.safetensors`); a linear without a
+  the index and the files beside it; a linear without a
   marker is 3inst, as in exllamav3.
 - **The n-gram table** (one 160-wide 5-bit trellis ring per row and a bias per hash head: 33 GB instead of 51 GB) is
   read by the disk PLE backend (`--ple-backend disk`, the profiles' setting) and decoded on the GPU after each fill.
@@ -244,26 +244,26 @@ branch `3.05bpw_h5_ng5` (routed experts at 3 bits per weight, most other linears
   16k-token chunk, more than the generic `(1 - memory_ratio)` headroom absorbs. The expert kernel declares them
   (`prefill_workspace_bytes`) and the cache planner leaves them free (`MoE prefill temporaries` in the start log; 5 %
   fewer cached experts). Without that, the first 16k-token prefill after a start filled the 7900 XTX; on two cards
-  `rdna3/serve.sh` also lowers `--memory-ratio` to 0.77 (0.78 in `xtx-xt-4x262k`; 0.76 from 4 bpw): see
+  `rdna3/serve.sh` also lowers `--memory-ratio` to 0.77 (0.78 in `xtx-xt-4x262k`): see
   [journey.md](journey.md#16-exl3-checkpoints-2026-10-04).
 - Not supported: half-integer bitrates, mixed expert bitrates across layers, the pinned PLE backend, the encoder-only
   weight reader (the CPU expert executor of `--hybrid` does read EXL3 experts: [cpu-experts.md](cpu-experts.md)). FTW conversion is untested. The vision tower reads the checkpoint's bf16
-  `qkv` (image input checked with one image per branch).
+  `qkv` (image input checked with one image).
 
 Measured with the profiles' settings, MTP head on, one request (decode: greedy, from 9k tokens to the profile's maximum context;
 RAM: locked while serving;
 [benchmarks.md](benchmarks.md#depth-sweep-exl3-checkpoints) has every step, the cold reads and the sampled decode):
 
-| | NVFP4 | EXL3 3.05 bpw | EXL3 4.05 bpw |
-|---|---:|---:|---:|
-| download | 135 GB | 85 GB | 108 GB |
-| experts in RAM (without the MTP head's) | 63.3 GiB | 42.6 GiB | 56.7 GiB |
-| decode, `xtx-xt` / `xtx` / `xt` | 107-133 / 45-54 / 36-42 tok/s | 134-168 / 67-74 / 52-58 tok/s | 118-128 / 46-59 / 36-45 tok/s |
-| reading a new block, `xtx-xt` | 3100-4020 tok/s | 3480-3770 tok/s | 3190-3740 tok/s |
-| agent turn, first token, `xtx-xt` | 0.56-0.65 s | 0.44-0.46 s | 0.57-0.69 s |
-| RAM locked, `xtx-xt` / one card | 85 / 74 GiB | 63 / 53 GiB | 77 / 67 GiB |
-| expert cache per card, `xtx-xt` | 8.1k | 11.3k | 7.5k (an earlier build) |
-| agentic benchmark (29 bugs) | 12 and 18 (two runs) | 13 (one run) | 12 (one run) |
+| | NVFP4 | EXL3 3.05 bpw |
+|---|---:|---:|
+| download | 135 GB | 85 GB |
+| experts in RAM (without the MTP head's) | 63.3 GiB | 42.6 GiB |
+| decode, `xtx-xt` / `xtx` / `xt` | 107-133 / 45-54 / 36-42 tok/s | 134-168 / 67-74 / 52-58 tok/s |
+| reading a new block, `xtx-xt` | 3100-4020 tok/s | 3480-3770 tok/s |
+| agent turn, first token, `xtx-xt` | 0.56-0.65 s | 0.44-0.46 s |
+| RAM locked, `xtx-xt` / one card | 85 / 74 GiB | 63 / 53 GiB |
+| expert cache per card, `xtx-xt` | 8.1k | 11.3k |
+| agentic benchmark (29 bugs) | 12 and 18 (two runs) | 13 (one run) |
 
 The agentic benchmark scores come from earlier builds than the other rows. The checkpoints answer differently, so the MTP head
 keeps a different share of its guesses: compare decode rates as an order of magnitude. Greedy answers are identical

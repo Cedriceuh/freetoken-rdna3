@@ -13,9 +13,9 @@ two cards, 26 on one ([qwen4-35b.md](qwen4-35b.md)). ERNIE 5.5 Flash Preview has
 | | Two cards (`xtx-xt`) | One card (`xtx` or `xt`) |
 |---|---|---|
 | GPUs | RX 7900 XTX 24 GB + RX 7900 XT 20 GB | one RX 7900 XTX 24 GB or RX 7900 XT 20 GB |
-| System RAM the server locks: NVFP4; EXL3 3.05 / 4.05 bpw (keep ~30 GiB more for the system) | ~85 GiB; ~63 / ~77 GiB: a **128 GB** machine | ~74 GiB; ~53 / ~67 GiB |
+| System RAM the server locks: NVFP4; EXL3 3.05 bpw (keep ~30 GiB more for the system) | ~85 GiB; ~63 GiB: a **128 GB** machine | ~74 GiB; ~53 GiB |
 | With 64 GB of RAM | EXL3 3.05 bpw with `--low-ram`, on a machine kept for the server: ~52 GiB locked ([64 GB](limits.md#can-it-run-with-64-gb-of-ram)) | the same: ~47 GiB (not measured) |
-| Disk | 135 GB for the NVFP4 model (85 / 108 GB in EXL3 3.05 / 4.05 bpw), ~27 GB for the image, ~29 GB more while building | same |
+| Disk | 135 GB for the NVFP4 model (85 GB in EXL3 3.05 bpw), ~27 GB for the image, ~29 GB more while building | same |
 | Software | Linux x86_64 with the in-kernel `amdgpu` driver (`/dev/kfd` present), Docker | same |
 | Tested on | Ubuntu 26.04 LTS, kernel 7.0 (older kernels untested) | same |
 
@@ -76,34 +76,33 @@ without `.git`. `--build-arg GPU_ARCH=gfx1100` is the default and the only archi
 
 ### Which checkpoint?
 
-Three quantized versions of Qwen3.8-Flash-Next run on `xtx-xt`, `xtx` and `xt` with nothing else to change (the other
-profiles: [which checkpoint](../../README.md#which-checkpoint)).
+Two quantized versions of Qwen3.8-Flash-Next run on `xtx-xt`, `xtx` and `xt` with nothing else to change (the other
+profiles: [which profile](../../README.md#which-profile)).
 
-| | NVFP4 | EXL3 3.05 bpw | EXL3 4.05 bpw |
-|---|---:|---:|---:|
-| `rdna3/download.sh` name | `nvfp4` | `exl3-3.05` | `exl3-4.05` |
-| Download | 135 GB | 85 GB | 108 GB |
-| RAM locked: two cards; one card | ~85 GiB; ~74 GiB | ~63 GiB; ~53 GiB | ~77 GiB; ~67 GiB |
-| Decode, `xtx-xt` / `xtx` / `xt` | 107-133 / 45-54 / 36-42 tok/s | 134-168 / 67-74 / 52-58 tok/s | 118-128 / 46-59 / 36-45 tok/s |
+| | NVFP4 | EXL3 3.05 bpw |
+|---|---:|---:|
+| `rdna3/download.sh` name | `nvfp4` | `exl3-3.05` |
+| Download | 135 GB | 85 GB |
+| RAM locked: two cards; one card | ~85 GiB; ~74 GiB | ~63 GiB; ~53 GiB |
+| Decode, `xtx-xt` / `xtx` / `xt` | 107-133 / 45-54 / 36-42 tok/s | 134-168 / 67-74 / 52-58 tok/s |
 
-EXL3 3.05 bpw is the smallest, needs the least RAM and decodes the fastest on every measured profile (its experts are
+EXL3 3.05 bpw is the smaller one, needs less RAM and decodes faster on every measured profile (its experts are
 smaller, so more stay in VRAM; the checkpoints also differ in how many of the MTP head's drafts are kept). On the
 maintainers' agentic benchmark (29 planted bugs to fix in long agent sessions, on an earlier build) the EXL3
-checkpoints fixed 13 (3.05 bpw) and 12 (4.05 bpw) of 29, one run each; NVFP4 12 and 18 in two runs: too few runs to
+checkpoint fixed 13 of 29 in one run, NVFP4 12 and 18 in two runs: too few runs to
 rank them. "bpw" is bits per weight; other terms: [glossary](README.md#terms-used-in-these-pages).
 
 ### Download
 
 ```bash
-rdna3/download.sh nvfp4          # or exl3-3.05, exl3-4.05; prints the directory it fills (below)
+rdna3/download.sh nvfp4          # or exl3-3.05; prints the directory it fills (below)
 ```
 
-The directories: `~/models/Qwen3.8-Flash-Next-NVFP4`, `~/models/Qwen3.8-Flash-Next-exl3-3.05bpw`,
-`~/models/Qwen3.8-Flash-Next-exl3-4.05bpw`. It runs the image's own Hugging Face CLI (nothing to install on the host; the files belong to your user), checks the
+The directories: `~/models/Qwen3.8-Flash-Next-NVFP4`, `~/models/Qwen3.8-Flash-Next-exl3-3.05bpw`. It runs the image's own Hugging Face CLI (nothing to install on the host; the files belong to your user), checks the
 disk space first, and skips the files already complete when run again after an interruption. A second argument picks
 another directory; `HF_TOKEN`, when set, is passed on. With `hf` installed on the host, the same thing by hand:
 `hf download RadixArk/Qwen3.8-Flash-Next-NVFP4 --local-dir ~/models/Qwen3.8-Flash-Next-NVFP4`, or
-`turboderp/Qwen3.8-Flash-Next-exl3` with `--revision 3.05bpw_h5_ng5` or `--revision 4.05bpw_h6_ng6`.
+`turboderp/Qwen3.8-Flash-Next-exl3` with `--revision 3.05bpw_h5_ng5`.
 
 What the NVFP4 135 GB hold: 68 GB of experts (loaded into RAM), 51 GB of n-gram embedding tables (read from disk on
 demand, they never have to fit in RAM), 16 GB of other weights and the tokenizer.
@@ -144,7 +143,7 @@ loading: that once left GPU memory held until a reboot
 | `--port N`, `--host ADDR` | where the API listens (default `127.0.0.1:1919`). `--host 0.0.0.0` serves your network: the API has no authentication unless started with `-- --api-key KEY` ([security](limits.md#anything-else-to-know)) |
 | `--ctx N` | a shorter context than the profile's. Where the K/V lives in VRAM, the room it frees goes to the expert cache; with `xtx-xt-1m` it shrinks the K/V kept in RAM; with `xtx-xt-4x262k` it only caps each conversation (the RAM pool is `--kv-reserve-tokens`) |
 | `--vision` | accept images ([limits](limits.md#images-vision)); off by default, no measurable speed cost on two cards, ~1.5-2 % of decode on one |
-| `--no-mtp` | turn off the MTP draft head: the head speeds up a request decoding alone (+35 % on `xtx-xt`) and up to four at once on `xtx-xt` and its K/V-in-RAM variants; it costs 3-4 % where more requests decode than it verifies (the other profiles, an earlier build; [limits](limits.md#speculative-decoding-mtp)) |
+| `--no-mtp` | turn off the MTP draft head: the head speeds up a request decoding alone (+55 % on `xtx-xt`) and up to four at once on `xtx-xt` and its K/V-in-RAM variants; it costs 3-4 % where more requests decode than it verifies (the other profiles, an earlier build; [limits](limits.md#speculative-decoding-mtp)) |
 | `--hybrid` | the CPU computes part of the experts missing from VRAM; off by default, not agent-validated. Measured on an earlier build: NVFP4 +46 % decode on `xtx`, +51 % on `xt`, on `xtx-xt` +2 % for one request and +15 % each with four; EXL3 3.05 bpw +5 % on `xtx`, even on `xtx-xt` ([cpu-experts](cpu-experts.md)) |
 | `--low-ram` | for a machine with ~64 GB of RAM and an EXL3 3.05 bpw checkpoint, on `xtx-xt`, `xtx` or `xt`: no RAM tier, the experts loaded one file at a time, the container limited to the machine's RAM minus 6 GiB ([limits](limits.md#can-it-run-with-64-gb-of-ram)) |
 | `--served-name ID` | the model id `/v1/models` reports (default `qwen3.8-flash-next`; `qwen4-35b-a3b` for a Qwen4-35B-A3B checkpoint) |

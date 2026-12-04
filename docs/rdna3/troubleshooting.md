@@ -105,7 +105,7 @@ Seen a few times on `xtx-xt`, mostly while a card was within a few hundred MiB o
 process's queues (`/sys/class/kfd/kfd/proc/<pid>/stats_<gpu>/evicted_ms` growing outside start-up):
 
 - `CUDA error: an illegal memory access` on rank 0, with `[gfxhub] page fault` for the 7900 XTX in `dmesg`: once in an
-  agent session with the EXL3 4.05 bpw checkpoint (the XTX peaks ~0.5 GiB from full), and once on purpose, when another
+  agent session with an EXL3 checkpoint (the XTX ~0.5 GiB from full), and once on purpose, when another
   process took and released 0.5-1.5 GiB on the XTX (the card driving the display) during the first 16k-token chunk of a
   long prompt.
 - A hung all-gather (`Watchdog caught collective operation timeout ... _ALLGATHER_BASE`, the server stops) once in a

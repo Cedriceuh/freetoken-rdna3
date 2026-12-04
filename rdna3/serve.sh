@@ -146,8 +146,8 @@ ram_gdn_two() { case "$1" in nvfp4-35b) echo 1.2 ;; *) echo "$RAM_GDN_HOST" ;; e
 ram_core() {
   case "$1:$2" in
     2:nvfp4-35b) echo 23.8 ;; 1:nvfp4-35b) echo 19.8 ;;
-    2:nvfp4) echo 73.7 ;; 2:exl3-3.05) echo 51.7 ;; 2:exl3-4.05) echo 66.7 ;;
-    1:nvfp4) echo 69.2 ;; 1:exl3-3.05) echo 47.2 ;; 1:exl3-4.05) echo 62.2 ;;
+    2:nvfp4) echo 73.7 ;; 2:exl3-3.05) echo 51.7 ;;
+    1:nvfp4) echo 69.2 ;; 1:exl3-3.05) echo 47.2 ;;
   esac
 }
 ram_locked() {  # $1 GPUs, $2 checkpoint, $3 K/V pool in host RAM in tokens (0: K/V in VRAM), $4 the RAM tier's
@@ -360,7 +360,7 @@ check_machine() {  # --check: what this machine has, what is missing, which prof
   kvhost=""
   profile_fits "$HERE/profiles/xtx-xt-4x262k.env" && kvhost=1
   pool="$(extra_pool)"
-  for v in nvfp4 exl3-3.05 exl3-4.05 nvfp4-35b; do
+  for v in nvfp4 exl3-3.05 nvfp4-35b; do
     if [ -z "$kind" ]; then [ "$v" != nvfp4-35b ] || continue; else [ "$kind" = "$v" ] || continue; fi
     [ -n "$(ram_core "$g" "$v")" ] || continue
     locked="$(ram_locked "$g" "$v" 0 "$hk")" n=""
@@ -476,7 +476,8 @@ check_machine() {  # --check: what this machine has, what is missing, which prof
       case "$kind" in
         nvfp4) ok "Qwen3.8-Flash-Next NVFP4 checkpoint" ;;
         nvfp4-35b) ok "Qwen4-35B-A3B NVFP4 checkpoint" ;;
-        exl3-*) ok "EXL3 checkpoint, ${kind#exl3-} bits per weight" ;;
+        exl3-3.05) ok "Qwen3.8-Flash-Next EXL3 checkpoint, 3.05 bits per weight" ;;
+        exl3-*) warn "EXL3 checkpoint, ${kind#exl3-} bits per weight: only 3.05 bpw is measured here, no RAM estimate for this one" ;;
         *) warn "not one of the checkpoints the profiles are tuned for (NVFP4, EXL3)" ;;
       esac
       grep -q -e '"qwen4_exp"' -e '"qwen4_moe"' "$model/config.json" ||
@@ -589,9 +590,10 @@ if [ -z "${served_set:-}" ] && [ -z "$p_served" ] && [ "$(ckpt_kind "$model")" =
 [ "$p_tested" = 1 ] || echo "note: profile $profile is UNTESTED (derived from measured profiles, see its header); please report what you measure" >&2
 
 # EXL3 checkpoints on two cards: the expert slices round to 384 / 256, so the card holding 384 bounds the
-# expert cache, and at the profiles' 0.80 the 7900 XTX peaked 200 MiB under full VRAM (two agents at 50k tokens: 24,341
-# of 24,560 MiB at 0.78 with 4.05 bpw); 0.77 / 0.76 keep ~0.5 GiB free (xtx-xt). A profile's EXL3_RATIO replaces the
-# 0.77 of the checkpoints below 4 bpw (xtx-xt-4x262k: 0.78, measured with 3.05 bpw). `-- --memory-ratio X` wins.
+# expert cache, and at the profiles' 0.80 the 7900 XTX peaked 200 MiB under full VRAM; 0.77 keeps ~0.5 GiB free
+# (xtx-xt). A profile's EXL3_RATIO replaces the 0.77 (xtx-xt-4x262k: 0.78, measured with 3.05 bpw). A checkpoint
+# heavier than the measured 3.05 bpw (4 bits per weight or more) gets 0.76 whatever the profile says: its experts
+# leave less room. `-- --memory-ratio X` wins.
 cfg=""
 if [ -f "$model/config.json" ]; then cfg="$(tr -d ' \t\n' < "$model/config.json" 2>/dev/null || true)"; fi
 if [[ "$cfg" == *'"quant_method":"exl3"'* ]] && [ "$p_gpus" = 2 ]; then
