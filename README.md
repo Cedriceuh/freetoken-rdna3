@@ -5,7 +5,8 @@
 **Run big Mixture-of-Experts models, from 35B to 280B parameters, on your own PC with one or two AMD Radeon RX 7900
 XTX / XT cards.** You get a local server with an OpenAI- and Anthropic-compatible API: chat apps, coding agents
 (OpenCode, Claude Code) and your own scripts use it like a cloud API, with 262k tokens of context per conversation (up
-to 1M with `xtx-xt-1m`), while the model runs on your hardware.
+to 1M, and several conversations at once: [by model](#contexts-and-conversations-at-once)), while the model runs on
+your hardware.
 
 It is a tuned build of the [FreeToken](https://github.com/FlashML-org/FreeToken) MoE engine for RDNA3 (ROCm). These
 models are larger than the cards' VRAM: the experts live in system RAM and the GPUs keep the most used ones; two
@@ -65,13 +66,13 @@ own prompts and with the RAM its container uses; its other profiles go up to 3 r
 | Qwen3.8-Flash-Next, EXL3 3.05 bpw | 53 GiB | 52-58 tok/s | 2150-2400 tok/s | 0.91-1.04 s |
 | Qwen3.8-Flash-Next, NVFP4 | 74 GiB | 36-42 tok/s | 2170-2620 tok/s | 1.31-1.40 s |
 
-Every measurement: [benchmarks](docs/rdna3/benchmarks.md), [qwen4-35b](docs/rdna3/qwen4-35b.md).
+Every measurement, by model: [Qwen4-35B-A3B](docs/rdna3/qwen4-35b.md), [Qwen3.8-Flash-Next](docs/rdna3/qwen3.8-flash-next.md) ([benchmarks](docs/rdna3/benchmarks.md)), [ERNIE 5.5 Flash Preview](docs/rdna3/ernie55.md).
 
 ## How much RAM
 
 The server keeps its RAM for as long as it runs, and the system and your programs need ~30 GiB beside it (25 at the
 least). For the profiles `xtx-xt`, `xtx` and `xt`, whatever the number of requests (several conversations of 262k
-tokens each: [which profile](#which-profile)):
+tokens each: [by model](#contexts-and-conversations-at-once)):
 
 | | With 64 GB of RAM | With 128 GB of RAM |
 |---|---|---|
@@ -124,12 +125,12 @@ Every step explained, with client set-ups and running it as a service:
   `qwen3.8-flash-next` (the server answers whatever name a request carries), any API key.
 - **Run coding agents**: OpenCode through the OpenAI API (the client every agent measurement here used), or a client
   of the Anthropic API such as Claude Code (`ANTHROPIC_BASE_URL=http://127.0.0.1:1919`; not measured here). Tool calls
-  and thinking are supported. On two cards up to four
-  requests run at once, so sub-agents work in parallel. Set-ups:
+  and thinking are supported. On two cards four requests run at once (six with `--agents 6`), so sub-agents work
+  in parallel. Set-ups:
   [connect a client](docs/rdna3/getting-started.md#7-connect-a-client).
 - **Work on long inputs**: 262,144 tokens per conversation on two cards, 131,072 on one. With the attention K/V moved
-  to RAM, `xtx-xt-4x262k` holds several such conversations at once and `xtx-xt-1m` one of up to 1M tokens
-  ([which profile](#which-profile), [long context](docs/rdna3/long-context.md)).
+  to RAM, several such conversations are held at once, and one can reach 1M tokens
+  ([by model](#contexts-and-conversations-at-once)).
 - **Switch between conversations**: one pushed off the GPUs is kept in system RAM and resumes in ~2 s instead of being
   read again.
 - **Send images** with `rdna3/serve.sh ... --vision` ([images](docs/rdna3/limits.md#images-vision)).
@@ -153,18 +154,23 @@ A profile holds every setting for one set of cards; `rdna3/serve.sh <profile>` p
 An untested profile is derived from the measured ones, and the script says so when you start one. If you measure one,
 please open an issue with your numbers. Details and other cards: [profiles](docs/rdna3/profiles.md).
 
-**Several long conversations at once.** On `xtx-xt` the four requests share one context of 262k tokens. Two more
-profiles for the XTX + XT pair keep the conversations' attention data in system RAM instead of VRAM, so that each
-request gets a full context, at the price of RAM:
+## Contexts and conversations at once
 
-| Profile | What it holds | Qwen4-35B-A3B, NVFP4 | Qwen3.8-Flash-Next, EXL3 3.05 bpw | Qwen3.8-Flash-Next, NVFP4 |
+On `xtx-xt` the four requests share one context of 262k tokens. For each request to get a full context, the XTX + XT
+pair keeps the conversations' attention data in system RAM instead of VRAM (profile `xtx-xt-4x262k`), at the price of
+RAM: `--agents N` says how many conversations, `--ctx C` how long each can be, and
+`rdna3/serve.sh --check --model DIR` lists what your RAM holds. On the 128 GB reference machine:
+
+| Model | One card | Two cards, `xtx-xt` | Two cards, conversations in RAM | Longest conversation |
 |---|---|---|---|---|
-| `xtx-xt-4x262k` | several conversations of 262k tokens each | four, 47 GiB locked | four, 82 GiB locked | three, 97 GiB locked (four do not fit 128 GB) |
-| `xtx-xt-1m` | one conversation of up to 1M tokens | not tried | yes, ~80 GiB locked | not tried |
+| [Qwen4-35B-A3B](docs/rdna3/qwen4-35b.md#contexts-and-conversations-at-once), NVFP4 | 1 of 131k | 4 sharing 262k | 4 of 262k in 47 GiB, 6 of 262k in 58 GiB, 6 of 500k or 3 of 1M in 88 GiB | 1M, as trained |
+| [Qwen3.8-Flash-Next](docs/rdna3/qwen3.8-flash-next.md#contexts-and-conversations-at-once), EXL3 3.05 bpw | 1 of 131k | 4 sharing 262k | 4 of 262k in 82 GiB | 1M with `xtx-xt-1m` (~80 GiB), past the 262k it was trained to |
+| [Qwen3.8-Flash-Next](docs/rdna3/qwen3.8-flash-next.md#contexts-and-conversations-at-once), NVFP4 | 1 of 131k | 4 sharing 262k | 3 of 262k in 97 GiB (four do not fit 128 GB) | 262k |
+| [ERNIE 5.5 Flash Preview](docs/rdna3/ernie55.md#contexts-and-conversations-at-once), Q3_K_M | no | its own profiles: 2 of 32k in 105 GiB to 3 of 262k in 113 GiB | | 262k |
 
 With four agents at 257-260k tokens each, Qwen3.8-Flash-Next EXL3 3.05 bpw writes 29.6-31.6 tok/s for each of them
-(an earlier build); with four conversations of 223-240k tokens, Qwen4-35B-A3B writes 88-98 tok/s for each
-([long context](docs/rdna3/long-context.md), [qwen4-35b](docs/rdna3/qwen4-35b.md)).
+(an earlier build); with four conversations of 223-240k tokens, Qwen4-35B-A3B writes 88-98 tok/s for each. How the
+conversations live in RAM: [long context](docs/rdna3/long-context.md).
 
 ## Options and what they cost
 
@@ -188,10 +194,10 @@ cards; `--hybrid`, an earlier build; `--no-mtp`, Qwen3.8-Flash-Next NVFP4. Every
 | install it and connect my tools | [getting started](docs/rdna3/getting-started.md) |
 | fix something that goes wrong | [troubleshooting](docs/rdna3/troubleshooting.md) |
 | know if my RAM, GPUs or model will work | [limits and FAQ](docs/rdna3/limits.md) |
-| run Qwen4-35B-A3B or ERNIE 5.5 Flash Preview | [qwen4-35b](docs/rdna3/qwen4-35b.md), [ernie55](docs/rdna3/ernie55.md) |
+| run one model: how to start it, its contexts, speeds, memory and limits | [Qwen4-35B-A3B](docs/rdna3/qwen4-35b.md), [Qwen3.8-Flash-Next](docs/rdna3/qwen3.8-flash-next.md), [ERNIE 5.5 Flash Preview](docs/rdna3/ernie55.md) |
 | know what an option costs in RAM and VRAM | [options at a glance](docs/rdna3/options.md#at-a-glance-what-each-choice-costs-in-ram-and-vram) |
 | change or adapt a profile | [profiles](docs/rdna3/profiles.md), [options](docs/rdna3/options.md) (the settings you or a profile choose; the switches on by default: [internals](docs/rdna3/options-internals.md)) |
-| serve very long contexts | [long context](docs/rdna3/long-context.md) |
+| know how several long conversations are kept in RAM (`--agents`, `--ctx`) | [long context](docs/rdna3/long-context.md) |
 | use the CPU for part of the experts (`--hybrid`) | [CPU experts](docs/rdna3/cpu-experts.md) |
 | see every measurement | [benchmarks](docs/rdna3/benchmarks.md) |
 | understand the engine | [how it works](docs/rdna3/how-it-works.md), [decisions](docs/rdna3/decisions.md), [the journey](docs/rdna3/journey.md) (what was tried, kept and dropped) |

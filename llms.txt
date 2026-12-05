@@ -29,14 +29,19 @@ build).
 
 ## Docs
 
+- [Qwen3.8-Flash-Next](docs/rdna3/qwen3.8-flash-next.md): the model page of the 125B model the profiles are written
+  for -- how to run it, what each profile holds and in how much RAM with NVFP4 and EXL3 3.05 bpw, its speeds, four
+  262k conversations and one of 1M measured, quality to 988k.
+
 - [Qwen4-35B-A3B](docs/rdna3/qwen4-35b.md): the 35B model of the same family from its NVFP4 checkpoint, on the same
   profiles -- how to run it, the measured speeds (greedy decode 171-197 tok/s from 9k to 260k tokens on two cards,
   149-156 on an XTX and 131-139 on an XT up to 124k; reading at 6.1-6.9k, 4.8-5.2k and 4.3-4.7k tok/s) and memory
-  (four 262k conversations in ~47 GiB of RAM, 26 GiB on one card).
+  (four 262k conversations in ~47 GiB of RAM, six in 58, six of 500k or three of 1M in 88; 26 GiB on one card).
 
 - [ERNIE 5.5 Flash Preview](docs/rdna3/ernie55.md): the 280B MoE from its Q3_K_M GGUF on the two
   cards, split by layers (a process a card) -- why the engine's tensor parallel does not fit it, how to run it,
-  and the measured prefill (209-249 tok/s) and decode (6.2 tok/s solo, 10.3-12.8 for two requests).
+  the measured prefill (612 tok/s on a 29k-token prompt) and decode (22-26 tok/s solo, 36-38 for two requests
+  together), and its layouts from 2 requests of 32k tokens to 3 of 262k.
 
 - [README](README.md): what it is, which model, what you need, quick start, what you can do, which profile and checkpoint, what the options cost, speed
 - [Getting started](docs/rdna3/getting-started.md): machine check (`serve.sh --check`), host settings, image build, model download (`rdna3/download.sh`), first run, options, clients (OpenCode, Claude Code, Python), systemd, updating
@@ -52,7 +57,7 @@ build).
 - [Testing](docs/rdna3/testing.md): CPU suite, GPU checks, micro-benchmarks, the release validation procedure
 - [Maintaining](docs/rdna3/maintaining.md): relation to upstream, sync and release procedure
 - [Changes from upstream](docs/rdna3/changes-from-upstream.md): every modified file with the reason
-- [Long context](docs/rdna3/long-context.md): the K/V in host RAM: four 262k conversations at once (`xtx-xt-4x262k`) or one of up to 1M (`xtx-xt-1m`), what they cost, quality measured to 988k
+- [Long context](docs/rdna3/long-context.md): the K/V in host RAM: how the context of one conversation, the pool and the requests at once fit together (`--agents N`, `--ctx C`), what it costs, how it works; the figures are on each model's page
 - [CPU experts](docs/rdna3/cpu-experts.md): `--hybrid`, the CPU computing part of the expert misses: when it pays, what it costs
 - [Credits](docs/rdna3/credits.md): who wrote what
 - [Docs index and glossary](docs/rdna3/README.md): the pages above by what you want to do, and the terms they use

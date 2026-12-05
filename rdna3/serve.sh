@@ -623,7 +623,7 @@ kv="${p_kv:-$ctx}"
 if [ -n "$agents" ]; then
   # N conversations of the context at once: each takes its context plus the decode's spare page in the pool the
   # requests share (262,500 tokens for 262,144), and past the profile's four requests the server is told to run N
-  [ -n "$p_kv" ] || { echo "--agents needs a profile with the K/V in host RAM (xtx-xt-4x262k): profile $profile sizes one conversation" >&2; exit 2; }
+  [ -n "$p_kv" ] && [ "$p_entry" = engine ] || { echo "--agents needs a profile with the K/V in host RAM (xtx-xt-4x262k): profile $profile has its own layout" >&2; exit 2; }
   if [ "$ctx" -gt 262144 ] && [ "$(ckpt_kind "$model")" != nvfp4-35b ]; then
     echo "--agents with --ctx $ctx: this checkpoint reads 262,144 positions as trained; one longer conversation is profile xtx-xt-1m (docs/rdna3/long-context.md)" >&2; exit 2
   fi

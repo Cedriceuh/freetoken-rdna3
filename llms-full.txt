@@ -15,7 +15,8 @@ those, not this one.
 **Run big Mixture-of-Experts models, from 35B to 280B parameters, on your own PC with one or two AMD Radeon RX 7900
 XTX / XT cards.** You get a local server with an OpenAI- and Anthropic-compatible API: chat apps, coding agents
 (OpenCode, Claude Code) and your own scripts use it like a cloud API, with 262k tokens of context per conversation (up
-to 1M with `xtx-xt-1m`), while the model runs on your hardware.
+to 1M, and several conversations at once: [by model](#contexts-and-conversations-at-once)), while the model runs on
+your hardware.
 
 It is a tuned build of the [FreeToken](https://github.com/FlashML-org/FreeToken) MoE engine for RDNA3 (ROCm). These
 models are larger than the cards' VRAM: the experts live in system RAM and the GPUs keep the most used ones; two
@@ -75,13 +76,13 @@ own prompts and with the RAM its container uses; its other profiles go up to 3 r
 | Qwen3.8-Flash-Next, EXL3 3.05 bpw | 53 GiB | 52-58 tok/s | 2150-2400 tok/s | 0.91-1.04 s |
 | Qwen3.8-Flash-Next, NVFP4 | 74 GiB | 36-42 tok/s | 2170-2620 tok/s | 1.31-1.40 s |
 
-Every measurement: [benchmarks](docs/rdna3/benchmarks.md), [qwen4-35b](docs/rdna3/qwen4-35b.md).
+Every measurement, by model: [Qwen4-35B-A3B](docs/rdna3/qwen4-35b.md), [Qwen3.8-Flash-Next](docs/rdna3/qwen3.8-flash-next.md) ([benchmarks](docs/rdna3/benchmarks.md)), [ERNIE 5.5 Flash Preview](docs/rdna3/ernie55.md).
 
 ## How much RAM
 
 The server keeps its RAM for as long as it runs, and the system and your programs need ~30 GiB beside it (25 at the
 least). For the profiles `xtx-xt`, `xtx` and `xt`, whatever the number of requests (several conversations of 262k
-tokens each: [which profile](#which-profile)):
+tokens each: [by model](#contexts-and-conversations-at-once)):
 
 | | With 64 GB of RAM | With 128 GB of RAM |
 |---|---|---|
@@ -134,12 +135,12 @@ Every step explained, with client set-ups and running it as a service:
   `qwen3.8-flash-next` (the server answers whatever name a request carries), any API key.
 - **Run coding agents**: OpenCode through the OpenAI API (the client every agent measurement here used), or a client
   of the Anthropic API such as Claude Code (`ANTHROPIC_BASE_URL=http://127.0.0.1:1919`; not measured here). Tool calls
-  and thinking are supported. On two cards up to four
-  requests run at once, so sub-agents work in parallel. Set-ups:
+  and thinking are supported. On two cards four requests run at once (six with `--agents 6`), so sub-agents work
+  in parallel. Set-ups:
   [connect a client](docs/rdna3/getting-started.md#7-connect-a-client).
 - **Work on long inputs**: 262,144 tokens per conversation on two cards, 131,072 on one. With the attention K/V moved
-  to RAM, `xtx-xt-4x262k` holds several such conversations at once and `xtx-xt-1m` one of up to 1M tokens
-  ([which profile](#which-profile), [long context](docs/rdna3/long-context.md)).
+  to RAM, several such conversations are held at once, and one can reach 1M tokens
+  ([by model](#contexts-and-conversations-at-once)).
 - **Switch between conversations**: one pushed off the GPUs is kept in system RAM and resumes in ~2 s instead of being
   read again.
 - **Send images** with `rdna3/serve.sh ... --vision` ([images](docs/rdna3/limits.md#images-vision)).
@@ -163,18 +164,23 @@ A profile holds every setting for one set of cards; `rdna3/serve.sh <profile>` p
 An untested profile is derived from the measured ones, and the script says so when you start one. If you measure one,
 please open an issue with your numbers. Details and other cards: [profiles](docs/rdna3/profiles.md).
 
-**Several long conversations at once.** On `xtx-xt` the four requests share one context of 262k tokens. Two more
-profiles for the XTX + XT pair keep the conversations' attention data in system RAM instead of VRAM, so that each
-request gets a full context, at the price of RAM:
+## Contexts and conversations at once
 
-| Profile | What it holds | Qwen4-35B-A3B, NVFP4 | Qwen3.8-Flash-Next, EXL3 3.05 bpw | Qwen3.8-Flash-Next, NVFP4 |
+On `xtx-xt` the four requests share one context of 262k tokens. For each request to get a full context, the XTX + XT
+pair keeps the conversations' attention data in system RAM instead of VRAM (profile `xtx-xt-4x262k`), at the price of
+RAM: `--agents N` says how many conversations, `--ctx C` how long each can be, and
+`rdna3/serve.sh --check --model DIR` lists what your RAM holds. On the 128 GB reference machine:
+
+| Model | One card | Two cards, `xtx-xt` | Two cards, conversations in RAM | Longest conversation |
 |---|---|---|---|---|
-| `xtx-xt-4x262k` | several conversations of 262k tokens each | four, 47 GiB locked | four, 82 GiB locked | three, 97 GiB locked (four do not fit 128 GB) |
-| `xtx-xt-1m` | one conversation of up to 1M tokens | not tried | yes, ~80 GiB locked | not tried |
+| [Qwen4-35B-A3B](docs/rdna3/qwen4-35b.md#contexts-and-conversations-at-once), NVFP4 | 1 of 131k | 4 sharing 262k | 4 of 262k in 47 GiB, 6 of 262k in 58 GiB, 6 of 500k or 3 of 1M in 88 GiB | 1M, as trained |
+| [Qwen3.8-Flash-Next](docs/rdna3/qwen3.8-flash-next.md#contexts-and-conversations-at-once), EXL3 3.05 bpw | 1 of 131k | 4 sharing 262k | 4 of 262k in 82 GiB | 1M with `xtx-xt-1m` (~80 GiB), past the 262k it was trained to |
+| [Qwen3.8-Flash-Next](docs/rdna3/qwen3.8-flash-next.md#contexts-and-conversations-at-once), NVFP4 | 1 of 131k | 4 sharing 262k | 3 of 262k in 97 GiB (four do not fit 128 GB) | 262k |
+| [ERNIE 5.5 Flash Preview](docs/rdna3/ernie55.md#contexts-and-conversations-at-once), Q3_K_M | no | its own profiles: 2 of 32k in 105 GiB to 3 of 262k in 113 GiB | | 262k |
 
 With four agents at 257-260k tokens each, Qwen3.8-Flash-Next EXL3 3.05 bpw writes 29.6-31.6 tok/s for each of them
-(an earlier build); with four conversations of 223-240k tokens, Qwen4-35B-A3B writes 88-98 tok/s for each
-([long context](docs/rdna3/long-context.md), [qwen4-35b](docs/rdna3/qwen4-35b.md)).
+(an earlier build); with four conversations of 223-240k tokens, Qwen4-35B-A3B writes 88-98 tok/s for each. How the
+conversations live in RAM: [long context](docs/rdna3/long-context.md).
 
 ## Options and what they cost
 
@@ -198,10 +204,10 @@ cards; `--hybrid`, an earlier build; `--no-mtp`, Qwen3.8-Flash-Next NVFP4. Every
 | install it and connect my tools | [getting started](docs/rdna3/getting-started.md) |
 | fix something that goes wrong | [troubleshooting](docs/rdna3/troubleshooting.md) |
 | know if my RAM, GPUs or model will work | [limits and FAQ](docs/rdna3/limits.md) |
-| run Qwen4-35B-A3B or ERNIE 5.5 Flash Preview | [qwen4-35b](docs/rdna3/qwen4-35b.md), [ernie55](docs/rdna3/ernie55.md) |
+| run one model: how to start it, its contexts, speeds, memory and limits | [Qwen4-35B-A3B](docs/rdna3/qwen4-35b.md), [Qwen3.8-Flash-Next](docs/rdna3/qwen3.8-flash-next.md), [ERNIE 5.5 Flash Preview](docs/rdna3/ernie55.md) |
 | know what an option costs in RAM and VRAM | [options at a glance](docs/rdna3/options.md#at-a-glance-what-each-choice-costs-in-ram-and-vram) |
 | change or adapt a profile | [profiles](docs/rdna3/profiles.md), [options](docs/rdna3/options.md) (the settings you or a profile choose; the switches on by default: [internals](docs/rdna3/options-internals.md)) |
-| serve very long contexts | [long context](docs/rdna3/long-context.md) |
+| know how several long conversations are kept in RAM (`--agents`, `--ctx`) | [long context](docs/rdna3/long-context.md) |
 | use the CPU for part of the experts (`--hybrid`) | [CPU experts](docs/rdna3/cpu-experts.md) |
 | see every measurement | [benchmarks](docs/rdna3/benchmarks.md) |
 | understand the engine | [how it works](docs/rdna3/how-it-works.md), [decisions](docs/rdna3/decisions.md), [the journey](docs/rdna3/journey.md) (what was tried, kept and dropped) |
@@ -242,9 +248,8 @@ connected to it.
 | fix something that goes wrong, report a bug | [troubleshooting.md](troubleshooting.md) |
 | know if my RAM, GPUs or model will work (FAQ) | [limits.md](limits.md) |
 | understand or adapt a hardware profile | [profiles.md](profiles.md) |
-| serve four 262k conversations at once, or one of 1M | [long-context.md](long-context.md) |
-| run Qwen4-35B-A3B, the 35B model of the same family | [qwen4-35b.md](qwen4-35b.md) |
-| run ERNIE 5.5 Flash Preview, a 280B model with its own server | [ernie55.md](ernie55.md) |
+| run one model: how to start it, its contexts and conversations at once, speeds, memory, limits | [qwen4-35b.md](qwen4-35b.md) (35B), [qwen3.8-flash-next.md](qwen3.8-flash-next.md) (125B), [ernie55.md](ernie55.md) (280B, a server of its own) |
+| know how several long conversations are kept in RAM (`--agents`, `--ctx`) | [long-context.md](long-context.md) |
 | let the CPU compute part of the experts (`--hybrid`, off by default) | [cpu-experts.md](cpu-experts.md) |
 | know what an option costs in RAM and VRAM | [options.md](options.md#at-a-glance-what-each-choice-costs-in-ram-and-vram) |
 | look up an environment variable this build adds | [options.md](options.md) (the ones you or a profile set), [options-internals.md](options-internals.md) (the switches on by default), [ernie55.md](ernie55.md#environment-variables) (ERNIE 5.5 Flash Preview's) |
@@ -588,7 +593,7 @@ them, and the volume of an image you deleted can go (`docker volume rm <name>`).
 ## Next
 
 - Something goes wrong: [troubleshooting.md](troubleshooting.md).
-- Long contexts (four 262k conversations at once, or one of 1M): [long-context.md](long-context.md).
+- Several long conversations at once, or one of 1M: what each model holds ([Qwen4-35B-A3B](qwen4-35b.md#contexts-and-conversations-at-once), [Qwen3.8-Flash-Next](qwen3.8-flash-next.md#contexts-and-conversations-at-once)) and how it works ([long-context.md](long-context.md)).
 - What each profile sets and how to adapt one: [profiles.md](profiles.md).
 - RAM, other GPUs, other models: [limits.md](limits.md).
 
@@ -618,7 +623,7 @@ names another (every model and checkpoint: [README](../../README.md#what-you-get
 "Decode" is one request's 512-token answers at the sampling `rdna3/serve.sh` gives (temperature 0.6; median of 12);
 "deep decode" is greedy decode at every context step from 9k to 260k on two cards and 124k on one; "agent turn" is the
 time to the first token when ~1k new tokens are added to a cached conversation, over the same steps. The two profiles
-with the K/V in RAM were measured with EXL3 3.05 bpw on earlier builds ([long-context.md](long-context.md)). The
+with the K/V in RAM were measured with EXL3 3.05 bpw on earlier builds ([qwen3.8-flash-next.md](qwen3.8-flash-next.md#contexts-and-conversations-at-once)). The
 profiles turn the MTP head on; `rdna3/serve.sh <profile> --no-mtp` turns it off (numbers in brackets). All numbers:
 [benchmarks.md](benchmarks.md). `--hybrid` (off by default) has the CPU compute part of the expert misses: NVFP4 decode
 +46 % on `xtx`, +51 % on `xt`, +2 % on `xtx-xt`, measured on an earlier build than this table
@@ -720,8 +725,10 @@ xtx-xt-4x262k --model DIR -- --kv-reserve-tokens 787500` (three conversations, 9
 verify step keeps for three requests too (on an earlier build, where it also saved state slots, one request +0.9 %,
 three together +2.4 to +2.9 %, the same answers; not measured since those slots moved to RAM); a fourth request at once
 then waits for a place. A request alone decoded a few percent slower than on `xtx-xt` on an earlier build, before
-the decode cache (the kernels read the K/V across PCIe), and reads prompts a little faster (more expert slots). Which
-one to pick, what they cost and their measurements: [long-context.md](long-context.md); how to count your RAM:
+the decode cache (the kernels read the K/V across PCIe), and reads prompts a little faster (more expert slots). How
+they work and what they cost: [long-context.md](long-context.md); what each model holds with them and their
+measurements: [Qwen4-35B-A3B](qwen4-35b.md#contexts-and-conversations-at-once),
+[Qwen3.8-Flash-Next](qwen3.8-flash-next.md#contexts-and-conversations-at-once); how to count your RAM:
 [limits.md](limits.md#how-much-ram-do-i-need).
 
 ## `xtx` and `xt`: one card
@@ -972,7 +979,7 @@ by default: [options-internals.md](options-internals.md#qwen38-flash-next-specif
 | `FREETOKEN_QSA_KV_INT8` | unset | **Not recommended.** `1`: int8 KV cache for the attention (QSA) layers, 3.19 -> 1.71 GiB per card. Short benchmarks and 227k-token needle tests looked fine, but the agentic benchmark fell from 12-14 to 8-9 bugs fixed and the agent stopped exploring early. |
 | `FREETOKEN_QSA_KV_HOST` | unset | `1` in `xtx-xt-1m` and `xtx-xt-4x262k`. `1`: the attention K/V slab in pinned, device-mapped host memory instead of VRAM, so the pool the requests share is bounded by RAM, not VRAM ([long-context.md](long-context.md)). Decode and verify read the selected tokens across PCIe, the ones read lately from VRAM (`FREETOKEN_QSA_DECODE_CACHE`); a prefill first copies the rows its tokens select to VRAM (`FREETOKEN_QSA_STAGE_SELECTED`). Bit-identical answers. On ROCm the memory is allocated non-coherent, so L2 keeps what the verify rows share. Decode a few percent slower than with the K/V in VRAM on an earlier build without the decode cache (EXL3 3.05 bpw at 118k: 86.6 tok/s with a 262k page table, 84.2 with a 1M one, 90.6 in VRAM), more expert slots. The pool stays at `--kv-reserve-tokens` (a page past it would pin ~0.9 MB of RAM for ~0.1 MB of VRAM); `FREETOKEN_HOST_KV=1` is ignored with it (a warning) and `FREETOKEN_QSA_KV_INT8=1` refused. |
 | `FREETOKEN_GDN_SNAP_HOST` | unset | `1` in the profiles. `1` (the hybrid radix cache): the GatedDeltaNet state pool keeps in VRAM only the live state of each running request (and one for padding): the two slots a prefill writes its chunk-boundary states into and the prefix cache's snapshots live in pinned, device-mapped host memory, as many as the pool held beside the live ones (20 at four requests). A prefill's kernels write their boundary states there, a finished request's state is copied there once, a returning conversation's first chunk copies its snapshot back (61 MiB on the 7900 XTX, 47 on the XT). The freed VRAM (1,214 MiB on the XTX, 944 on the XT at four requests) goes to the expert cache through the cache plan: NVFP4 with 3 contexts 10,052 slots instead of 9,246, one request +3.5 to +3.8 % greedy and +3.2 to +3.5 % at T 0.6, the answer after a 255k-token read +5.1 to +5.9 %, three conversations together +7.5 to +7.7 % each, a 255k-token cold read the same (63.6 s); EXL3 3.05 bpw with 4 contexts 12,806 slots instead of 11,647, +2.2 % and +5.7 % (four together). One card (NVFP4, 7 host slots of 110 MiB): `xtx` 4,228 slots instead of 3,937, +4.1 % greedy, +5.0 % at T 0.6, +4.4 % after a 120k-token read; `xt` 2,992 instead of 2,701, +6.3 %, +7.1 %, +6.3 %; the 120k read and the agent turns the same. With `--no-mtp` on two cards (NVFP4, 3 contexts): +1.1 %, +1.6 % at T 0.6, three together +7.8 % each. The same answers (copies only). 2.2 GiB more RAM locked on two cards, 0.8 on one. |
-| `FREETOKEN_ROPE_MAX_POSITION` | unset | `1048576` in `xtx-xt-1m`. `N`: the plain rope's table runs to N positions instead of `max_position_embeddings` (262,144), so one request can go past the positions the model was trained on. Below 262,144 the table is the same, so shorter contexts get the same bits. With `1048576` the model kept its retrieval and its next-token loss flat to 988k tokens ([long-context.md](long-context.md#quality-past-262144-tokens)). |
+| `FREETOKEN_ROPE_MAX_POSITION` | unset | `1048576` in `xtx-xt-1m`. `N`: the plain rope's table runs to N positions instead of `max_position_embeddings` (262,144), so one request can go past the positions the model was trained on. Below 262,144 the table is the same, so shorter contexts get the same bits. With `1048576` the model kept its retrieval and its next-token loss flat to 988k tokens ([long-context.md](qwen3.8-flash-next.md#quality-past-262144-tokens)). |
 
 ## Speculative decoding with the MTP head (Qwen3.8-Flash-Next)
 
@@ -5504,7 +5511,8 @@ What the server locks after its start ([how these figures are taken](#how-the-ra
 | one card (`xtx`, `xt`) | 74 GiB | 53 GiB |
 
 Qwen4-35B-A3B NVFP4 locks 32 GiB on `xtx-xt`, 26 GiB on one card and 47 GiB on `xtx-xt-4x262k` with four
-conversations ([qwen4-35b.md](qwen4-35b.md#memory)); the rest of this section is Qwen3.8-Flash-Next's. What each option
+conversations ([every layout](qwen4-35b.md#contexts-and-conversations-at-once)); the rest of this section is
+Qwen3.8-Flash-Next's ([its layouts](qwen3.8-flash-next.md#contexts-and-conversations-at-once)). What each option
 adds or frees: [options.md](options.md#at-a-glance-what-each-choice-costs-in-ram-and-vram).
 
 1.2 GiB of each is the input embedding kept in RAM rather than VRAM (`FREETOKEN_EMBED_HOST`) and a RAM cache of the PLE
@@ -6755,46 +6763,26 @@ Measurements: [qwen4-35b.md](qwen4-35b.md).
 
 # Long contexts: the K/V in host RAM
 
-Two independent settings decide how much context a server holds:
+Two independent things decide how much context a server holds:
 
 1. **Where the attention K/V lives** sets how many tokens all the requests hold together. In VRAM (`xtx-xt`) the pool
    is 262,144 tokens, shared by every request running. In pinned host RAM (`FREETOKEN_QSA_KV_HOST=1`) it is as large
-   as your RAM allows: about a million tokens on the 128 GB reference machine with EXL3 3.05 bpw, three 262k contexts
-   with NVFP4.
-2. **How far the positions go** sets how long one request can be. The model is trained to 262,144 positions, and a
-   longer prompt is refused. `FREETOKEN_ROPE_MAX_POSITION=1048576` extends its rope table to 1,048,576 positions; below
-   262,144 the table is the same, so shorter contexts are unchanged.
-
-The two profiles with the K/V in RAM combine them differently:
+   as your RAM allows.
+2. **How far the positions go** sets how long one request can be: a longer prompt is refused. Qwen4-35B-A3B is trained
+   to 1,048,576 positions and needs nothing more. Qwen3.8-Flash-Next is trained to 262,144;
+   `FREETOKEN_ROPE_MAX_POSITION=1048576` (profile `xtx-xt-1m`) extends its rope table to 1,048,576 positions, the same
+   table below 262,144, so shorter contexts are unchanged.
 
 | Profile | K/V | Pool, all requests together | One request, up to | Positions |
 |---|---|---:|---:|---|
 | `xtx-xt` | VRAM | 262,144 | 262,144 | native |
-| `xtx-xt-4x262k` | host RAM | 1,050,000 (4 x 262,144 and a spare page each) | 262,144 | native |
-| `xtx-xt-1m` | host RAM | 1,000,000 | 1,000,000 | extended to 1,048,576 |
+| `xtx-xt-4x262k` | host RAM | 1,050,000 (4 x 262,144 and a spare page each), or what `--agents` sizes | 262,144, or `--ctx` up to the model's positions | native |
+| `xtx-xt-1m` | host RAM | 1,000,000 | 1,000,000 | extended to 1,048,576 (Qwen3.8-Flash-Next) |
 
-- **Several agents that each need the full context**: `xtx-xt-4x262k`. Every request stays within the positions the
-  model was trained on.
-- **One conversation longer than 262,144 tokens**: `xtx-xt-1m`. Past 262,144 the model runs beyond its trained
-  positions: see [Quality](#quality-past-262144-tokens).
-
-Qwen's model card reaches 1M positions with YaRN instead. This build extends the plain rope: it leaves the model as it
-is below 262,144 tokens, where YaRN changes its outputs on short texts too, and both kept their retrieval to 988k tokens
-([journey.md](journey.md#22-four-conversations-of-262k-or-one-of-1m-the-kv-in-host-ram-2026-10-10)).
-
-Neither profile is agent-validated yet. Both were measured on the reference machine (RX 7900 XTX + RX 7900 XT, MTP head
-on), mostly with the EXL3 3.05 bpw checkpoint, on earlier builds than the summary of [benchmarks.md](benchmarks.md).
-
-## Running them
-
-```bash
-rdna3/serve.sh xtx-xt-4x262k --model ~/models/Qwen3.8-Flash-Next-exl3-3.05bpw
-rdna3/serve.sh xtx-xt-1m     --model ~/models/Qwen3.8-Flash-Next-exl3-3.05bpw
-```
-
-Set your client's context window to 262144 (`xtx-xt-4x262k`) or 1000000 (`xtx-xt-1m`). `rdna3/serve.sh --check` says
-which pool fits in your RAM, and `--agents N` sizes `xtx-xt-4x262k` for N conversations
-([below](#how-many-conversations-at-which-context)).
+This page is the mechanism. What each model holds, in how much RAM, and what was measured:
+[Qwen4-35B-A3B](qwen4-35b.md#contexts-and-conversations-at-once),
+[Qwen3.8-Flash-Next](qwen3.8-flash-next.md#contexts-and-conversations-at-once),
+[ERNIE 5.5 Flash Preview](ernie55.md#contexts-and-conversations-at-once) (a server of its own, not this mechanism).
 
 ## How many conversations, at which context
 
@@ -6815,11 +6803,11 @@ rdna3/serve.sh --check --model DIR xtx-xt-4x262k --agents 6 --ctx 500000   # doe
 
 - **RAM** is the server without a pool plus the pool: bytes per token and card x cards x pool tokens (14,144 bytes
   for Qwen3.8-Flash-Next, 11,267 for Qwen4-35B-A3B). The start prints the pool and the RAM it locks, and warns when
-  that leaves too little for the rest of the machine. A pool larger than the conversations really use still costs its RAM, and
-  some VRAM (Qwen4-35B-A3B on the XTX after the start: 17.5 GiB with a 1.6M-token pool, 20.0 GiB with 3.0M).
+  that leaves too little for the rest of the machine. A pool larger than the conversations really use still costs its RAM,
+  and some VRAM (Qwen4-35B-A3B on the XTX after the start: 17.5 GiB with a 1.6M-token pool, 20.0 GiB with 3.0M).
 - **A context past 262,144 tokens** needs a checkpoint trained that far: Qwen4-35B-A3B reads 1,048,576 positions and
   `--check` lists what fits at 262,144, 500,000 and 1,000,000 tokens
-  ([measured](qwen4-35b.md#more-conversations-longer-ones)). With Qwen3.8-Flash-Next `--agents` refuses it: one longer
+  ([measured](qwen4-35b.md#contexts-and-conversations-at-once)). With Qwen3.8-Flash-Next `--agents` refuses it: one longer
   conversation is `xtx-xt-1m`.
 - **More than four requests together**: each one decodes without drafts while five or six decode at once (the MTP head
   verifies up to four, `FREETOKEN_SPEC_BS_MAX`). Six is the most run here.
@@ -6828,86 +6816,26 @@ rdna3/serve.sh --check --model DIR xtx-xt-4x262k --agents 6 --ctx 500000   # doe
 `--agents N` is `-- --kv-reserve-tokens` of N x (C + 356) and, past four, `--max-running-requests N
 --cuda-graph-max-bs N`; the profile's own pool is `--agents 4`.
 
-## What they cost
+`rdna3/serve.sh` passes a profile's `CTX` as the cap of one request (`--max-seq-len-override`) and its `KV_TOKENS` as the
+pool (`--kv-reserve-tokens`; `CTX` when unset). A request is admitted when the pool can take its prompt plus its
+`max_tokens`, which the server lowers to what is left under the cap, so no request reserves more than its
+context and N of them fit a pool sized for N. On `xtx-xt` the pool is one context, and the conversations that leave it
+go to the RAM tier.
 
-- **RAM.** The K/V takes 14,144 bytes per token on each card, so 6.9 GiB per 262k conversation on two cards and ~26 GiB
-  for 1M tokens, all of it locked. With EXL3 3.05 bpw `xtx-xt-4x262k` locks ~82 GiB (81.7 measured) and `xtx-xt-1m`
-  ~80 GiB by `rdna3/serve.sh --check`'s count (77 and 75 GiB measured on earlier builds). The NVFP4 checkpoint's experts alone take 63 GiB: on the 126 GiB reference machine three conversations
-  fit (`rdna3/serve.sh xtx-xt-4x262k --model DIR -- --kv-reserve-tokens 787500`, 97 GiB locked after the start, with
-  little else running), or two to keep room (`525000`); four, with benchmark tools beside them, ran it out
-  of memory. `xtx-xt-1m` is untested with NVFP4. How to count for your machine:
-  [limits.md](limits.md#how-much-ram-do-i-need).
+## What it costs
+
+- **RAM.** The pool is locked: its tokens x the model's bytes per token and card x the cards. A conversation of
+  262,144 tokens on two cards is 6.9 GiB with Qwen3.8-Flash-Next and 5.5 GiB with Qwen4-35B-A3B; `rdna3/serve.sh
+  --check --model DIR` counts it for your machine ([limits.md](limits.md#how-much-ram-do-i-need)).
 - **The RAM tier is off** (`FREETOKEN_HOST_KV=0`): the pool already lives in RAM.
-- **Speed.** On an earlier build, before the decode cache, a request alone decoded a few percent slower than with the
-  K/V in VRAM: at 118k, EXL3 3.05 bpw, 90.6 tok/s in VRAM, 86.6 on the host with a 262k page table, 84.2 with the 1M one
-  (the kernels read the K/V across PCIe, and the wider table costs a few percent more); not measured again. It reads
-  prompts a little faster: the VRAM the K/V no longer takes goes to the expert cache (~11.3k experts per card instead of
-  9.8k on `xtx-xt`, earlier builds).
+- **Speed.** A request alone decodes a few percent slower than with the K/V in VRAM (the kernels read the K/V across
+  PCIe) and reads prompts a little faster (the VRAM the K/V no longer takes goes to the expert cache):
+  [measured with Qwen3.8-Flash-Next](qwen3.8-flash-next.md#the-kv-in-ram-against-the-kv-in-vram).
 - **Prefill goes first.** While a long prompt is read, the other requests barely decode: a 498k-token request decoded
   at 6.3 tok/s while a 237k-token one was read. That is upstream's scheduling, the same on every profile.
   `FREETOKEN_DECODE_INTERLEAVE=8` with `FREETOKEN_DECODE_INTERLEAVE_LONG=1` gives the decoding requests eight steps
   after each 16k-token chunk of a long read, at ~3 % of the read's speed, without touching agent turns
   ([options.md](options.md#scheduling)).
-
-## `xtx-xt-4x262k`: four conversations of 262,144 tokens
-
-`rdna3/serve.sh` passes a profile's `CTX` as the cap of one request (`--max-seq-len-override`) and its `KV_TOKENS` as the
-pool (`--kv-reserve-tokens`; `CTX` when unset). A request is admitted when the pool can take its prompt plus its
-`max_tokens`, which the server lowers to what is left under the cap, so no request reserves more than 262,144 tokens
-and four of them fit. On `xtx-xt` the pool is one context, and the conversations that leave it go to the RAM tier.
-
-Four conversations on distinct Python stdlib contexts (no shared prefix, planted values to retrieve), EXL3 3.05 bpw,
-an earlier build on which three and four requests did not verify drafts yet:
-
-| Step | Result |
-|---|---|
-| 4 cold prompts of 255.7-257.9k tokens sent together | read one after another: 1,027,138 tokens in 463 s (2218 tok/s), every answer right |
-| 4 next turns together (257-260k, ~800 new tokens each) | first token after 3.0-4.2 s, decode 29.4-30.1 tok/s each |
-| 2 next turns together (259-261k) | first token 1.8-2.9 s, decode 57.2 and 60.6 tok/s |
-| 1 next turn alone (261k) | first token 1.8 s, decode 91.3 tok/s (94.1 on `xtx-xt` at 237k, K/V in VRAM) |
-| 4 turns together to the cap | each conversation ends at exactly 262,144 tokens (1,048,576 in the pool at once), no error |
-| 1 more turn | refused at once: `prompt is too long: 262188 tokens > 262144 maximum` (`context_length_exceeded`) |
-| Peaks | 7900 XTX 23.24 of 23.98 GiB, 7900 XT 17.10 of 19.98 GiB; 77.1 GiB of RAM locked, 31.9 GiB left available |
-
-The same four on a later build (one pass): the same scores, the cold reads in 445 s, 29.6-31.6 tok/s each decoding
-together, 95.1 alone at 259k. Three and four requests now verify drafts, 2 rows each: +6-9 % at three, +3-6 % at four
-greedy, -0.3 to +2.5 % at T 0.6 (a 300k-token pool, 768-token answers:
-[benchmarks.md](benchmarks.md#several-requests-and-agents-at-once-xtx-xt)).
-
-One request, EXL3 3.05 bpw (`rdna3/bench/depth_sweep.py`, greedy, one pass): decode 107-110 tok/s at 25-60k tokens and 101 at 248k;
-reading a new block 2340-2430 tok/s at 25-60k and 2020 at 248k. An agent turn of 142-360 tokens takes 0.46-0.59 s to
-its first token at 224k. NVFP4 with three contexts: 130-340-token turns at 25k 0.58-0.70 s, a 259,728-token prompt
-read in 120 s. `--hybrid` brings no clear gain here: the same sweep -8 % at 8.8k, +3 % at 60k and 123k, within 2 %
-elsewhere; four agents at ~257k 28.6-30.3 tok/s each against 28.2-30.2 without it ([cpu-experts.md](cpu-experts.md)).
-
-## `xtx-xt-1m`: one conversation of up to 1M tokens
-
-EXL3 3.05 bpw, cold reads of stdlib code with nothing shared, then a 700-token greedy answer:
-
-| Context | Prompt reading | Decode | `xtx-xt` (K/V in VRAM, 250k context) |
-|---|---:|---:|---|
-| 118k | 2376 tok/s | 84.2 tok/s | 2185 / 90.6 tok/s |
-| 237k | - | 88.5 tok/s | 2128 / 94.1 tok/s |
-| 498k | 2014 tok/s | 93.0 tok/s | - |
-| 988k | 1780 tok/s (9.3 min) | 84.7 tok/s | - |
-
-The rows come from successive builds: the 498k and 988k ones have both decode fixes of
-[journey.md](journey.md#22-four-conversations-of-262k-or-one-of-1m-the-kv-in-host-ram-2026-10-10) (the non-coherent host
-memory and the indexer's split top-k), the 118k and 237k decode only the first, the 118k read neither. The 7900 XTX
-peaked at 23.20 of 23.98 GiB (sysfs, desktop included) during a 1M read.
-
-An agent conversation on a 498k-token context: first turn 245 s, the next two 4.2 and 2.3 s to the first token (the
-prefix is reused). The pool is shared: up to four requests run at once, together within 1M tokens.
-
-### Quality past 262,144 tokens
-
-- **Retrieval** (Python stdlib files with their default values replaced by random ones, so that memory cannot answer,
-  plus notes inserted between files; one request asking every question): 100 % from 29k to 988k tokens.
-- **A harder set at 988k** (30 code questions, 6 notes, 3 two-hop notes that point to another): 32 of 36. The three
-  two-hop questions fail, the answer quoting the pointer note. With the indexer's budget doubled to 4096 (a config
-  edit) the same four miss (read at 1551 tok/s, decode 75.5): the sparse attention's selection is not the cause.
-- **Next-token loss** on a 988k-token text (this repository's code and docs): 0.46-0.79 nats per token at every depth,
-  with no rise past 262k.
 
 ## How the K/V lives in RAM
 
@@ -7172,6 +7100,20 @@ rdna3/serve.sh ernie55-q3km-3x262k --model /path/to/ERNIE-5.5-Flash-Preview-Q3_K
 # the expert tier's counters per request: -- --stats; a request that names no temperature: -- --default-temperature 0.6
 ```
 
+### Contexts and conversations at once
+
+Each layout is a profile of its own (the expert slots, the container's limit and the parking of idle conversations
+differ); `--agents` and `--ctx` above a profile's context do not apply to this server.
+
+| Profile | Holds | RAM used (the container's limit) |
+|---|---|---:|
+| `ernie55-q3km` | 2 requests of 32,768 tokens | ~105 GiB (110) |
+| `ernie55-q3km-1x262k` | 1 request of 262,144 | 109.1 GiB (110) |
+| `ernie55-q3km-2x262k` | 2 requests of 262,144 | 110.2 GiB (115) |
+| `ernie55-q3km-3x262k` | 3 requests of 262,144 | 113.4 GiB at the most (115) |
+
+The runs behind these figures: [below](#measured-on-the-reference-machine-rx-7900-xtx--rx-7900-xt-125-gib-of-ram).
+
 The server speaks the same HTTP surface as the engine's: `/health` (`"status": "loading"` while the model builds,
 `"ok"` after), `/v1/models`, `/v1/completions`, `/v1/chat/completions`, `/v1/tokenize`, SSE streaming, and what a
 monitor reads: `/v1/stats`, `/v1/requests` (the finished requests, paged from a cursor) and the engine's
@@ -7349,7 +7291,7 @@ residual streams, the n-gram embedding tables read from disk, an MTP draft head 
 Everything on this page was measured on an RX 7900 XTX + RX 7900 XT machine, MTP head on, with the profiles as shipped:
 `xtx-xt-4x262k` (K/V in host RAM), `xtx-xt`, `xtx` and `xt`. `xtx-xt-1m`, `--hybrid` and `--low-ram` have not been run
 with this model; its contexts past 262,144 tokens run on `xtx-xt-4x262k` with `--ctx`
-([below](#more-conversations-longer-ones)).
+([below](#contexts-and-conversations-at-once)).
 
 ## Running it
 
@@ -7366,6 +7308,45 @@ rdna3/serve.sh xtx --model ~/models/Qwen4-35B-A3B-NVFP4                 # one ca
 The API reports the model as `qwen4-35b-a3b` (`--served-name` changes it). Tool calls and thinking use the parsers of
 Qwen3.8-Flash-Next (`qwen3_coder`, `qwen3`), picked automatically; `reasoning_effort` (`low`, `high`, `xhigh`) and
 `chat_template_kwargs: {"enable_thinking": false}` work as the checkpoint's chat template defines them.
+
+## Contexts and conversations at once
+
+The model is trained to 1,048,576 positions, so `--ctx` goes past 262,144 with nothing else changed, and `--agents N`
+sizes the K/V pool in RAM for N conversations of that context
+([how the context, the pool and the requests fit together](long-context.md#how-many-conversations-at-which-context)).
+On the 128 GB reference machine; RAM is what the server locks after its start, without `--vision` (+2 GiB):
+
+| Cards | Start with | Holds | RAM locked |
+|---|---|---|---:|
+| one XTX or XT | `xtx` / `xt` | 1 conversation of 131,072 tokens | 26 GiB |
+| XTX + XT | `xtx-xt` | 4 requests sharing 262,144 tokens | 32 GiB |
+| XTX + XT | `xtx-xt-4x262k` | 4 conversations of 262,144 each | 47 GiB |
+| XTX + XT | `xtx-xt-4x262k --agents 6` | 6 conversations of 262,144 each | 58 GiB |
+| XTX + XT | `xtx-xt-4x262k --agents 6 --ctx 500000` | 6 conversations of 500,000 each | 88 GiB |
+| XTX + XT | `xtx-xt-4x262k --agents 3 --ctx 1000000` | 3 conversations of 1,000,000 each | 88 GiB |
+| XTX + XT | `xtx-xt-4x262k --ctx 1000000` | 1 conversation of 1,000,000 (or several within the profile's 1,050,000-token pool) | 47 GiB |
+
+`rdna3/serve.sh --check --model DIR` lists how many conversations of 262,144, 500,000 and 1,000,000 tokens your
+machine's RAM holds; a conversation of 262,144 tokens costs 5.5 GiB, one of 1,000,000 21 GiB. Six is the most run
+together, and the two 88 GiB rows leave a 128 GB machine little room (below).
+
+Measured (the runs of several conversations with `--vision`), each conversation grown by blocks of this repository's
+source and documentation, with a value planted in each block and asked back at every step:
+
+| `xtx-xt-4x262k` with | RAM locked | VRAM peak, XTX / XT | Run | Result |
+|---|---:|---:|---|---|
+| `--ctx 1000000` (the profile's pool) | 46.9 GiB | 17.4 / 13.9 GiB | one conversation to 983,685 tokens | 7 of 7 values; blocks read at 6,144 tok/s at the start, 4,035 at the end |
+| `--agents 6` | 60-62 GiB | 19.0 / 14.7 GiB | six conversations at once to 230k-251k | 12 of 12 values |
+| `--agents 6 --ctx 500000` | 90-91 GiB | 21.2 / 17.0 GiB (six short requests) | six requests of 3k tokens at once; six conversations at once to ~250k on a pool of 3,150,000 | all answered; 12 of 12 values |
+| `--agents 3 --ctx 1000000` | 93 GiB with a pool of 3,150,000 | 21.7 GiB on the XTX | three conversations at once to 976k-993k, three times | 7 of 7 values in each |
+
+- With 90 GiB and more locked, the 126 GiB machine keeps 18-19 GiB available and the XTX 2-3 GiB of VRAM: little room
+  for a desktop and other programs.
+- While several conversations are being read, the others barely decode (0.7-10 tok/s) and a turn can wait 19-37 s for
+  its first token; alone, a turn on a cached conversation starts in 0.2-0.3 s at any of these depths.
+- Two runs out of about ten ended with a GPU fault on the XTX at the moment every request started decoding together on
+  a server just started (once with three 1M conversations, once with six requests); the server had to be started
+  again. The same runs passed every other time and the cause is not known.
 
 ## Speeds
 
@@ -7411,29 +7392,6 @@ TG and PP in tok/s. Decode does not slow down with depth on any of the three. On
 `rdna3/bench/quick_bench.py` (three runs each: 512 tokens on a short prompt, a cold 8.35k-token read, an agent turn)
 gave 140-149 tok/s, 1.25-1.29 s and 0.22-0.23 s on `xtx-xt`; 119-131 tok/s, 1.75-1.77 s and 0.27-0.29 s on `xtx`;
 112-114 tok/s, 1.93-1.96 s and 0.32-0.34 s on `xt`. No error in the servers' logs.
-
-## More conversations, longer ones
-
-The model is trained to 1,048,576 positions, so `--ctx` goes past 262,144 with nothing else changed, and `--agents N`
-sizes the K/V pool in RAM for N conversations of that context
-([how the three numbers fit together](long-context.md#how-many-conversations-at-which-context)). Measured with
-`--vision`, each conversation grown by blocks of this repository's source and documentation, with a value planted in
-each block and asked back at every step:
-
-| `xtx-xt-4x262k` with | RAM locked | VRAM peak, XTX / XT | Run | Result |
-|---|---:|---:|---|---|
-| `--ctx 1000000` (the profile's pool) | 46.9 GiB | 17.4 / 13.9 GiB | one conversation to 983,685 tokens | 7 of 7 values; blocks read at 6,144 tok/s at the start, 4,035 at the end |
-| `--agents 6` | 60-62 GiB | 19.0 / 14.7 GiB | six conversations at once to 230k-251k | 12 of 12 values |
-| `--agents 6 --ctx 500000` | 90-91 GiB | 21.2 / 17.0 GiB (six short requests) | six requests of 3k tokens at once; six conversations at once to ~250k on a pool of 3,150,000 | all answered; 12 of 12 values |
-| `--agents 3 --ctx 1000000` | 93 GiB with a pool of 3,150,000 | 21.7 GiB on the XTX | three conversations at once to 976k-993k, three times | 7 of 7 values in each |
-
-- With 90 GiB and more locked, the 126 GiB machine keeps 18-19 GiB available and the XTX 2-3 GiB of VRAM: little room
-  for a desktop and other programs.
-- While several conversations are being read, the others barely decode (0.7-10 tok/s) and a turn can wait 19-37 s for
-  its first token; alone, a turn on a cached conversation starts in 0.2-0.3 s at any of these depths.
-- Two runs out of about ten ended with a GPU fault on the XTX at the moment every request started decoding together on
-  a server just started (once with three 1M conversations, once with six requests); the server had to be started
-  again. The same runs passed every other time and the cause is not known.
 
 ## Memory
 
@@ -7488,6 +7446,148 @@ text or from the experimental change was not settled, and its answers were not t
 
 - Its answers against the FP8 reference (precision), and any agentic benchmark.
 - The quality of its answers past 262,144 tokens beyond the retrieval of planted values.
+
+
+---
+
+<!-- file: docs/rdna3/qwen3.8-flash-next.md -->
+
+# Qwen3.8-Flash-Next: the model this build is tuned for
+
+Qwen3.8-Flash-Next is a 125B-parameter mixture of experts with about 6B active per token, trained to 262,144 positions.
+Two checkpoints of it are served: [NVFP4](https://huggingface.co/RadixArk/Qwen3.8-Flash-Next-NVFP4) (135 GB on disk)
+and [EXL3 3.05 bpw](https://huggingface.co/turboderp/Qwen3.8-Flash-Next-exl3) (85 GB), the same model in less RAM, and
+faster. Every profile was written for it, and [benchmarks.md](benchmarks.md) is its full set of measurements; this
+page says what it runs on and where each figure is.
+
+## Running it
+
+```bash
+rdna3/download.sh nvfp4                                                  # or: rdna3/download.sh exl3-3.05
+rdna3/serve.sh --check --model ~/models/Qwen3.8-Flash-Next-NVFP4         # what fits in your RAM
+rdna3/serve.sh xtx-xt --model ~/models/Qwen3.8-Flash-Next-NVFP4          # two cards; xtx or xt for one
+rdna3/serve.sh xtx-xt-4x262k --model ~/models/Qwen3.8-Flash-Next-exl3-3.05bpw      # four conversations of 262,144
+rdna3/serve.sh xtx-xt-4x262k --model ~/models/Qwen3.8-Flash-Next-NVFP4 --agents 3  # three with NVFP4
+rdna3/serve.sh xtx-xt-1m --model ~/models/Qwen3.8-Flash-Next-exl3-3.05bpw          # one conversation of up to 1M
+```
+
+The API reports the model as `qwen3.8-flash-next`. Every step: [getting-started.md](getting-started.md).
+
+## Contexts and conversations at once
+
+On the 128 GB reference machine (RX 7900 XTX + RX 7900 XT); RAM is what the server locks after its start.
+
+| Cards | Start with | Holds | NVFP4 | EXL3 3.05 bpw |
+|---|---|---|---:|---:|
+| one XTX or XT | `xtx` / `xt` | 1 conversation of 131,072 tokens | 74 GiB | 53 GiB |
+| XTX + XT | `xtx-xt` | 4 requests sharing 262,144 tokens | 85 GiB | 63 GiB |
+| XTX + XT | `xtx-xt-4x262k --agents 2` | 2 conversations of 262,144 each | ~90 GiB | |
+| XTX + XT | `xtx-xt-4x262k --agents 3` | 3 conversations of 262,144 each | 97 GiB, with little else running | |
+| XTX + XT | `xtx-xt-4x262k` | 4 conversations of 262,144 each | does not fit 128 GB (~104 GiB) | 82 GiB |
+| XTX + XT | `xtx-xt-1m` | 1 conversation of up to 1,000,000 | not tried | ~80 GiB |
+| XTX + XT, 64 GB of RAM | `xtx-xt --low-ram` | 4 requests sharing 262,144 tokens | no | 52 GiB, on a machine kept for the server |
+
+- A conversation of 262,144 tokens kept in RAM costs 6.9 GiB on two cards (14,144 bytes per token and card);
+  `rdna3/serve.sh --check --model DIR` counts what your machine holds, and how `--agents` sizes the pool is in
+  [long-context.md](long-context.md#how-many-conversations-at-which-context).
+- Past 262,144 tokens the model runs beyond the positions it was trained on (`xtx-xt-1m` extends its rope table):
+  see [Quality](#quality-past-262144-tokens). `--agents` with a longer `--ctx` is refused for this model.
+- Neither K/V-in-RAM profile is agent-validated with this model. How to count RAM, and 64 GB:
+  [limits.md](limits.md#how-much-ram-do-i-need).
+
+## Speeds
+
+One request alone, MTP head on, a conversation grown from 9k tokens to the profile's context
+([method and every table](benchmarks.md#summary)):
+
+| | Decode | Reading a new block | Agent turn |
+|---|---:|---:|---:|
+| `xtx-xt`, NVFP4 | 107-133 tok/s | 3100-4020 tok/s | 0.56-0.65 s |
+| `xtx-xt`, EXL3 3.05 bpw | 134-168 tok/s | 3480-3770 tok/s | 0.44-0.46 s |
+| `xtx`, NVFP4 | 45-54 tok/s | 2360-2890 tok/s | 1.18-1.28 s |
+| `xtx`, EXL3 3.05 bpw | 67-74 tok/s | 2380-2670 tok/s | 0.79-0.91 s |
+| `xt`, NVFP4 | 36-42 tok/s | 2170-2620 tok/s | 1.31-1.40 s |
+| `xt`, EXL3 3.05 bpw | 52-58 tok/s | 2150-2400 tok/s | 0.91-1.04 s |
+
+Several requests at once, the MTP head, precision and images: [benchmarks.md](benchmarks.md).
+
+## Four conversations of 262,144 tokens (`xtx-xt-4x262k`)
+
+Four conversations on distinct Python stdlib contexts (no shared prefix, planted values to retrieve), EXL3 3.05 bpw,
+an earlier build on which three and four requests did not verify drafts yet:
+
+| Step | Result |
+|---|---|
+| 4 cold prompts of 255.7-257.9k tokens sent together | read one after another: 1,027,138 tokens in 463 s (2218 tok/s), every answer right |
+| 4 next turns together (257-260k, ~800 new tokens each) | first token after 3.0-4.2 s, decode 29.4-30.1 tok/s each |
+| 2 next turns together (259-261k) | first token 1.8-2.9 s, decode 57.2 and 60.6 tok/s |
+| 1 next turn alone (261k) | first token 1.8 s, decode 91.3 tok/s (94.1 on `xtx-xt` at 237k, K/V in VRAM) |
+| 4 turns together to the cap | each conversation ends at exactly 262,144 tokens (1,048,576 in the pool at once), no error |
+| 1 more turn | refused at once: `prompt is too long: 262188 tokens > 262144 maximum` (`context_length_exceeded`) |
+| Peaks | 7900 XTX 23.24 of 23.98 GiB, 7900 XT 17.10 of 19.98 GiB; 77.1 GiB of RAM locked, 31.9 GiB left available |
+
+The same four on a later build (one pass): the same scores, the cold reads in 445 s, 29.6-31.6 tok/s each decoding
+together, 95.1 alone at 259k. Three and four requests now verify drafts, 2 rows each: +6-9 % at three, +3-6 % at four
+greedy, -0.3 to +2.5 % at T 0.6 (a 300k-token pool, 768-token answers:
+[benchmarks.md](benchmarks.md#several-requests-and-agents-at-once-xtx-xt)).
+
+One request, EXL3 3.05 bpw (`rdna3/bench/depth_sweep.py`, greedy, one pass): decode 107-110 tok/s at 25-60k tokens and 101 at 248k;
+reading a new block 2340-2430 tok/s at 25-60k and 2020 at 248k. An agent turn of 142-360 tokens takes 0.46-0.59 s to
+its first token at 224k. NVFP4 with three contexts: 130-340-token turns at 25k 0.58-0.70 s, a 259,728-token prompt
+read in 120 s. `--hybrid` brings no clear gain here: the same sweep -8 % at 8.8k, +3 % at 60k and 123k, within 2 %
+elsewhere; four agents at ~257k 28.6-30.3 tok/s each against 28.2-30.2 without it ([cpu-experts.md](cpu-experts.md)).
+
+## One conversation of up to 1M tokens (`xtx-xt-1m`)
+
+EXL3 3.05 bpw, cold reads of stdlib code with nothing shared, then a 700-token greedy answer:
+
+| Context | Prompt reading | Decode | `xtx-xt` (K/V in VRAM, 250k context) |
+|---|---:|---:|---|
+| 118k | 2376 tok/s | 84.2 tok/s | 2185 / 90.6 tok/s |
+| 237k | - | 88.5 tok/s | 2128 / 94.1 tok/s |
+| 498k | 2014 tok/s | 93.0 tok/s | - |
+| 988k | 1780 tok/s (9.3 min) | 84.7 tok/s | - |
+
+The rows come from successive builds: the 498k and 988k ones have both decode fixes of
+[journey.md](journey.md#22-four-conversations-of-262k-or-one-of-1m-the-kv-in-host-ram-2026-10-10) (the non-coherent host
+memory and the indexer's split top-k), the 118k and 237k decode only the first, the 118k read neither. The 7900 XTX
+peaked at 23.20 of 23.98 GiB (sysfs, desktop included) during a 1M read.
+
+An agent conversation on a 498k-token context: first turn 245 s, the next two 4.2 and 2.3 s to the first token (the
+prefix is reused). The pool is shared: up to four requests run at once, together within 1M tokens.
+
+### Quality past 262,144 tokens
+
+- **Retrieval** (Python stdlib files with their default values replaced by random ones, so that memory cannot answer,
+  plus notes inserted between files; one request asking every question): 100 % from 29k to 988k tokens.
+- **A harder set at 988k** (30 code questions, 6 notes, 3 two-hop notes that point to another): 32 of 36. The three
+  two-hop questions fail, the answer quoting the pointer note. With the indexer's budget doubled to 4096 (a config
+  edit) the same four miss (read at 1551 tok/s, decode 75.5): the sparse attention's selection is not the cause.
+- **Next-token loss** on a 988k-token text (this repository's code and docs): 0.46-0.79 nats per token at every depth,
+  with no rise past 262k.
+
+## The K/V in RAM against the K/V in VRAM
+
+On an earlier build, before the decode cache, a request alone decoded a few percent slower than with the K/V in VRAM:
+at 118k, EXL3 3.05 bpw, 90.6 tok/s in VRAM, 86.6 on the host with a 262k page table, 84.2 with the 1M one (the kernels
+read the K/V across PCIe, and the wider table costs a few percent more); not measured again. It reads prompts a little
+faster: the VRAM the K/V no longer takes goes to the expert cache (~11.3k experts per card instead of 9.8k on `xtx-xt`,
+earlier builds). With NVFP4 and four conversations, benchmark tools running beside the server, the machine ran out of
+memory: three is the most on 128 GB.
+
+## Memory
+
+RAM by profile is in the table [above](#contexts-and-conversations-at-once); where it goes and how the figures are
+taken: [limits.md](limits.md#how-much-ram-do-i-need). VRAM while serving and the expert cache of each profile:
+[benchmarks.md](benchmarks.md#memory-while-serving-xtx-xt).
+
+## Limits
+
+- On the agentic benchmark (29 planted bugs to fix in long agent sessions, an earlier build) it fixed 12 and 18 with
+  NVFP4 (two runs) and 13 with EXL3 3.05 bpw (one run): too few runs to rank the two.
+- The K/V-in-RAM profiles were measured mostly with EXL3 3.05 bpw, on earlier builds than the summary of
+  [benchmarks.md](benchmarks.md); `xtx-xt-1m` is untested with NVFP4.
+- More: [limits.md](limits.md).
 
 
 ---

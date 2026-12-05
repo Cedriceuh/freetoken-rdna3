@@ -26,7 +26,8 @@ What the server locks after its start ([how these figures are taken](#how-the-ra
 | one card (`xtx`, `xt`) | 74 GiB | 53 GiB |
 
 Qwen4-35B-A3B NVFP4 locks 32 GiB on `xtx-xt`, 26 GiB on one card and 47 GiB on `xtx-xt-4x262k` with four
-conversations ([qwen4-35b.md](qwen4-35b.md#memory)); the rest of this section is Qwen3.8-Flash-Next's. What each option
+conversations ([every layout](qwen4-35b.md#contexts-and-conversations-at-once)); the rest of this section is
+Qwen3.8-Flash-Next's ([its layouts](qwen3.8-flash-next.md#contexts-and-conversations-at-once)). What each option
 adds or frees: [options.md](options.md#at-a-glance-what-each-choice-costs-in-ram-and-vram).
 
 1.2 GiB of each is the input embedding kept in RAM rather than VRAM (`FREETOKEN_EMBED_HOST`) and a RAM cache of the PLE

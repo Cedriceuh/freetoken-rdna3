@@ -9,7 +9,7 @@ residual streams, the n-gram embedding tables read from disk, an MTP draft head 
 Everything on this page was measured on an RX 7900 XTX + RX 7900 XT machine, MTP head on, with the profiles as shipped:
 `xtx-xt-4x262k` (K/V in host RAM), `xtx-xt`, `xtx` and `xt`. `xtx-xt-1m`, `--hybrid` and `--low-ram` have not been run
 with this model; its contexts past 262,144 tokens run on `xtx-xt-4x262k` with `--ctx`
-([below](#more-conversations-longer-ones)).
+([below](#contexts-and-conversations-at-once)).
 
 ## Running it
 
@@ -26,6 +26,45 @@ rdna3/serve.sh xtx --model ~/models/Qwen4-35B-A3B-NVFP4                 # one ca
 The API reports the model as `qwen4-35b-a3b` (`--served-name` changes it). Tool calls and thinking use the parsers of
 Qwen3.8-Flash-Next (`qwen3_coder`, `qwen3`), picked automatically; `reasoning_effort` (`low`, `high`, `xhigh`) and
 `chat_template_kwargs: {"enable_thinking": false}` work as the checkpoint's chat template defines them.
+
+## Contexts and conversations at once
+
+The model is trained to 1,048,576 positions, so `--ctx` goes past 262,144 with nothing else changed, and `--agents N`
+sizes the K/V pool in RAM for N conversations of that context
+([how the context, the pool and the requests fit together](long-context.md#how-many-conversations-at-which-context)).
+On the 128 GB reference machine; RAM is what the server locks after its start, without `--vision` (+2 GiB):
+
+| Cards | Start with | Holds | RAM locked |
+|---|---|---|---:|
+| one XTX or XT | `xtx` / `xt` | 1 conversation of 131,072 tokens | 26 GiB |
+| XTX + XT | `xtx-xt` | 4 requests sharing 262,144 tokens | 32 GiB |
+| XTX + XT | `xtx-xt-4x262k` | 4 conversations of 262,144 each | 47 GiB |
+| XTX + XT | `xtx-xt-4x262k --agents 6` | 6 conversations of 262,144 each | 58 GiB |
+| XTX + XT | `xtx-xt-4x262k --agents 6 --ctx 500000` | 6 conversations of 500,000 each | 88 GiB |
+| XTX + XT | `xtx-xt-4x262k --agents 3 --ctx 1000000` | 3 conversations of 1,000,000 each | 88 GiB |
+| XTX + XT | `xtx-xt-4x262k --ctx 1000000` | 1 conversation of 1,000,000 (or several within the profile's 1,050,000-token pool) | 47 GiB |
+
+`rdna3/serve.sh --check --model DIR` lists how many conversations of 262,144, 500,000 and 1,000,000 tokens your
+machine's RAM holds; a conversation of 262,144 tokens costs 5.5 GiB, one of 1,000,000 21 GiB. Six is the most run
+together, and the two 88 GiB rows leave a 128 GB machine little room (below).
+
+Measured (the runs of several conversations with `--vision`), each conversation grown by blocks of this repository's
+source and documentation, with a value planted in each block and asked back at every step:
+
+| `xtx-xt-4x262k` with | RAM locked | VRAM peak, XTX / XT | Run | Result |
+|---|---:|---:|---|---|
+| `--ctx 1000000` (the profile's pool) | 46.9 GiB | 17.4 / 13.9 GiB | one conversation to 983,685 tokens | 7 of 7 values; blocks read at 6,144 tok/s at the start, 4,035 at the end |
+| `--agents 6` | 60-62 GiB | 19.0 / 14.7 GiB | six conversations at once to 230k-251k | 12 of 12 values |
+| `--agents 6 --ctx 500000` | 90-91 GiB | 21.2 / 17.0 GiB (six short requests) | six requests of 3k tokens at once; six conversations at once to ~250k on a pool of 3,150,000 | all answered; 12 of 12 values |
+| `--agents 3 --ctx 1000000` | 93 GiB with a pool of 3,150,000 | 21.7 GiB on the XTX | three conversations at once to 976k-993k, three times | 7 of 7 values in each |
+
+- With 90 GiB and more locked, the 126 GiB machine keeps 18-19 GiB available and the XTX 2-3 GiB of VRAM: little room
+  for a desktop and other programs.
+- While several conversations are being read, the others barely decode (0.7-10 tok/s) and a turn can wait 19-37 s for
+  its first token; alone, a turn on a cached conversation starts in 0.2-0.3 s at any of these depths.
+- Two runs out of about ten ended with a GPU fault on the XTX at the moment every request started decoding together on
+  a server just started (once with three 1M conversations, once with six requests); the server had to be started
+  again. The same runs passed every other time and the cause is not known.
 
 ## Speeds
 
@@ -71,29 +110,6 @@ TG and PP in tok/s. Decode does not slow down with depth on any of the three. On
 `rdna3/bench/quick_bench.py` (three runs each: 512 tokens on a short prompt, a cold 8.35k-token read, an agent turn)
 gave 140-149 tok/s, 1.25-1.29 s and 0.22-0.23 s on `xtx-xt`; 119-131 tok/s, 1.75-1.77 s and 0.27-0.29 s on `xtx`;
 112-114 tok/s, 1.93-1.96 s and 0.32-0.34 s on `xt`. No error in the servers' logs.
-
-## More conversations, longer ones
-
-The model is trained to 1,048,576 positions, so `--ctx` goes past 262,144 with nothing else changed, and `--agents N`
-sizes the K/V pool in RAM for N conversations of that context
-([how the three numbers fit together](long-context.md#how-many-conversations-at-which-context)). Measured with
-`--vision`, each conversation grown by blocks of this repository's source and documentation, with a value planted in
-each block and asked back at every step:
-
-| `xtx-xt-4x262k` with | RAM locked | VRAM peak, XTX / XT | Run | Result |
-|---|---:|---:|---|---|
-| `--ctx 1000000` (the profile's pool) | 46.9 GiB | 17.4 / 13.9 GiB | one conversation to 983,685 tokens | 7 of 7 values; blocks read at 6,144 tok/s at the start, 4,035 at the end |
-| `--agents 6` | 60-62 GiB | 19.0 / 14.7 GiB | six conversations at once to 230k-251k | 12 of 12 values |
-| `--agents 6 --ctx 500000` | 90-91 GiB | 21.2 / 17.0 GiB (six short requests) | six requests of 3k tokens at once; six conversations at once to ~250k on a pool of 3,150,000 | all answered; 12 of 12 values |
-| `--agents 3 --ctx 1000000` | 93 GiB with a pool of 3,150,000 | 21.7 GiB on the XTX | three conversations at once to 976k-993k, three times | 7 of 7 values in each |
-
-- With 90 GiB and more locked, the 126 GiB machine keeps 18-19 GiB available and the XTX 2-3 GiB of VRAM: little room
-  for a desktop and other programs.
-- While several conversations are being read, the others barely decode (0.7-10 tok/s) and a turn can wait 19-37 s for
-  its first token; alone, a turn on a cached conversation starts in 0.2-0.3 s at any of these depths.
-- Two runs out of about ten ended with a GPU fault on the XTX at the moment every request started decoding together on
-  a server just started (once with three 1M conversations, once with six requests); the server had to be started
-  again. The same runs passed every other time and the cause is not known.
 
 ## Memory
 

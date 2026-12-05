@@ -9,9 +9,8 @@ connected to it.
 | fix something that goes wrong, report a bug | [troubleshooting.md](troubleshooting.md) |
 | know if my RAM, GPUs or model will work (FAQ) | [limits.md](limits.md) |
 | understand or adapt a hardware profile | [profiles.md](profiles.md) |
-| serve four 262k conversations at once, or one of 1M | [long-context.md](long-context.md) |
-| run Qwen4-35B-A3B, the 35B model of the same family | [qwen4-35b.md](qwen4-35b.md) |
-| run ERNIE 5.5 Flash Preview, a 280B model with its own server | [ernie55.md](ernie55.md) |
+| run one model: how to start it, its contexts and conversations at once, speeds, memory, limits | [qwen4-35b.md](qwen4-35b.md) (35B), [qwen3.8-flash-next.md](qwen3.8-flash-next.md) (125B), [ernie55.md](ernie55.md) (280B, a server of its own) |
+| know how several long conversations are kept in RAM (`--agents`, `--ctx`) | [long-context.md](long-context.md) |
 | let the CPU compute part of the experts (`--hybrid`, off by default) | [cpu-experts.md](cpu-experts.md) |
 | know what an option costs in RAM and VRAM | [options.md](options.md#at-a-glance-what-each-choice-costs-in-ram-and-vram) |
 | look up an environment variable this build adds | [options.md](options.md) (the ones you or a profile set), [options-internals.md](options-internals.md) (the switches on by default), [ernie55.md](ernie55.md#environment-variables) (ERNIE 5.5 Flash Preview's) |

@@ -290,6 +290,6 @@ them, and the volume of an image you deleted can go (`docker volume rm <name>`).
 ## Next
 
 - Something goes wrong: [troubleshooting.md](troubleshooting.md).
-- Long contexts (four 262k conversations at once, or one of 1M): [long-context.md](long-context.md).
+- Several long conversations at once, or one of 1M: what each model holds ([Qwen4-35B-A3B](qwen4-35b.md#contexts-and-conversations-at-once), [Qwen3.8-Flash-Next](qwen3.8-flash-next.md#contexts-and-conversations-at-once)) and how it works ([long-context.md](long-context.md)).
 - What each profile sets and how to adapt one: [profiles.md](profiles.md).
 - RAM, other GPUs, other models: [limits.md](limits.md).

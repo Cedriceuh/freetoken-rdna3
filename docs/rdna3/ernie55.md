@@ -31,6 +31,20 @@ rdna3/serve.sh ernie55-q3km-3x262k --model /path/to/ERNIE-5.5-Flash-Preview-Q3_K
 # the expert tier's counters per request: -- --stats; a request that names no temperature: -- --default-temperature 0.6
 ```
 
+### Contexts and conversations at once
+
+Each layout is a profile of its own (the expert slots, the container's limit and the parking of idle conversations
+differ); `--agents` and `--ctx` above a profile's context do not apply to this server.
+
+| Profile | Holds | RAM used (the container's limit) |
+|---|---|---:|
+| `ernie55-q3km` | 2 requests of 32,768 tokens | ~105 GiB (110) |
+| `ernie55-q3km-1x262k` | 1 request of 262,144 | 109.1 GiB (110) |
+| `ernie55-q3km-2x262k` | 2 requests of 262,144 | 110.2 GiB (115) |
+| `ernie55-q3km-3x262k` | 3 requests of 262,144 | 113.4 GiB at the most (115) |
+
+The runs behind these figures: [below](#measured-on-the-reference-machine-rx-7900-xtx--rx-7900-xt-125-gib-of-ram).
+
 The server speaks the same HTTP surface as the engine's: `/health` (`"status": "loading"` while the model builds,
 `"ok"` after), `/v1/models`, `/v1/completions`, `/v1/chat/completions`, `/v1/tokenize`, SSE streaming, and what a
 monitor reads: `/v1/stats`, `/v1/requests` (the finished requests, paged from a cursor) and the engine's

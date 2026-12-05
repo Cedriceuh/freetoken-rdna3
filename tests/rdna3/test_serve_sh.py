@@ -446,7 +446,8 @@ def test_agents_size_the_pool(machine, tmp_path):
     out = machine(["xtx-xt-4x262k", "--model", str(model), "--agents", "2", "--ctx", "2000000", "--dry-run"], image_id=img)
     assert "1,048,576 positions at most" in out and "docker run" not in out, out
     # a profile whose pool is one conversation, and a checkpoint trained to 262,144 positions
-    out = machine(["xtx", "--model", str(model), "--agents", "3", "--dry-run"], image_id=img)
-    assert "--agents needs a profile with the K/V in host RAM" in out and "docker run" not in out, out
+    for other in ("xtx", "xtx-xt-1m", "ernie55-q3km-2x262k"):
+        out = machine([other, "--model", str(model), "--agents", "3", "--dry-run"], image_id=img)
+        assert "--agents needs a profile with the K/V in host RAM" in out and "docker run" not in out, out
     out = machine(["xtx-xt-4x262k", "--model", "MODEL", "--agents", "2", "--ctx", "500000", "--dry-run"], image_id=img)
     assert "reads 262,144 positions as trained" in out and "docker run" not in out, out

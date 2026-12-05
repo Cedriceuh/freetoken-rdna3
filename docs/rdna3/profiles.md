@@ -19,7 +19,7 @@ names another (every model and checkpoint: [README](../../README.md#what-you-get
 "Decode" is one request's 512-token answers at the sampling `rdna3/serve.sh` gives (temperature 0.6; median of 12);
 "deep decode" is greedy decode at every context step from 9k to 260k on two cards and 124k on one; "agent turn" is the
 time to the first token when ~1k new tokens are added to a cached conversation, over the same steps. The two profiles
-with the K/V in RAM were measured with EXL3 3.05 bpw on earlier builds ([long-context.md](long-context.md)). The
+with the K/V in RAM were measured with EXL3 3.05 bpw on earlier builds ([qwen3.8-flash-next.md](qwen3.8-flash-next.md#contexts-and-conversations-at-once)). The
 profiles turn the MTP head on; `rdna3/serve.sh <profile> --no-mtp` turns it off (numbers in brackets). All numbers:
 [benchmarks.md](benchmarks.md). `--hybrid` (off by default) has the CPU compute part of the expert misses: NVFP4 decode
 +46 % on `xtx`, +51 % on `xt`, +2 % on `xtx-xt`, measured on an earlier build than this table
@@ -121,8 +121,10 @@ xtx-xt-4x262k --model DIR -- --kv-reserve-tokens 787500` (three conversations, 9
 verify step keeps for three requests too (on an earlier build, where it also saved state slots, one request +0.9 %,
 three together +2.4 to +2.9 %, the same answers; not measured since those slots moved to RAM); a fourth request at once
 then waits for a place. A request alone decoded a few percent slower than on `xtx-xt` on an earlier build, before
-the decode cache (the kernels read the K/V across PCIe), and reads prompts a little faster (more expert slots). Which
-one to pick, what they cost and their measurements: [long-context.md](long-context.md); how to count your RAM:
+the decode cache (the kernels read the K/V across PCIe), and reads prompts a little faster (more expert slots). How
+they work and what they cost: [long-context.md](long-context.md); what each model holds with them and their
+measurements: [Qwen4-35B-A3B](qwen4-35b.md#contexts-and-conversations-at-once),
+[Qwen3.8-Flash-Next](qwen3.8-flash-next.md#contexts-and-conversations-at-once); how to count your RAM:
 [limits.md](limits.md#how-much-ram-do-i-need).
 
 ## `xtx` and `xt`: one card
