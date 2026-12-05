@@ -81,7 +81,17 @@ class GgmlMoEKernel(MoEKernel):
                 return f"float GGUF experts run on the bf16 fused MoE: {reason}"
         if cfg.has_bias and cfg.decode_target != "gpu":
             return "gpt-oss per-expert biases have no CPU executor format; decode must run on the GPU"
-        return self._common_reject(cfg, tp_ok=False, cpu_ok=True, plain_silu_only=False, bias_ok=True)
+        if cfg.tp_size > 1:
+            # each rank holds its slice of the intermediate axis (models.gguf.experts): gate / up rows, down columns in whole blocks
+            from freetoken.models.gguf.experts import block_values
+
+            if cfg.decode_target != "gpu":
+                return "tensor-parallel GGUF experts decode on the GPU only"
+            lo, size = cfg.local_intermediate_range
+            block = block_values(expert_types(cfg)[1])
+            if lo % block or size % block:
+                return f"this rank's intermediate slice [{lo}, {lo + size}) is not made of whole {block}-value blocks of {type_name(expert_types(cfg)[1])}; choose FREETOKEN_TP_SPLIT so each rank gets a multiple of {block}"
+        return self._common_reject(cfg, tp_ok=True, cpu_ok=True, plain_silu_only=False, bias_ok=True)
 
     def layout(self, cfg: MoEConfig) -> dict[str, BankSpec]:
         gate_up, down = expert_types(cfg)

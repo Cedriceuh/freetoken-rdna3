@@ -628,6 +628,9 @@ def checkpoint_quant_config(
 
         types = {name: info.ggml_type for name, info in gguf_tensor_index(hf_config.model_path).items()}
         quant = GGUFConfig(types, to_gguf, name_map=name_map, unquantized=spec.unquantized_modules)
+        if getattr(importlib.import_module(spec.module), "GGUF_DENSE_BF16", False):
+            # the family dequantizes everything but the routed experts at load (qwen4_exp, FREETOKEN_GGUF_DENSE_BF16)
+            quant.experts_only()
     else:
         quant = QuantConfig.from_hf(hf_config, name_map=name_map, unquantized=spec.unquantized_modules, model_path=model_path)
     return quant.with_online(QuantKind(online), online_modules) if online else quant

@@ -27,8 +27,21 @@ logger = init_logger(__name__)
 DRAFT_VOCAB = os.environ.get("FREETOKEN_DRAFT_VOCAB", "0")
 
 
+def _gguf_tokens(model_path: str) -> tuple[list[str], list[int]] | None:
+    """A GGUF's vocabulary (byte-level BPE pieces as tokenizer.json writes them) and token types, or None."""
+    from freetoken.models.gguf.reader import gguf_config_source, load_gguf_metadata
+
+    if (src := gguf_config_source(model_path)) is None:
+        return None
+    meta = load_gguf_metadata(src)
+    return list(meta["tokenizer.ggml.tokens"]), [int(k) for k in meta.get("tokenizer.ggml.token_type") or ()]
+
+
 def added_token_ids(model_path: str) -> list[int]:
-    """The tokenizer's added tokens (``tokenizer.json``), which the reduced head always scores."""
+    """The tokenizer's added tokens (``tokenizer.json``; a GGUF's control and user-defined tokens), which the
+    reduced head always scores."""
+    if (gguf := _gguf_tokens(model_path)) is not None:
+        return [i for i, kind in enumerate(gguf[1]) if kind in (3, 4)]
     try:
         with open(tokenizer_file(model_path, "tokenizer.json"), encoding="utf-8") as f:
             return sorted(int(t["id"]) for t in json.load(f).get("added_tokens", []))
@@ -56,8 +69,12 @@ def _byte_decoder() -> dict[str, int]:
 def latin_token_ids(model_path: str) -> list[int]:
     """The vocabulary's tokens whose text is Latin script (``_LATIN_RANGES``), and those of a partial UTF-8 character
     (a byte of any script). From ``tokenizer.json``'s byte-level BPE vocabulary."""
-    with open(tokenizer_file(model_path, "tokenizer.json"), encoding="utf-8") as f:
-        vocab = json.load(f)["model"]["vocab"]
+    if (gguf := _gguf_tokens(model_path)) is not None:
+        # the normal tokens (type 1): tokenizer.json's model vocabulary leaves out the special and unused ones
+        vocab = {piece: i for i, piece in enumerate(gguf[0]) if i >= len(gguf[1]) or gguf[1][i] == 1}
+    else:
+        with open(tokenizer_file(model_path, "tokenizer.json"), encoding="utf-8") as f:
+            vocab = json.load(f)["model"]["vocab"]
     dec = _byte_decoder()
     out = []
     for piece, i in vocab.items():

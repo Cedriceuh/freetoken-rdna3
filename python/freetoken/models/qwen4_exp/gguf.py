@@ -1,10 +1,11 @@
-"""Qwen3.8-Flash-Next from a llama.cpp ``qwen4exp`` GGUF: config from the GGUF metadata, tensor names, and the converter's transforms undone.
+"""Qwen3.8-Flash-Next and Qwen4-35B-A3B from a llama.cpp ``qwen4exp`` GGUF: config from the GGUF metadata, tensor names, and the converter's transforms undone.
 
 The llama.cpp converter (conversion/qwen.py, conversion/qwen4exp.py) stores every zero-centred norm as ``w + 1``, ``A_log`` as ``-exp(A_log)``, the squeezed conv kernels, the indexer projection split into q and k, and the GDN value heads in tiled order (k-head minor). Row reorders are undone on the packed bytes; ``ssm_out`` keeps its tiled columns and the GDN layer permutes its input instead (``Qwen4ExpArgs.gdn_out_heads_tiled``).
 """
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import replace
 from types import SimpleNamespace
@@ -25,6 +26,11 @@ if TYPE_CHECKING:
     from freetoken.models.gguf.config import GgufConfigShim
 
 _ARCH = "qwen4exp"
+
+# FREETOKEN_GGUF_DENSE_BF16=1: every tensor but the routed experts and the n-gram table is dequantized to bf16 at load
+# and takes the safetensors checkpoints' loader (weight.py), so the model serves tensor-parallel with its bf16 / int8
+# dense kernels; the experts stay in their packed ggml rows. Off: packed ggml linears, one GPU.
+DENSE_BF16 = os.environ.get("FREETOKEN_GGUF_DENSE_BF16", "0") == "1"
 
 # HF config fields the GGUF metadata does not carry (Qwen3.8-Flash-Next's own config.json values)
 _FAMILY_DEFAULTS = dict(
@@ -72,7 +78,20 @@ _TOP_LEAVES: dict[str, tuple[str, ...]] = {
     "model.language_model.hyper_connection_mixer.input_mix_weight_down": ("output_hc_down",),
     "model.language_model.hyper_connection_mixer.input_mix_weight_up": ("output_hc_up",),
 }
+# a later converter stores these pairs as one tensor, the first leaf's rows then the second's (unsloth's Qwen4-35B-A3B files)
+_PAIRED_LEAVES: dict[str, str] = {
+    "linear_attn.in_proj_qkv": "attn_qkv_gate",
+    "linear_attn.in_proj_z": "attn_qkv_gate",
+    "linear_attn.in_proj_b": "ssm_beta_alpha",
+    "linear_attn.in_proj_a": "ssm_beta_alpha",
+    "attn_hyper_connection.input_mix_weight_down": "hc_attn_down_inject",
+    "attn_hyper_connection.block_inject_weight": "hc_attn_down_inject",
+    "mlp_hyper_connection.input_mix_weight_down": "hc_ffn_down_inject",
+    "mlp_hyper_connection.block_inject_weight": "hc_ffn_down_inject",
+}
 _LAYER_RE = re.compile(r"^model\.language_model\.layers\.(\d+)\.(.+)$")
+# the MTP head's layer: the nextn block llama.cpp keeps after the last decoder layer
+_MTP_LAYER_RE = re.compile(r"^mtp\.layers\.0\.(.+)$")
 
 
 def to_gguf(name: str, tensors: dict[str, int]) -> tuple[str, ...]:
@@ -80,9 +99,18 @@ def to_gguf(name: str, tensors: dict[str, int]) -> tuple[str, ...]:
     if name in _TOP_LEAVES:
         return _TOP_LEAVES[name]
     m = _LAYER_RE.match(name)
-    if m is None:
-        return ()
-    return tuple(f"blk.{m.group(1)}.{leaf}" for leaf in _LAYER_LEAVES.get(m.group(2), ()))
+    if m is not None:
+        blk, leaf = f"blk.{m.group(1)}", m.group(2)
+    else:
+        m = _MTP_LAYER_RE.match(name)
+        blk = next((n.split(".nextn.")[0] for n in tensors if ".nextn.eh_proj" in n), None) if m is not None else None
+        if blk is None:
+            return ()
+        leaf = m.group(1)
+    pair = _PAIRED_LEAVES.get(leaf)
+    if pair is not None and f"{blk}.{pair}.weight" in tensors:
+        return (f"{blk}.{pair}",)
+    return tuple(f"{blk}.{part}" for part in _LAYER_LEAVES.get(leaf, ()))
 
 
 def parse_gguf_config(shim: GgufConfigShim) -> ModelConfig:
@@ -92,7 +120,7 @@ def parse_gguf_config(shim: GgufConfigShim) -> ModelConfig:
     # the PLE row sources read no weight scale, so refuse one instead of serving the table unscaled
     if "per_layer_token_embd.scale" in index:
         raise NotImplementedError(f"{shim.model_path}: a PLE table with a weight scale (per_layer_token_embd.scale) is not supported")
-    if index and "blk.0.hc_attn_down.weight" not in index:
+    if index and "blk.0.hc_attn_down.weight" not in index and "blk.0.hc_attn_down_inject.weight" not in index:
         raise NotImplementedError(f"{shim.model_path}: no decoder layer tensors (blk.0.hc_attn_down), e.g. an MTP-only draft GGUF")
     md = shim.metadata
 
@@ -158,7 +186,8 @@ def parse_gguf_config(shim: GgufConfigShim) -> ModelConfig:
         vision_config=getattr(shim, "vision_config", None),
     )
     config = parse_config(hf_like)
-    return replace(config, expert_quant="gguf", qwen4_args=replace(config.qwen4_args, gdn_out_heads_tiled=True))
+    # iter_hf_tensors undoes the tiled value heads of ssm_out; the packed rows keep them
+    return replace(config, expert_quant="gguf", qwen4_args=replace(config.qwen4_args, gdn_out_heads_tiled=not DENSE_BF16))
 
 
 # ----------------------------------------------------------------------------------------------
@@ -187,6 +216,14 @@ def iter_gguf_weights(
     from freetoken.utils import cached_load_hf_config
 
     config = parse_gguf_config(cached_load_hf_config(model_path))
+    if DENSE_BF16:
+        from .weight import iter_weights
+
+        yield from iter_weights(model_path, device, include_moe_experts=include_moe_experts, include_non_moe=True, include_vision=False)
+        if include_vision and config.is_multimodal:
+            log_mmproj(model_path, True)
+            yield from iter_mmproj_weights(find_mmproj(model_path))
+        return
     vision = include_vision and config.is_multimodal
     log_mmproj(model_path, vision)
     index = gguf_tensor_index(model_path)
@@ -197,12 +234,22 @@ def iter_gguf_weights(
     def t(name: str) -> GgufTensorInfo:
         return index[name if name in index else f"{name}.weight"]
 
+    def pair(first: str, second: str, both: str, first_rows: int) -> tuple[GgufTensorInfo, GgufTensorInfo, torch.Tensor, torch.Tensor]:
+        """Two leaves and their rows, from their own tensors or from the one tensor that stores the first's rows then the second's."""
+        if f"{both}.weight" not in index:
+            a, b = t(first), t(second)
+            return a, b, matrix(a), matrix(b)
+        info = t(both)
+        rows = matrix(info)
+        return info, info, rows[:first_rows], rows[first_rows:]
+
     def norm(name: str) -> torch.Tensor:
         return float_tensor(t(name)).float() - 1.0
 
     def hc(prefix: str, src: str) -> Iterator[tuple[str, torch.Tensor]]:
-        down, inject, up = (t(f"{src}_{p}") for p in ("down", "inject", "up"))
-        yield from fused(f"{prefix}.input_mix_weight_down_block_inject", [down, inject], [matrix(down), matrix(inject)],
+        up = t(f"{src}_up")
+        down, inject, down_rows, inject_rows = pair(f"{src}_down", f"{src}_inject", f"{src}_down_inject", config.qwen4_args.hc_lowrank)
+        yield from fused(f"{prefix}.input_mix_weight_down_block_inject", [down, inject], [down_rows, inject_rows],
                          hidden * config.qwen4_args.hc_count, pad_to=16)
         yield from fused(f"{prefix}.input_mix_weight_up", [up], [matrix(up)], config.qwen4_args.hc_lowrank)
         yield f"{prefix}.hc_norm.weight", norm(f"{src}_norm")
@@ -219,13 +266,13 @@ def iter_gguf_weights(
         if config.is_linear_layer(layer):
             la = f"{pre}.linear_attn"
             nk, dk = g.num_key_heads, g.key_head_dim
-            qkv, gate = t(f"{blk}.attn_qkv"), t(f"{blk}.attn_gate")
-            qkv_rows = matrix(qkv)
             v_start = 2 * nk * dk
+            n_v = g.num_value_heads * g.value_head_dim
+            qkv, gate, qkv_rows, z_rows = pair(f"{blk}.attn_qkv", f"{blk}.attn_gate", f"{blk}.attn_qkv_gate", v_start + n_v)
             qkv_rows = torch.cat([qkv_rows[:v_start], _untile(qkv_rows[v_start:], nk, g.value_head_dim)])
-            z_rows = _untile(matrix(gate), nk, g.value_head_dim)
-            beta_info, alpha_info = t(f"{blk}.ssm_beta"), t(f"{blk}.ssm_alpha")
-            beta, alpha = (_untile(matrix(i), nk, 1) for i in (beta_info, alpha_info))
+            z_rows = _untile(z_rows, nk, g.value_head_dim)
+            beta_info, alpha_info, beta, alpha = pair(f"{blk}.ssm_beta", f"{blk}.ssm_alpha", f"{blk}.ssm_beta_alpha", g.num_value_heads)
+            beta, alpha = _untile(beta, nk, 1), _untile(alpha, nk, 1)
             if is_quantized(qkv.ggml_type) or is_quantized(gate.ggml_type):
                 yield from fused(f"{la}.in_proj_qkvz", [qkv, gate], [qkv_rows, z_rows], hidden)
                 yield from fused(f"{la}.in_proj_ba", [beta_info, alpha_info], [beta, alpha], hidden)
@@ -276,8 +323,105 @@ def iter_gguf_weights(
         yield from iter_mmproj_weights(find_mmproj(model_path))
 
 
+def iter_hf_tensors(model_path: str, *, mtp: bool = True) -> Iterator[tuple[str, torch.Tensor]]:
+    """Every tensor but the routed experts, the n-gram table and the vision tower under its HF checkpoint name, in bf16 with the converter's transforms undone: what a bf16 checkpoint of the model holds.
+
+    Quantized tensors are dequantized, so the tensor-parallel loader of the safetensors checkpoints (weight.py) can shard them on any axis. With mtp, the nextn block too, as the checkpoint's mtp.* head."""
+    from freetoken.models.gguf.tensors import dequantized_tensor
+    from freetoken.utils import cached_load_hf_config
+
+    shim = cached_load_hf_config(model_path)
+    config = parse_gguf_config(shim)
+    index = gguf_tensor_index(model_path)
+    md = shim.metadata
+    g = config.linear_attention_group()
+    nk, dk, dv = g.num_key_heads, g.key_head_dim, g.value_head_dim
+    v_start = 2 * nk * dk
+    low = config.qwen4_args.hc_lowrank
+
+    def w(name: str) -> torch.Tensor:
+        return dequantized_tensor(index[name if name in index else f"{name}.weight"]).float()
+
+    def pair(first: str, second: str, both: str, first_rows: int) -> tuple[torch.Tensor, torch.Tensor]:
+        if f"{both}.weight" not in index:
+            return w(first), w(second)
+        rows = w(both)
+        return rows[:first_rows], rows[first_rows:]
+
+    def out(name: str, t: torch.Tensor) -> tuple[str, torch.Tensor]:
+        return name, t.to(torch.bfloat16).contiguous()
+
+    def hc(pre: str, src: str) -> Iterator[tuple[str, torch.Tensor]]:
+        down, inject = pair(f"{src}_down", f"{src}_inject", f"{src}_down_inject", low)
+        yield out(f"{pre}.input_mix_weight_down.weight", down)
+        yield out(f"{pre}.block_inject_weight.weight", inject)
+        yield out(f"{pre}.input_mix_weight_up.weight", w(f"{src}_up"))
+        yield out(f"{pre}.hc_norm.weight", w(f"{src}_norm") - 1.0)
+
+    def block(blk: str, pre: str, linear: bool, ple: bool) -> Iterator[tuple[str, torch.Tensor]]:
+        if linear:
+            la = f"{pre}.linear_attn"
+            qkv, z = pair(f"{blk}.attn_qkv", f"{blk}.attn_gate", f"{blk}.attn_qkv_gate", v_start + g.num_value_heads * dv)
+            yield out(f"{la}.in_proj_qkv.weight", torch.cat([qkv[:v_start], _untile(qkv[v_start:], nk, dv)]))
+            yield out(f"{la}.in_proj_z.weight", _untile(z, nk, dv))
+            beta, alpha = pair(f"{blk}.ssm_beta", f"{blk}.ssm_alpha", f"{blk}.ssm_beta_alpha", g.num_value_heads)
+            yield out(f"{la}.in_proj_b.weight", _untile(beta, nk, 1))
+            yield out(f"{la}.in_proj_a.weight", _untile(alpha, nk, 1))
+            conv = w(f"{blk}.ssm_conv1d")
+            yield out(f"{la}.conv1d.weight", torch.cat([conv[:v_start], _untile(conv[v_start:], nk, dv)]).unsqueeze(1))
+            yield out(f"{la}.dt_bias", _untile(w(f"{blk}.ssm_dt.bias"), nk, 1))
+            yield out(f"{la}.A_log", _untile(torch.log(-w(f"{blk}.ssm_a")), nk, 1))
+            yield out(f"{la}.norm.weight", w(f"{blk}.ssm_norm"))
+            yield out(f"{la}.out_proj.weight", _untile(w(f"{blk}.ssm_out"), nk, dv, dim=1))
+        else:
+            sa = f"{pre}.self_attn"
+            for p in ("q", "k", "v"):
+                yield out(f"{sa}.{p}_proj.weight", w(f"{blk}.attn_{p}"))
+                if p != "v":
+                    yield out(f"{sa}.{p}_norm.weight", w(f"{blk}.attn_{p}_norm") - 1.0)
+                    yield out(f"{sa}.indexer.{p}_layernorm.weight", w(f"{blk}.indexer.{p}_norm") - 1.0)
+            yield out(f"{sa}.o_proj.weight", w(f"{blk}.attn_output"))
+            yield out(f"{sa}.indexer.index_qk_proj.weight", torch.cat([w(f"{blk}.indexer.q_proj"), w(f"{blk}.indexer.k_proj")]))
+        mlp = f"{pre}.mlp"
+        yield out(f"{mlp}.gate.weight", w(f"{blk}.ffn_gate_inp"))
+        for p in ("gate", "up", "down"):
+            yield out(f"{mlp}.shared_expert.{p}_proj.weight", w(f"{blk}.ffn_{p}_shexp"))
+        yield out(f"{mlp}.shared_expert_gate.weight", w(f"{blk}.ffn_gate_inp_shexp").reshape(1, -1))
+        yield from hc(f"{pre}.attn_hyper_connection", f"{blk}.hc_attn")
+        yield from hc(f"{pre}.mlp_hyper_connection", f"{blk}.hc_ffn")
+        if ple:
+            for proj in ("key", "value"):
+                yield out(f"{pre}.ple.{proj}_proj.weight", w(f"{blk}.ple_{proj}"))
+            for n in ("key", "query", "conv"):
+                yield out(f"{pre}.ple.norm_{n}.weight", w(f"{blk}.ple_norm_{n}") - 1.0)
+            yield out(f"{pre}.ple.conv1d.weight", w(f"{blk}.ple_conv1d").unsqueeze(1))
+            for leaf, key in (("layer_multipliers", "layer_multipliers"), ("ngram_heads_vocab_sizes", "head_vocab_sizes"), ("ngram_heads_offsets", "head_offsets")):
+                yield f"{pre}.ple.ple_embedding.{leaf}", torch.tensor([int(x) for x in md[f"{_ARCH}.ple.{key}"]], dtype=torch.int64)
+
+    lm = "model.language_model"
+    yield out(f"{lm}.embed_tokens.weight", w("token_embd"))
+    yield out("lm_head.weight", w("output"))
+    yield out(f"{lm}.hyper_connection_mixer.input_mix_weight_down.weight", w("output_hc_down"))
+    yield out(f"{lm}.hyper_connection_mixer.input_mix_weight_up.weight", w("output_hc_up"))
+    yield out(f"{lm}.hyper_connection_mixer.hc_norm.weight", w("output_hc_norm") - 1.0)
+    for layer in range(config.num_layers):
+        yield from block(f"blk.{layer}", f"{lm}.layers.{layer}", config.is_linear_layer(layer), layer in config.qwen4_args.ple_layer_ids)
+    nextn = f"blk.{config.num_layers}"
+    if mtp and f"{nextn}.nextn.eh_proj.weight" in index:
+        hidden = config.hidden_size
+        eh = w(f"{nextn}.nextn.eh_proj")
+        yield out("mtp.fc_embedding.weight", eh[:, :hidden])
+        yield out("mtp.fc_hidden.weight", eh[:, hidden:])
+        yield out("mtp.pre_fc_norm_embedding.weight", w(f"{nextn}.nextn.enorm") - 1.0)
+        yield out("mtp.pre_fc_norm_hidden.weight", w(f"{nextn}.nextn.hnorm") - 1.0)
+        yield out("mtp.hyper_connection_mixer.input_mix_weight_down.weight", w(f"{nextn}.nextn.hc_head_down"))
+        yield out("mtp.hyper_connection_mixer.input_mix_weight_up.weight", w(f"{nextn}.nextn.hc_head_up"))
+        yield out("mtp.hyper_connection_mixer.hc_norm.weight", w(f"{nextn}.nextn.hc_head_norm") - 1.0)
+        yield from block(nextn, "mtp.layers.0", False, False)
+
+
 def ple_table_info(model_path: str) -> GgufTensorInfo:
     return gguf_tensor_index(model_path)["per_layer_token_embd.weight"]
 
 
-__all__ = ["gguf_mm_config", "iter_gguf_weights", "parse_gguf_config", "ple_table_info", "to_gguf"]
+__all__ = ["DENSE_BF16", "gguf_mm_config", "iter_gguf_weights", "iter_hf_tensors", "parse_gguf_config", "ple_table_info", "to_gguf"]

@@ -36,6 +36,12 @@ class GGUFConfig(QuantConfig):
     def claims(cls, q: dict[str, Any]) -> bool:
         return False
 
+    def experts_only(self) -> None:
+        """Only the routed experts keep their ggml types: the family's loader hands every other module bf16 weights."""
+        family = self.unquantized
+        self.unquantized = lambda name: family(name) or not (".experts." in name or name.endswith(".experts"))
+        self._schemes.clear()
+
     def _part_tensors(self, name: str) -> tuple[str, ...]:
         keys = []
         for tensor in self.to_gguf(name, self.tensor_types):

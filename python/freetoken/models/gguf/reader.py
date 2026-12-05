@@ -103,11 +103,32 @@ def _field_value(reader, name: str) -> Any:
     return field.contents()
 
 
+_READERS: list = []
+
+
 @functools.cache
 def _reader(model_path: str):
     from freetoken.third_party import gguf
 
-    return gguf.GGUFReader(model_path)
+    reader = gguf.GGUFReader(model_path)
+    _READERS.append(reader)
+    return reader
+
+
+def drop_gguf_pages() -> int:
+    """Give back the file pages the open GGUF mappings hold in this process (they stay mapped and are read again on
+    the next access); returns the number of mappings. Called once the weights are loaded, before the process locks its
+    memory: locked, the pages a load read through the mapping would stay in RAM for good, outside the copies made
+    of them."""
+    import mmap
+
+    done = 0
+    for reader in _READERS:
+        mapped = getattr(reader.data, "_mmap", None)
+        if mapped is not None:
+            mapped.madvise(mmap.MADV_DONTNEED)
+            done += 1
+    return done
 
 
 @functools.cache
@@ -191,4 +212,5 @@ __all__ = [
     "load_gguf_metadata",
     "gguf_architecture",
     "gguf_tensor_names",
+    "drop_gguf_pages",
 ]

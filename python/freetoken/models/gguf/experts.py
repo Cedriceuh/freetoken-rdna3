@@ -31,6 +31,43 @@ def _expert_rows(info: GgufTensorInfo) -> torch.Tensor:
     return raw if dtype is None else raw.view(dtype)
 
 
+def block_values(ggml_type: int) -> int:
+    """Values per quantization block of a ggml type (1 for a float type): a packed row can only be cut between blocks."""
+    from freetoken.third_party.gguf.constants import GGML_QUANT_SIZES, GGMLQuantizationType
+
+    return 1 if float_dtype(ggml_type) is not None else GGML_QUANT_SIZES[GGMLQuantizationType(ggml_type)][0]
+
+
+def _rank_slice(intermediate: int) -> tuple[int, int] | None:
+    """This rank's (offset, size) of the experts' intermediate axis under tensor parallelism, or None on one rank."""
+    from freetoken.distributed.info import get_tp_info
+    from freetoken.distributed.split import intermediate_partition
+
+    tp = get_tp_info()
+    if tp.size == 1:
+        return None
+    return intermediate_partition(intermediate, rank=tp.rank, world_size=tp.size)
+
+
+def _narrow_rows(rows: torch.Tensor, lo: int, size: int, halves: int) -> torch.Tensor:
+    """[E, halves * I, ...] -> this rank's rows of each half (gate, or gate then up)."""
+    inter = rows.shape[1] // halves
+    return rows[:, lo : lo + size] if halves == 1 else torch.cat([rows[:, h * inter + lo : h * inter + lo + size] for h in range(halves)], dim=1)
+
+
+def _narrow_columns(rows: torch.Tensor, info: GgufTensorInfo, lo: int, size: int) -> torch.Tensor:
+    """[E, H, I values or their packed bytes] -> this rank's columns: whole quantization blocks of each packed row."""
+    if float_dtype(info.ggml_type) is not None:
+        return rows[:, :, lo : lo + size]
+    block = block_values(info.ggml_type)
+    if lo % block or size % block:
+        raise NotImplementedError(
+            f"{info.name}: {type_name(info.ggml_type)} rows are cut in blocks of {block} values, this rank's slice is [{lo}, {lo + size}); "
+            f"pick a FREETOKEN_TP_SPLIT that gives every rank a multiple of {block}")
+    per_block = rows.shape[2] // (info.ne[0] // block)
+    return rows[:, :, lo // block * per_block : (lo + size) // block * per_block]
+
+
 def _drop_page_cache(info: GgufTensorInfo) -> None:
     try:
         fd = os.open(info.path, os.O_RDONLY)
@@ -99,8 +136,11 @@ def load_gguf_expert_banks(model_path: str, num_layers: int, *, first_layer: int
                     raise NotImplementedError(f"{blk}: gate and up experts have different ggml types")
                 parts = [gate, up]
             tags.append(("ggml", type_name(gate.ggml_type), type_name(down.ggml_type)))
+            fused_gate_up = len(parts) == 1
+            cut = _rank_slice(gate.ne[1] // 2 if fused_gate_up else gate.ne[1])
+            down_k = down.ne[0] if cut is None else cut[1]
             tails["gate_up"].append(mmq_tail_bytes(gate.ggml_type, gate.ne[0]))
-            tails["down"].append(mmq_tail_bytes(down.ggml_type, down.ne[0]))
+            tails["down"].append(mmq_tail_bytes(down.ggml_type, down_k))
             if scaled:
                 tails["global"].append(0)
             if biased:
@@ -110,6 +150,10 @@ def load_gguf_expert_banks(model_path: str, num_layers: int, *, first_layer: int
             pure_float = float_dtype(gate.ggml_type) is not None and float_dtype(down.ggml_type) is not None
             rows = [_expert_rows(info) for info in parts]
             d = _expert_rows(down)
+            if cut is not None:
+                # tensor parallelism: each rank holds its slice of the intermediate axis, gate / up rows and down columns
+                rows = [_narrow_rows(r, *cut, 2 if fused_gate_up else 1) for r in rows]
+                d = _narrow_columns(d, down, *cut)
             gate_up_shape = (rows[0].shape[0], sum(r.shape[1] for r in rows), rows[0].shape[2])
             experts = rows[0].shape[0]
             gu_dtype, down_dtype = (torch.bfloat16, torch.bfloat16) if pure_float else (rows[0].dtype, d.dtype)
@@ -121,7 +165,7 @@ def load_gguf_expert_banks(model_path: str, num_layers: int, *, first_layer: int
             else:
                 banks = {
                     "gate_up": _device_bank(gate_up_shape, gate.ggml_type, gate.ne[0], gu_dtype, device),
-                    "down": _device_bank(tuple(d.shape), down.ggml_type, down.ne[0], down_dtype, device),
+                    "down": _device_bank(tuple(d.shape), down.ggml_type, down_k, down_dtype, device),
                 }
                 if scaled:
                     banks["global"] = torch.empty(experts, 4, dtype=torch.float32, device=device)

@@ -503,10 +503,19 @@ def iter_weights(
     if not include_non_moe:
         return
 
+    from freetoken.models.gguf.reader import gguf_config_source
+
     from .config import parse_config
 
     hf_config = cached_load_hf_config(model_path)
-    config = parse_config(hf_config)
+    gguf_src = gguf_config_source(model_path)
+    if gguf_src is not None:
+        # FREETOKEN_GGUF_DENSE_BF16: the GGUF's tensors under their HF names, in bf16 (gguf.iter_hf_tensors)
+        from .gguf import parse_gguf_config
+
+        config = parse_gguf_config(hf_config)
+    else:
+        config = parse_config(hf_config)
     spec = get_model_spec(hf_config.architectures[0])
     quant = get_quant_config()
     # EXL3: every dense linear is a trellis, served bf16 (only the routed experts stay EXL3)
@@ -531,8 +540,15 @@ def iter_weights(
         else:
             yield from emitted
 
+    if gguf_src is not None:
+        from .gguf import iter_hf_tensors
+
+        for raw_name, tensor in iter_hf_tensors(gguf_src):
+            name = _rename(raw_name)
+            if name is not None:
+                yield from place(name, tensor.to(device))
     for file in tqdm(
-        _checkpoint_files(model_path),
+        [] if gguf_src is not None else _checkpoint_files(model_path),
         desc="Loading weights",
         disable=not get_tp_info().is_primary(),
     ):

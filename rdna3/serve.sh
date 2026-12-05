@@ -13,6 +13,10 @@
 #   --port N           HTTP port (default 1919): OpenAI-compatible API at http://HOST:N/v1
 #   --host ADDR        bind address (default 127.0.0.1; 0.0.0.0 to serve your LAN)
 #   --ctx N            context length of one request (default: the profile's CTX)
+#   --agents N         with xtx-xt-4x262k (the K/V in RAM): N conversations of --ctx tokens held at once. Sizes the K/V
+#                      pool (N x the context), lets N requests run together past the profile's 4, and says what RAM
+#                      it locks; `--check --agents N --ctx C` tells whether this machine holds it
+#                      (docs/rdna3/long-context.md#how-many-conversations-at-which-context)
 #   --gpus LIST        HIP_VISIBLE_DEVICES, rank 0 first (default: a one-card profile takes the smallest card with the
 #                      profile's VRAM_GIB, a multi-card one the largest cards, largest first)
 #   --image REF        image to run (default freetoken-rdna3:latest, built with Dockerfile.rdna3)
@@ -45,7 +49,7 @@ DOCKER="$(command -v docker || echo docker)"
 MEMINFO="${SERVE_SH_MEMINFO:-/proc/meminfo}" KFD_NODES="${SERVE_SH_KFD_NODES:-/sys/class/kfd/kfd/topology/nodes}"
 KFD_DEV="${SERVE_SH_KFD_DEV:-/dev/kfd}"
 image="freetoken-rdna3:latest" name="freetoken-rdna3" served="qwen3.8-flash-next" host=127.0.0.1 port=1919
-model="" ctx="" gpus="" memory="" dry="" no_mtp="" hybrid="" low_ram="" profile="" check="" extra=() mm_args=(--text-model-only)
+model="" ctx="" agents="" gpus="" memory="" dry="" no_mtp="" hybrid="" low_ram="" profile="" check="" extra=() mm_args=(--text-model-only)
 
 list_gpus() {  # "hip_index vram_bytes pci_address gfx_arch simd_count" per GPU, from the kernel's KFD topology (no GPU
   # context opened): HIP numbers the GPU nodes in topology order
@@ -360,6 +364,7 @@ check_machine() {  # --check: what this machine has, what is missing, which prof
   kvhost=""
   profile_fits "$HERE/profiles/xtx-xt-4x262k.env" && kvhost=1
   pool="$(extra_pool)"
+  [ -z "$agents" ] || pool=$((agents * (${ctx:-262144} + 356)))
   for v in nvfp4 exl3-3.05 nvfp4-35b; do
     if [ -z "$kind" ]; then [ "$v" != nvfp4-35b ] || continue; else [ "$kind" = "$v" ] || continue; fi
     [ -n "$(ram_core "$g" "$v")" ] || continue
@@ -404,6 +409,17 @@ check_machine() {  # --check: what this machine has, what is missing, which prof
         "$( [ "$t" = 1000000 ] && echo 1M || echo "$((t / 1000))k")" "$(gib "$(ram_locked 2 "$v" "$t")")" \
         "$( [ "$v" = exl3-3.05 ] || echo " (untested)")" "$( [ "$t" = "$m" ] || echo ", with little else running")" \
         "$( [ "$t" = 1000000 ] || echo " --ctx $t")"
+    fi
+    if [ "$v" = nvfp4-35b ]; then
+      # this model reads 1,048,576 positions as trained: how many conversations of a context fit at once (6 is the
+      # most run together here), then with little else running
+      printf '        how many conversations at once, by context (xtx-xt-4x262k --agents N --ctx C):\n'
+      for t in 262144 500000 1000000; do
+        c=$(( $(ram_pool_max 2 "$v" "$RAM_KEEP") / (t + 356) )) ct=$(( $(ram_pool_max 2 "$v" "$RAM_KEEP_MIN") / (t + 356) ))
+        [ "$c" -le 6 ] || c=6; [ "$ct" -le 6 ] || ct=6
+        printf '          %9s tokens: %s%s\n' "$t" "$( [ "$c" -ge 1 ] && echo "$c (~$(gib "$(ram_locked 2 "$v" $((c * (t + 356))))") GiB)" || echo none)" \
+          "$( [ "$ct" -le "$c" ] || echo ", $ct with little else running (~$(gib "$(ram_locked 2 "$v" $((ct * (t + 356))))") GiB)")"
+      done
     fi
     # the K/V-in-RAM profile asked for, with the checkpoint given: does its pool fit?
     [ -n "$kind" ] || continue
@@ -469,8 +485,23 @@ check_machine() {  # --check: what this machine has, what is missing, which prof
   fi
 
   if [ -n "$model" ]; then
-    echo "Model: $model"
-    if [ ! -f "$model/config.json" ]; then
+    echo "Model: $model${model_file:+/$model_file}"
+    if [ -n "$model_file" ]; then
+      # a GGUF given by its first file: every file of the split must be there, whole (the size a download ends at
+      # is not known here: a download tool's leftovers are what shows an unfinished one)
+      count="$(sed -n 's/.*-of-0*\([0-9][0-9]*\)\.gguf$/\1/p' <<< "$model_file")"
+      n=0
+      for i in $(seq 1 "${count:-1}"); do
+        f="$model_file"
+        [ -z "$count" ] || f="$(sed "s/-[0-9]\{5\}-of-/-$(printf '%05d' "$i")-of-/" <<< "$model_file")"
+        [ -s "$model/$f" ] || n=$((n + 1))
+      done
+      if [ "$n" != 0 ]; then fail "GGUF checkpoint: $n of its ${count:-1} files missing"
+      elif [[ "$model_file" == Qwen4-35B-A3B* ]]; then
+        ok "Qwen4-35B-A3B GGUF checkpoint, ${count:-1} file(s) (experimental: no RAM estimate for this one)"
+      else warn "GGUF checkpoint: only Qwen4-35B-A3B's is served this way"
+      fi
+    elif [ ! -f "$model/config.json" ]; then
       fail "no config.json: not a checkpoint directory, or the download has not started"
     else
       case "$kind" in
@@ -512,6 +543,8 @@ while [ $# -gt 0 ]; do
     --port) need "$@"; port="$2"; shift 2 ;;
     --host) need "$@"; host="$2"; shift 2 ;;
     --ctx) need "$@"; ctx="$2"; shift 2 ;;
+    --agents) need "$@"; agents="$2"; shift 2
+      [[ "$agents" =~ ^[1-9][0-9]*$ ]] || { echo "--agents needs a whole number of conversations (see --help)" >&2; exit 2; } ;;
     --gpus) need "$@"; gpus="$2"; shift 2 ;;
     --image) need "$@"; image="$2"; image_set=1; shift 2 ;;
     --name) need "$@"; name="$2"; shift 2 ;;
@@ -542,11 +575,14 @@ while [ $# -gt 0 ]; do
     *) [ -z "$profile" ] || { echo "one profile only" >&2; exit 2; }; profile="$1"; shift ;;
   esac
 done
+# a llama.cpp GGUF: --model names the file (the first one of a split GGUF), its folder is what gets mounted
+model_file=""
+if [ -f "$model" ] && [[ "$model" == *.gguf ]]; then model_file="$(basename "$model")" model="$(dirname "$model")"; fi
 if [ -n "$check" ]; then check_machine; exit $?; fi
 [ -n "$profile" ] || { echo "usage: rdna3/serve.sh <profile> --model DIR   (rdna3/serve.sh --check suggests a profile for this machine)" >&2; exit 2; }
 pfile="$HERE/profiles/$profile.env"
 [ -f "$pfile" ] || { echo "no profile '$profile' (rdna3/serve.sh --list)" >&2; exit 2; }
-[ -d "$model" ] || { echo "--model must be the checkpoint directory" >&2; exit 2; }
+[ -d "$model" ] || { echo "--model must be the checkpoint directory, or the .gguf file of a GGUF checkpoint" >&2; exit 2; }
 model="$(cd "$model" && pwd)"
 
 # the profile: GPUS / VRAM_GIB / CTX / KV_TOKENS / MEMORY / TESTED / FT_ARGS drive this script, every other KEY=value
@@ -584,9 +620,38 @@ user_ctx="$ctx" ctx="${ctx:-$p_ctx}" user_memory="$memory" memory="${memory:-$p_
 # the K/V pool the requests share: the profile's KV_TOKENS, never less than one request's context
 kv="${p_kv:-$ctx}"
 [ "$kv" -ge "$ctx" ] || kv="$ctx"
+if [ -n "$agents" ]; then
+  # N conversations of the context at once: each takes its context plus the decode's spare page in the pool the
+  # requests share (262,500 tokens for 262,144), and past the profile's four requests the server is told to run N
+  [ -n "$p_kv" ] || { echo "--agents needs a profile with the K/V in host RAM (xtx-xt-4x262k): profile $profile sizes one conversation" >&2; exit 2; }
+  if [ "$ctx" -gt 262144 ] && [ "$(ckpt_kind "$model")" != nvfp4-35b ]; then
+    echo "--agents with --ctx $ctx: this checkpoint reads 262,144 positions as trained; one longer conversation is profile xtx-xt-1m (docs/rdna3/long-context.md)" >&2; exit 2
+  fi
+  [ "$ctx" -le 1048576 ] || { echo "--agents with --ctx $ctx: the model reads 1,048,576 positions at most" >&2; exit 2; }
+  [[ " ${extra[*]} " != *" --kv-reserve-tokens "* ]] || { echo "--agents sizes the K/V pool: leave '-- --kv-reserve-tokens' out" >&2; exit 2; }
+  kv=$((agents * (ctx + 356)))
+  if [ "$agents" -gt 4 ]; then
+    for i in "${!ft_args[@]}"; do
+      case "${ft_args[$i]}" in --max-running-requests|--cuda-graph-max-bs) ft_args[$((i + 1))]="$agents" ;; esac
+    done
+  fi
+fi
 if [ -z "${image_set:-}" ] && [ -n "$p_image" ]; then image="$p_image"; fi
 if [ -z "${served_set:-}" ] && [ -n "$p_served" ]; then served="$p_served"; fi
 if [ -z "${served_set:-}" ] && [ -z "$p_served" ] && [ "$(ckpt_kind "$model")" = nvfp4-35b ]; then served="qwen4-35b-a3b"; fi
+if [ -n "$model_file" ]; then
+  if [ -z "${served_set:-}" ] && [ -z "$p_served" ] && [[ "$model_file" == Qwen4-35B-A3B* ]]; then served="qwen4-35b-a3b"; fi
+  # the GGUF's dense tensors in bf16 through the checkpoints' own loader (tensor parallelism, the int8 dense kernels);
+  # the experts keep their packed rows (docs/rdna3/options.md)
+  envs+=(-e FREETOKEN_GGUF_DENSE_BF16=1)
+  # a Q8_0 GGUF's experts do not all fit in VRAM as the NVFP4 ones do, so the expert cache takes whatever the ratio
+  # gives it: at the profile's 0.81 the 7900 XTX ended a 247k-token conversation 0.3 GiB under full VRAM, at 0.68 it
+  # keeps 3.6 GiB for a desktop and decode loses ~5 %. `-- --memory-ratio X` wins.
+  if [ "$p_gpus" = 2 ]; then
+    ft_args+=(--memory-ratio 0.68)
+    echo "note: GGUF checkpoint on two cards: --memory-ratio 0.68 instead of the profile's ('-- --memory-ratio X' overrides)" >&2
+  fi
+fi
 [ "$p_tested" = 1 ] || echo "note: profile $profile is UNTESTED (derived from measured profiles, see its header); please report what you measure" >&2
 
 # EXL3 checkpoints on two cards: the expert slices round to 384 / 256, so the card holding 384 bounds the
@@ -665,10 +730,12 @@ for e in "${envs[@]}"; do
   esac
 done
 locked="$(ram_locked "$p_gpus" "$kind" "$kvpool" "$tier_tokens")"
+[ -z "$agents" ] || echo "note: $agents conversations of $ctx tokens at once: a K/V pool of $kv tokens${locked:+, ~$(gib "$locked") GiB of RAM locked}" >&2
 if [ -n "$locked" ]; then
   chk=(rdna3/serve.sh --check --model "$model")  # the check of this very server: its --ctx and K/V pool
   [ -z "$user_ctx" ] || chk+=(--ctx "$user_ctx")
   chk+=("$profile")
+  [ -z "$agents" ] || chk+=(--agents "$agents")
   [ -z "$low_ram" ] || chk+=(--low-ram)
   [ -z "$(extra_pool)" ] || chk+=(-- --kv-reserve-tokens "$(extra_pool)")
   chk="$(printf '%q ' "${chk[@]}")" chk="${chk% }"
@@ -757,7 +824,7 @@ cmd=("$DOCKER" run --rm --init --name "$name" --network host --ipc=host "${gpu_f
      --ulimit memlock=-1 --memory "$memory" "${oom_args[@]}"
      -e PYTORCH_ALLOC_CONF=expandable_segments:True -e OMP_WAIT_POLICY=PASSIVE -e "HIP_VISIBLE_DEVICES=$gpus"
      "${envs[@]}" "${mounts[@]}"
-     "$image_id" ft serve --model /models/m --host "$host" --port "$port" --served-model-name "$served" "${mm_args[@]}"
+     "$image_id" ft serve --model "/models/m${model_file:+/$model_file}" --host "$host" --port "$port" --served-model-name "$served" "${mm_args[@]}"
      --max-seq-len-override "$ctx" --kv-reserve-tokens "$kv" "${temp_args[@]}" "${ft_args[@]}" "${extra[@]}")
 if [ "$p_entry" = pair ]; then
   # A family's own server instead of `ft serve`. ERNIE 5.5 Flash needs it: the engine's multi-GPU is TP-only (no

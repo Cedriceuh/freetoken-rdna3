@@ -158,6 +158,10 @@ def _lock_memory() -> None:
         # with a finite limit, locking future pages would make allocations fail once it is reached
         logger.info_rank0("memory not locked: RLIMIT_MEMLOCK is finite (rdna3/serve.sh runs with --ulimit memlock=-1)")
         return
+    from freetoken.models.gguf.reader import drop_gguf_pages
+
+    # a GGUF's file pages read through its mapping while loading: not to be locked with the rest
+    drop_gguf_pages()
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.mlockall(1 | 2 | 4) != 0:  # MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT
         logger.warning(f"mlockall failed ({os.strerror(ctypes.get_errno())}): memory compaction can stall the GPUs "
@@ -911,8 +915,11 @@ class Engine:
             from freetoken.utils import download_hf_weight
 
             # FREETOKEN_DRAFT_VOCAB: it reads the int8 rows; before the post-weights memory snapshot
-            self._draft_head = build_draft_head(self.model.lm_head, download_hf_weight(config.model_path),
-                                                self.tp_cpu_group)
+            from freetoken.models.gguf.reader import gguf_config_source
+
+            # a GGUF carries its vocabulary; anything else is a checkpoint directory
+            vocab_src = gguf_config_source(config.model_path) or download_hf_weight(config.model_path)
+            self._draft_head = build_draft_head(self.model.lm_head, vocab_src, self.tp_cpu_group)
 
     def _load_weight_state_dict(
         self, config: EngineConfig, host_keys: frozenset[str], staged_keys: frozenset[str]

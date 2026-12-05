@@ -349,6 +349,27 @@ def test_exl3_ratio_follows_the_profile(machine, tmp_path):
     assert last_ratio("xtx-xt") == "0.80" and last_ratio("xtx-xt-4x262k") == "0.81"  # NVFP4: the profiles' own
 
 
+def test_gguf_file_as_model(machine, tmp_path):
+    # --model FILE.gguf: its folder is mounted, the file named to ft serve, the dense tensors loaded in bf16, and on
+    # two cards the expert cache leaves room on the cards (the Q8_0 experts do not all fit as the NVFP4 ones do)
+    gguf = tmp_path / "Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf"
+    gguf.write_bytes(b"GGUF")
+    out = machine(["xtx-xt-4x262k", "--model", str(gguf), "--dry-run"], image_id="sha256:" + "1" * 64)
+    cmd = next(line for line in out.splitlines() if " ft serve " in line)
+    assert f"-v {tmp_path}:/models/m:ro" in cmd and f"--model /models/m/{gguf.name} " in cmd, cmd
+    assert "-e FREETOKEN_GGUF_DENSE_BF16=1" in cmd and "--served-model-name qwen4-35b-a3b" in cmd, cmd
+    assert re.findall(r"--memory-ratio (\S+)", cmd)[-1] == "0.68", cmd
+    out = machine(["xtx", "--model", str(gguf), "--dry-run"], image_id="sha256:" + "1" * 64)
+    cmd = next(line for line in out.splitlines() if " ft serve " in line)
+    assert re.findall(r"--memory-ratio (\S+)", cmd)[-1] == "0.80", cmd
+    # --check: the second file of the split is missing, then there
+    out = machine(["--check", "--model", str(gguf)], image_id="sha256:" + "1" * 64)
+    assert "GGUF checkpoint: 1 of its 2 files missing" in out and "no config.json" not in out, out
+    (tmp_path / "Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf").write_bytes(b"GGUF")
+    out = machine(["--check", "--model", str(gguf)], image_id="sha256:" + "1" * 64)
+    assert "ok    Qwen4-35B-A3B GGUF checkpoint, 2 file(s)" in out, out
+
+
 def test_an_integrated_gpu_is_not_picked(machine):
     # it reports more memory than a 24 GB card: sorted on memory alone it became rank 0
     out = machine(["xtx-xtx", "--model", "MODEL", "--dry-run"], cards=("igpu", "xtx", "xtx"))
@@ -394,3 +415,38 @@ def test_qwen4_35b_checkpoint_has_its_own_ram_figures(machine, tmp_path):
     assert "--served-model-name mine " in out, out
     out = machine(["xtx-xt-4x262k", "--model", "MODEL", "--dry-run"], image_id="sha256:" + "1" * 64)
     assert "--served-model-name qwen3.8-flash-next " in out, out
+
+
+def test_agents_size_the_pool(machine, tmp_path):
+    # --agents N: N conversations of --ctx tokens in the shared pool (the context and a spare page each), N requests
+    # run together past the profile's four, and --check counts what this machine's RAM holds
+    model = tmp_path / "Qwen4-35B-A3B-NVFP4"
+    model.mkdir()
+    (model / "config.json").write_text(
+        '{"model_type": "qwen4_moe", "quantization_config": {"quant_algo": "NVFP4"}}')
+    img = "sha256:" + "1" * 64
+    out = machine(["xtx-xt-4x262k", "--model", str(model), "--agents", "6", "--ctx", "500000", "--dry-run"], image_id=img)
+    assert "note: 6 conversations of 500000 tokens at once: a K/V pool of 3002136 tokens, ~88 GiB of RAM locked" in out, out
+    assert "--max-seq-len-override 500000 --kv-reserve-tokens 3002136 " in out, out
+    assert "--max-running-requests 6 --cuda-graph-max-bs 6 " in out and "--max-running-requests 4" not in out, out
+    out = machine(["xtx-xt-4x262k", "--model", str(model), "--agents", "2", "--dry-run"], image_id=img)
+    assert "--kv-reserve-tokens 525000 " in out and "--max-running-requests 4 --cuda-graph-max-bs 4 " in out, out
+    out = machine(["--check", "--model", str(model)])
+    assert re.search(r"262144 tokens: 6 \(~58 GiB\)\n\s+500000 tokens: 6 \(~88 GiB\)\n\s+1000000 tokens: 3 \(~88 GiB\)", out), out
+    out = machine(["--check", "--model", str(model)], ram_gib=62.5)
+    assert re.search(r"262144 tokens: none, 1 with little else running \(~31 GiB\)\n\s+500000 tokens: none\n", out), out
+    # a pool this machine cannot hold: the warning names the check of that very server
+    out = machine(["xtx-xt-4x262k", "--model", str(model), "--agents", "6", "--ctx", "500000", "--dry-run"], ram_gib=96, image_id=img)
+    assert "more than this 96.0 GiB machine can hold" in out and "--ctx 500000 xtx-xt-4x262k --agents 6'" in out, out
+    out = machine(["--check", "--model", str(model), "xtx-xt-4x262k", "--agents", "6", "--ctx", "500000"], ram_gib=96)
+    assert "its 3002136-token K/V pool locks ~88 GiB, more than this machine can hold" in out, out
+    # the pool given twice, a context past the model's positions
+    out = machine(["xtx-xt-4x262k", "--model", str(model), "--agents", "3", "--dry-run", "--", "--kv-reserve-tokens", "500000"], image_id=img)
+    assert "--agents sizes the K/V pool" in out and "docker run" not in out, out
+    out = machine(["xtx-xt-4x262k", "--model", str(model), "--agents", "2", "--ctx", "2000000", "--dry-run"], image_id=img)
+    assert "1,048,576 positions at most" in out and "docker run" not in out, out
+    # a profile whose pool is one conversation, and a checkpoint trained to 262,144 positions
+    out = machine(["xtx", "--model", str(model), "--agents", "3", "--dry-run"], image_id=img)
+    assert "--agents needs a profile with the K/V in host RAM" in out and "docker run" not in out, out
+    out = machine(["xtx-xt-4x262k", "--model", "MODEL", "--agents", "2", "--ctx", "500000", "--dry-run"], image_id=img)
+    assert "reads 262,144 positions as trained" in out and "docker run" not in out, out

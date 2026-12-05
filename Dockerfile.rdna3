@@ -41,13 +41,14 @@ RUN set -eux; \
 # CUDA-only (flashinfer, sgl_kernel) and gated off on ROCm anyway. pyproject's torch 2.14 / Triton 3.8 pins accept ROCm
 # 10.1's builds, but its torchvision is a pre-release (0.29.0a0) that ">=0.29" refuses (pip would pull the CUDA wheel),
 # so the image lowers that floor where it installs (after the provenance above: the recorded tree is the repository's).
+# opentelemetry-api stays under 1.46: with it, fastapi's request telemetry fails every request (get_logger() TypeError).
 RUN set -eux; \
     cd /opt/FreeToken; \
     sed -i -e 's/"torchvision>=0.29,<0.30"/"torchvision>=0.29.0a0,<0.30"/' pyproject.toml; \
     grep -q '"torchvision>=0.29.0a0,<0.30"' pyproject.toml; \
     test "$(grep -c '"torch>=2.14,<2.15"' pyproject.toml)" = 2; grep -q '"triton>=3.6,<3.9;' pyproject.toml; \
     python3 -m pip install --no-cache-dir "setuptools>=77" wheel; \
-    python3 -m pip install --no-cache-dir --no-build-isolation -e .
+    python3 -m pip install --no-cache-dir --no-build-isolation -e . "opentelemetry-api<1.46"
 
 # One cache directory per image: AITER / Triton key their caches on the directory, not the image.
 # The JIT C++/HIP modules (tvm-ffi) build under ~/.cache/tvm-ffi by default, outside the volume: every server start

@@ -38,7 +38,40 @@ rdna3/serve.sh xtx-xt-1m     --model ~/models/Qwen3.8-Flash-Next-exl3-3.05bpw
 ```
 
 Set your client's context window to 262144 (`xtx-xt-4x262k`) or 1000000 (`xtx-xt-1m`). `rdna3/serve.sh --check` says
-which pool fits in your RAM.
+which pool fits in your RAM, and `--agents N` sizes `xtx-xt-4x262k` for N conversations
+([below](#how-many-conversations-at-which-context)).
+
+## How many conversations, at which context
+
+Three numbers describe a server with the K/V in RAM, and `rdna3/serve.sh` sets them together:
+
+| | Set by | What it bounds |
+|---|---|---|
+| the context of one conversation | `--ctx C` | a longer prompt is refused |
+| the pool | `--agents N`: N x (C + a spare page of 356 tokens) | the tokens all the conversations being read or answered hold together; this is what takes RAM |
+| the requests run together | `--agents N` past the profile's 4 | one more request waits for its turn |
+
+```bash
+rdna3/serve.sh --check --model DIR                                  # what this machine's RAM holds, by context
+rdna3/serve.sh xtx-xt-4x262k --model DIR --agents 2                 # two conversations of 262,144 tokens
+rdna3/serve.sh xtx-xt-4x262k --model DIR --agents 6 --ctx 500000    # six of 500,000 (a model trained that far)
+rdna3/serve.sh --check --model DIR xtx-xt-4x262k --agents 6 --ctx 500000   # does that one fit here?
+```
+
+- **RAM** is the server without a pool plus the pool: bytes per token and card x cards x pool tokens (14,144 bytes
+  for Qwen3.8-Flash-Next, 11,267 for Qwen4-35B-A3B). The start prints the pool and the RAM it locks, and warns when
+  that leaves too little for the rest of the machine. A pool larger than the conversations really use still costs its RAM, and
+  some VRAM (Qwen4-35B-A3B on the XTX after the start: 17.5 GiB with a 1.6M-token pool, 20.0 GiB with 3.0M).
+- **A context past 262,144 tokens** needs a checkpoint trained that far: Qwen4-35B-A3B reads 1,048,576 positions and
+  `--check` lists what fits at 262,144, 500,000 and 1,000,000 tokens
+  ([measured](qwen4-35b.md#more-conversations-longer-ones)). With Qwen3.8-Flash-Next `--agents` refuses it: one longer
+  conversation is `xtx-xt-1m`.
+- **More than four requests together**: each one decodes without drafts while five or six decode at once (the MTP head
+  verifies up to four, `FREETOKEN_SPEC_BS_MAX`). Six is the most run here.
+- **Your client** takes the same context (`--ctx`) as its window, and can run N agents at once.
+
+`--agents N` is `-- --kv-reserve-tokens` of N x (C + 356) and, past four, `--max-running-requests N
+--cuda-graph-max-bs N`; the profile's own pool is `--agents 4`.
 
 ## What they cost
 
