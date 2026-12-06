@@ -12,6 +12,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from freetoken.core import SamplingParams
 from freetoken.message import TokenizeMsg
 from freetoken.tokenizer.effort import EFFORT_SCALE, KNOWN_REASONING_EFFORTS
+from freetoken.tokenizer.qwen4_chat import unmark
 
 from .api_models import (
     ChatCompletionRequest,
@@ -493,7 +494,7 @@ async def handle_completion(
             prompt_tokens += ack.prompt_tokens_delta
             completion_tokens += ack.completion_tokens_delta
             cached_tokens += ack.cached_tokens
-            text += ack.incremental_output
+            text += unmark(ack.incremental_output)
             if ack.finished:
                 if index == 0:
                     first_timings = getattr(ack, "timings", None)
@@ -551,7 +552,7 @@ async def stream_completion_chunks(uid: int, req: CompletionRequest, state: Any)
                     "model": req.model,
                     "choices": [
                         {
-                            "text": ack.incremental_output,
+                            "text": unmark(ack.incremental_output),
                             "index": 0,
                             "finish_reason": None,
                             "logprobs": None,

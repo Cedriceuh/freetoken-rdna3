@@ -161,6 +161,12 @@ What each change measured, and how it was found: [docs/rdna3/journey.md](docs/rd
 
 ### Fixed
 
+- Qwen4-35B-A3B: a control string written in a message, a file an agent read or a tool result (`</think>`,
+  `<tool_call>`, `<|im_end|>`...) was encoded as the control token, and the model read the conversation without it
+  or cut there; one the model wrote in a tool call's argument cut the call (arguments no longer JSON, the next request
+  refused). The conversation is now encoded as the release's own encoder does, message text apart from the control
+  tokens, and an answer's control tokens are told from spelled-out ones (`FREETOKEN_QWEN4_SEGMENTS`,
+  [options-internals.md](docs/rdna3/options-internals.md#qwen4-35b-a3b-specifics)).
 - `FREETOKEN_INT8_DENSE=1`: after the VRAM compaction every tensor is read back against its host copy, copied again
   if it differs, and must then read back right twice a second apart (the load stops otherwise); the PLE n-gram hash constants are checked before the row store
   is built. On two RX 7900 XTX the constants were reported as uninitialized memory after the compaction: a rank died

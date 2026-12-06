@@ -3258,7 +3258,29 @@ every rank's subscription before its first send (`a15ddda`), generations ended w
 - Not tried on RDNA3: Inkling 2 mini, MXFP8 experts, DSpark, `ft bench serve`, the fp8 K/V reader (the QSA pool of
   Qwen3.8-Flash-Next refuses `--kv-cache-dtype` rows).
 
-## 55. Still open
+## 55. Qwen4-35B-A3B: message text encoded apart from the control tokens (2026-12-06)
+
+Reported: agent sessions on Qwen4-35B-A3B that come back to the same exchanges and runs that never end, about one in
+two or three with several sub-agents on six conversations at once, not seen with Qwen3.8-Flash-Next.
+
+- **Not reproduced.** The sampling defaults are the same for both checkpoints; the prompt the server renders is the
+  release's protocol; six conversations of ten turns, one by one then at once, all end with no answer repeated; six
+  streaming tool agents at temperature 0.6 on audits of this repository: five of six end with their report (39-62
+  steps, up to 152k tokens), none repeats a call.
+- **Found on the way.** The sixth agent searched the code for the reasoning tags and died at its second step. The
+  server encoded the template's flat string, where a `</think>` in a message is the control token: asked to search
+  for `<think>|</think>|reasoning_content`, the model read `|reasoning_content` (6 of 6). And its own call naming
+  the tags came back cut by the text parsers, its arguments not JSON, the next request refused with HTTP 400. The
+  release's encoder (`encoding_qwen4.py`) encodes message text apart, segment by segment.
+- **Changed** (`FREETOKEN_QWEN4_SEGMENTS`, on): the server builds the release's segments and encodes each on its
+  own; the detokenizer, which has the token ids, marks the control strings spelled with ordinary tokens for the
+  parsers. The same six-request probe: 6 of 6 patterns read and returned whole, streamed or not; the six audits again:
+  six of six end (10-68 steps, up to 163k tokens), no request refused.
+- **Not checked:** the release's own tokenizer class was not run beside it (the joined segments are the template's
+  string on 400 random conversations, and the published example gives the published ids); whether this is what the
+  reported sessions hit depends on their text, which was not looked at.
+
+## 56. Still open
 
 - In NVFP4 the model needs ~63 GiB of RAM for its experts alone (the engine keeps every expert in RAM). The EXL3 3.05
   bpw checkpoint needs 42.6 GiB and serves under a 56 GiB container limit with `serve.sh --low-ram` (section 50), but

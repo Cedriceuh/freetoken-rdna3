@@ -41,6 +41,8 @@ from pydantic import BaseModel
 from starlette.datastructures import Headers
 
 from .args import ServerArgs
+from freetoken.tokenizer.qwen4_chat import unmark
+
 from .generation import BACKEND_FAILED
 from .anthropic_api import register_anthropic_routes
 from .accounting import AdmissionClosedError, register_accounting_routes
@@ -443,7 +445,7 @@ class FrontendManager:
             if ack.incremental_output:
                 # SSE: JSON-encode (so a newline inside a token can't break the frame)
                 # and terminate every event with a blank line.
-                yield f"data: {json.dumps({'text': ack.incremental_output}, ensure_ascii=False)}\n\n".encode()
+                yield f"data: {json.dumps({'text': unmark(ack.incremental_output)}, ensure_ascii=False)}\n\n".encode()
             if ack.finished:
                 break
         yield b"data: [DONE]\n\n"

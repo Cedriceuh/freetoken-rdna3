@@ -136,6 +136,11 @@ With `xtx-xt-4x262k` the XTX keeps about 7 GiB free for a desktop.
 - **Tokenizer.** The release keeps a tokenizer class of its own at the root (remote code) and a conventional copy with
   the Jinja chat template in `tokenizer-compat/`. The server loads that copy when the root has no `tokenizer.json`
   (`freetoken.utils.hf.tokenizer_file`); the draft vocabulary reads the same file.
+- **Message text is never a control token.** The release's encoder keeps the text of a conversation apart from the
+  protocol's control tokens; the template's flat string cannot. The server encodes the conversation as that encoder
+  does, so a `</think>` or an `<|im_end|>` in a file an agent reads stays text, and reads an answer's control tokens
+  by their ids, so an argument that names them comes back whole
+  ([`FREETOKEN_QWEN4_SEGMENTS`](options-internals.md#qwen4-35b-a3b-specifics)).
 - **Architecture name.** `Qwen4MoeForConditionalGeneration` is registered on the Qwen3.8-Flash-Next model class.
 - **Residual streams of 2,048.** The combine of the four streams done inside the host-memory all-reduce
   (`FREETOKEN_HOST_AR_HC_COMBINE`) accepted widths above 2,048 only; it now takes this model's. With it on and off the

@@ -1167,6 +1167,12 @@ on by default because it is bit-exact or validated; the labels (**bit-exact**, *
 | `FREETOKEN_CPU_MOE_EXL3_COLS` | `1` | EXL3 on the CPU: adjacent tile columns per task, the first prefetching their contiguous row segments. 7-8 % less CPU time on 31 threads alone, within the noise in serving. |
 | `FREETOKEN_PREFILL_CACHED_MAX` | for Qwen3.8-Flash-Next `2400` with NVFP4 experts, `1280` with EXL3 ones; `0` otherwise | A prefill chunk of at most this many tokens (an agent's tool result) reads its routed experts through the slot cache: only the ones it lacks cross PCIe, those the next layer is predicted to need copied while this one computes (`FREETOKEN_PREFILL_PREDICT`), instead of streaming every expert the cache lacks through the full-layer buffers; `0` = off. Decided once per forward, so every layer takes the same path; off when a layer is a CPU or unpinned one, or when the expert cache is several slot pools or holds fewer slots than two layers of experts. The same bits; the experts it brings in are the next to be evicted, so the decode after the turn keeps its cache. EXL3 3.05 `xtx-xt-4x262k`, 25k of context, measured with a top-14 prediction (`FREETOKEN_PREFILL_PREDICT_EXTRA=4`; the default top-10 is faster still: see `FREETOKEN_PREFILL_PREDICT`): 132-339-token turns 0.76-0.79 -> 0.50-0.56 s to their first token, ~1k-token turns 0.84-0.88 -> 0.76-0.82 s, unchanged above the threshold ([journey.md](journey.md#27-agent-turns-short-prefills-through-the-expert-cache-2026-10-14)). `2400` on the same profile (EXL3 3.05, cold reads of one request, three pairs, the same answers): 1.4-1.5k tokens 14-22 % shorter, 1.6-2k 3-13 % (depending on the text), 2.2-2.4k 0.4-2 %, from 2.8k unchanged; in a 56k-token conversation whose tool outputs (1.5-2.5k tokens) are answered with up to 128 tokens, the turns' prefills 4.3 % longer in all (the first after the long read 0.86 -> 1.21 s, the others -2 to +0.5 %), each answer's decode 0-5 % faster; NVFP4 (one pair) cold reads of 1.4-2.4k tokens 16-30 % shorter, the answered conversation's turns 12 % shorter in all (13-19 % each below the threshold, the first after the long read included), the decode -0.5 to +4 %; three conversations at once read their turns together above the threshold, unchanged; NVFP4 `4096` against `2400`: 2.4-3.3k-token reads 3-12 % shorter, 3.4-3.8k the same, one 4.2k read 16 % longer; EXL3 `3200` against `2400`: 2.8-3.2k 2 % shorter ([journey.md](journey.md#42-a-drafter-from-another-engine-copy-drafts-and-what-a-verify-row-costs-2026-10-27-and-28)). Under `--hybrid` the answers then move, as any change of the cache's contents moves them there ([cpu-experts.md](cpu-experts.md)). |
 
+## Qwen4-35B-A3B specifics
+
+| Variable | Default | Effect |
+|---|---|---|
+| `FREETOKEN_QWEN4_SEGMENTS` | `1` | A checkpoint served with the Qwen4 chat template (`tokenizer-compat/`, or the template a GGUF carries): the conversation is encoded as the release's own encoder does, segment by segment, the protocol's scaffolding with its control tokens and every piece of data (message text, reasoning, tool schemas, call bodies, tool results) with none. Encoding the template's flat string instead (`0`) turns a `</think>`, `<tool_call>` or `<\|im_end\|>` written in a message, a file an agent read or a tool result into the control token: asked to search for `<think>\|</think>\|reasoning_content` the model read `\|reasoning_content` (6 answers of 6), with it on the text as written (6 of 6). The joined segments are the template's string (400 random conversations with tools, reasoning and control strings in their text) and the release's published example gives its published token ids; a 249k-token agent conversation without any control string takes 99 more tokens than the flat string (the segments' edges). The leading segments a prompt shares with one of the last `FREETOKEN_TOKENIZE_PREFIX_CACHE` prompts keep their tokens: 0.46 s for that conversation cold, under 0.1 s a turn after. On the answer, a control string the model spells with ordinary tokens (an argument that searches for `</think>`) is marked for the reasoning and tool-call parsers, which read text, and the mark is removed from what the server sends: such a call came back cut, its arguments no longer JSON, and the request after it was refused (HTTP 400). Not bit-exact with the flat string; *agent-validated* on six tool-using agents at once (10-68 steps each, up to 163k tokens of context, temperature 0.6), every one ending with its report. |
+
 ## Qwen3.8-Flash-Next specifics
 
 | Variable | Default | Effect |
@@ -5309,7 +5315,29 @@ every rank's subscription before its first send (`a15ddda`), generations ended w
 - Not tried on RDNA3: Inkling 2 mini, MXFP8 experts, DSpark, `ft bench serve`, the fp8 K/V reader (the QSA pool of
   Qwen3.8-Flash-Next refuses `--kv-cache-dtype` rows).
 
-## 55. Still open
+## 55. Qwen4-35B-A3B: message text encoded apart from the control tokens (2026-12-06)
+
+Reported: agent sessions on Qwen4-35B-A3B that come back to the same exchanges and runs that never end, about one in
+two or three with several sub-agents on six conversations at once, not seen with Qwen3.8-Flash-Next.
+
+- **Not reproduced.** The sampling defaults are the same for both checkpoints; the prompt the server renders is the
+  release's protocol; six conversations of ten turns, one by one then at once, all end with no answer repeated; six
+  streaming tool agents at temperature 0.6 on audits of this repository: five of six end with their report (39-62
+  steps, up to 152k tokens), none repeats a call.
+- **Found on the way.** The sixth agent searched the code for the reasoning tags and died at its second step. The
+  server encoded the template's flat string, where a `</think>` in a message is the control token: asked to search
+  for `<think>|</think>|reasoning_content`, the model read `|reasoning_content` (6 of 6). And its own call naming
+  the tags came back cut by the text parsers, its arguments not JSON, the next request refused with HTTP 400. The
+  release's encoder (`encoding_qwen4.py`) encodes message text apart, segment by segment.
+- **Changed** (`FREETOKEN_QWEN4_SEGMENTS`, on): the server builds the release's segments and encodes each on its
+  own; the detokenizer, which has the token ids, marks the control strings spelled with ordinary tokens for the
+  parsers. The same six-request probe: 6 of 6 patterns read and returned whole, streamed or not; the six audits again:
+  six of six end (10-68 steps, up to 163k tokens), no request refused.
+- **Not checked:** the release's own tokenizer class was not run beside it (the joined segments are the template's
+  string on 400 random conversations, and the published example gives the published ids); whether this is what the
+  reported sessions hit depends on their text, which was not looked at.
+
+## 56. Still open
 
 - In NVFP4 the model needs ~63 GiB of RAM for its experts alone (the engine keeps every expert in RAM). The EXL3 3.05
   bpw checkpoint needs 42.6 GiB and serves under a 56 GiB container limit with `serve.sh --low-ram` (section 50), but
@@ -6459,6 +6487,7 @@ Line counts here are on top of the lines listed in the sections above.
 | `python/freetoken/kernel/triton/causal_conv1d_triton.py`, `layers/linear_attn/gdn.py`, `tests/kernels/test_conv_rows.py` | 46/0, 38/3, new | the GatedDeltaNet prefill conv token-major (`FREETOKEN_GDN_CONV_ROWS`): the projection's q / k / v columns read in place, each group written to its own contiguous buffer, the same kernel and taps |
 | `python/freetoken/server/args.py`, `server/api_server.py`, `docs/cli.md`, `tests/server/test_default_temperature.py` | 13/0, 16/3, 1/0, 43/0 | `--default-temperature`: the temperature of requests that send none, in place of the checkpoint's |
 | `python/freetoken/tokenizer/prefix_cache.py`, `tokenizer/tokenize.py`, `tests/tokenizer/test_prefix_cache.py` | 167/0, 11/5, 133/0 | `PromptPrefixCache`: a templated prompt reuses an earlier prompt's tokens up to the last `<\|im_start\|>` of their shared prefix and encodes the rest, the same tokens (`FREETOKEN_TOKENIZE_PREFIX_CACHE`) |
+| `python/freetoken/tokenizer/qwen4_chat.py`, `tokenizer/tokenize.py`, `tokenizer/detokenize.py`, `server/generation.py`, `server/openai_api.py`, `server/api_server.py`, `tests/tokenizer/test_qwen4_chat.py` | new, 38/19, 11/2, 20/1, 3/2, 3/1, new | Qwen4's chat protocol encoded by segments, message text never a control token, and an answer's spelled-out control strings kept from the parsers (`FREETOKEN_QWEN4_SEGMENTS`) |
 | `tests/README.md` | 1/0 | `FREETOKEN_TOKENIZE_CACHE_MODEL`, the checkpoint the prefix-cache test tokenizes with |
 | `tests/moe/test_prefill_cached.py` | 273/0 | prefill from slots bit-identical to the full-layer buffers (EXL3, NVFP4), the LRU claims and demotion, the predicted prefetch then the fix-up copy, the split prefetch by DMA or shader copy (GPU) |
 | `python/freetoken/layers/linear_attn/gdn.py`, `moe/fused_nvfp4.py`, `moe/fused_exl3.py`, `tests/models/qwen4_exp/test_gdn_host_bounds.py`, `tests/moe/test_nvfp4_prefill_tiles.py`, `tests/moe/test_short_prefill_tiles.py` | 6/3, 17/1, 7/3, new, new, new | short prefills (agent turns): the GDN prefill conv takes its longest request from the host bounds (a host sync in every GDN layer before); NVFP4 prefills of up to 1536 tokens take 4-warp tiles (`FREETOKEN_NVFP4_PREFILL_TUNED`), EXL3 ones of up to 512 tokens 16-row tiles (the same K order, the same bits) |
@@ -7418,6 +7447,11 @@ With `xtx-xt-4x262k` the XTX keeps about 7 GiB free for a desktop.
 - **Tokenizer.** The release keeps a tokenizer class of its own at the root (remote code) and a conventional copy with
   the Jinja chat template in `tokenizer-compat/`. The server loads that copy when the root has no `tokenizer.json`
   (`freetoken.utils.hf.tokenizer_file`); the draft vocabulary reads the same file.
+- **Message text is never a control token.** The release's encoder keeps the text of a conversation apart from the
+  protocol's control tokens; the template's flat string cannot. The server encodes the conversation as that encoder
+  does, so a `</think>` or an `<|im_end|>` in a file an agent reads stays text, and reads an answer's control tokens
+  by their ids, so an argument that names them comes back whole
+  ([`FREETOKEN_QWEN4_SEGMENTS`](options-internals.md#qwen4-35b-a3b-specifics)).
 - **Architecture name.** `Qwen4MoeForConditionalGeneration` is registered on the Qwen3.8-Flash-Next model class.
 - **Residual streams of 2,048.** The combine of the four streams done inside the host-memory all-reduce
   (`FREETOKEN_HOST_AR_HC_COMBINE`) accepted widths above 2,048 only; it now takes this model's. With it on and off the

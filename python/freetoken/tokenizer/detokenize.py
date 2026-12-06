@@ -4,6 +4,8 @@ from typing import Dict, FrozenSet, List
 from freetoken.message import DetokenizeMsg
 from transformers import PreTrainedTokenizerBase
 
+from .qwen4_chat import OutputGuard
+
 # Borrowed from sglang
 
 
@@ -80,6 +82,8 @@ class DetokenizeManager:
         # uid -> DecodeStatus
         self.decode_map: Dict[int, DecodeStatus] = {}
         self.tokenizer = tokenizer
+        # Qwen4's protocol: control strings the model spelled with ordinary tokens are marked for the parsers
+        self._guard = OutputGuard.build(tokenizer)
         self.eos_token_ids = (
             eos_token_ids if eos_token_ids is not None else frozenset({tokenizer.eos_token_id})
         )
@@ -130,8 +134,13 @@ class DetokenizeManager:
             read_ids.append(s.decoded_ids[s.surr_offset :])
             surr_ids.append(s.decoded_ids[s.surr_offset : s.read_offset])
 
-        read_texts = self.tokenizer.batch_decode(read_ids)
-        surr_texts = self.tokenizer.batch_decode(surr_ids)
+        if self._guard is not None:
+            states = [self.decode_map[msg.uid] for msg in msgs]
+            read_texts = [self._guard.window(s.decoded_ids, s.surr_offset) for s in states]
+            surr_texts = [self._guard.window(s.decoded_ids, s.surr_offset, s.read_offset) for s in states]
+        else:
+            read_texts = self.tokenizer.batch_decode(read_ids)
+            surr_texts = self.tokenizer.batch_decode(surr_ids)
 
         incremental_strs: List[str] = []
         for msg, read_str, surr_str in zip(msgs, read_texts, surr_texts, strict=True):

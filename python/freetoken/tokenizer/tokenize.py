@@ -26,6 +26,8 @@ from .effort import (
 )
 from .inline_system import has_inline_system, normalize_inline_system, probe_inline_system
 from .prefix_cache import PromptPrefixCache
+from .qwen4_chat import SegmentEncoder, is_qwen4_protocol
+from .qwen4_chat import segments as qwen4_segments
 
 logger = init_logger(__name__)
 
@@ -65,11 +67,18 @@ class TokenizeManager:
         self._inline_system_lock = threading.Lock()
         self._inline_system_modes: dict[str, str] = {}
         self._prefix_cache = PromptPrefixCache(tokenizer)
+        # Qwen4's protocol: message text is encoded apart from the control tokens (qwen4_chat.py)
+        self._qwen4 = SegmentEncoder(tokenizer) if is_qwen4_protocol(tokenizer) else None
 
     def tokenize(self, msgs: List[TokenizeMsg]) -> List[UserMsg]:
         results: List[UserMsg] = []
         # TODO: batch tokenization
         for msg in msgs:
+            if self._qwen4 is not None and isinstance(msg.text, list):
+                messages, tools, kwargs = self._prepared(msg)
+                input_ids = self._qwen4.encode(qwen4_segments(messages, tools, **self._qwen4_kwargs(kwargs)))
+                results.append(self._user_msg(msg, input_ids))
+                continue
             prompt = self.render_prompt(msg)
             # A jinja chat template owns every special token (HF's apply_chat_template
             # tokenizes with add_special_tokens=False for the same reason): tokenizers
@@ -87,25 +96,28 @@ class TokenizeManager:
                     )
                 )
                 input_ids = input_ids.view(-1).to(torch.int32)
-            if msg.images:
-                if self.mm_processor is None:
-                    raise ValueError("image input is not supported for this model")
-                mm = self.mm_processor.apply(input_ids, msg.images)
-                results.append(
-                    UserMsg(
-                        uid=msg.uid,
-                        input_ids=mm.input_ids,
-                        sampling_params=msg.sampling_params,
-                        mm_items=mm.mm_items,
-                        mrope_positions=mm.mrope_positions,
-                        mrope_delta=mm.mrope_delta,
-                    )
-                )
-            else:
-                results.append(
-                    UserMsg(uid=msg.uid, input_ids=input_ids, sampling_params=msg.sampling_params)
-                )
+            results.append(self._user_msg(msg, input_ids))
         return results
+
+    def _user_msg(self, msg: TokenizeMsg, input_ids: torch.Tensor) -> UserMsg:
+        if not msg.images:
+            return UserMsg(uid=msg.uid, input_ids=input_ids, sampling_params=msg.sampling_params)
+        if self.mm_processor is None:
+            raise ValueError("image input is not supported for this model")
+        mm = self.mm_processor.apply(input_ids, msg.images)
+        return UserMsg(
+            uid=msg.uid,
+            input_ids=mm.input_ids,
+            sampling_params=msg.sampling_params,
+            mm_items=mm.mm_items,
+            mrope_positions=mm.mrope_positions,
+            mrope_delta=mm.mrope_delta,
+        )
+
+    @staticmethod
+    def _qwen4_kwargs(chat_template_kwargs: dict[str, Any]) -> dict[str, Any]:
+        return {k: chat_template_kwargs[k] for k in ("enable_thinking", "reasoning_effort", "preserve_thinking")
+                if k in chat_template_kwargs}
 
     def render_prompt(self, msg: TokenizeMsg) -> str:
         """The template/encoder half of ``tokenize``, exposed so the frontend can
@@ -114,6 +126,11 @@ class TokenizeManager:
         validation, count_tokens) must quantize identically."""
         if not isinstance(msg.text, list):
             return msg.text
+        messages, tools, kwargs = self._prepared(msg)
+        return self._render(messages, tools, kwargs, images=msg.images)
+
+    def _prepared(self, msg: TokenizeMsg) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None, dict[str, Any]]:
+        """The (messages, tools, template kwargs) a chat request renders with."""
         kwargs = self._sanitize_effort(msg.chat_template_kwargs or {})
         if kwargs.get("enable_thinking") is False:
             kwargs = thinking_off_kwargs(kwargs, self.thinking_profile())
@@ -126,7 +143,7 @@ class TokenizeManager:
                 if mode == "auto":
                     mode = self.inline_system_mode(msg.tools, kwargs)
                 messages = normalize_inline_system(messages, mode)
-        return self._render(messages, msg.tools, kwargs, images=msg.images)
+        return messages, msg.tools, kwargs
 
     def inline_system_mode(self, tools: list[dict] | None, kwargs: dict[str, Any]) -> str:
         key = json.dumps([tools, kwargs], sort_keys=True)
@@ -154,6 +171,8 @@ class TokenizeManager:
             return _apply_dsv4_chat_encoder(
                 self._dsv4_encoder, messages, tools, chat_template_kwargs, images=images
             )
+        if self._qwen4 is not None:
+            return "".join(text for text, _ in qwen4_segments(messages, tools, **self._qwen4_kwargs(chat_template_kwargs)))
         if any(m.get("role") == "developer" for m in messages):
             # OpenAI's "developer" is the newer spelling of "system". Templates that do not
             # name it drop it, raise on it, or render it as a role the model never saw.

@@ -35,6 +35,8 @@ try:
 except Exception:  # pragma: no cover — jinja2 always ships with transformers
     _TemplateError = ()
 
+from freetoken.tokenizer.qwen4_chat import unmark
+
 from .function_call_parser import FunctionCallParser, TOOLS_TAG_LIST, ToolCallItem
 from .reasoning_parser import (
     DSV4_SPECIAL_TOKENS,
@@ -127,6 +129,21 @@ class GenDone:
 
 
 GenEvent = ReasoningDelta | ContentDelta | ToolCallStart | ToolCallArgsDelta | ToolCallsDelta | GenDone
+
+
+def _unmarked(ev: GenEvent) -> GenEvent:
+    """The event without the marks the detokenizer put in spelled-out control strings (tokenizer/qwen4_chat.py):
+    the parsers have read the text, the client gets what the model wrote."""
+    if isinstance(ev, (ReasoningDelta, ContentDelta)):
+        ev.text = unmark(ev.text)
+    elif isinstance(ev, ToolCallArgsDelta):
+        ev.fragment = unmark(ev.fragment)
+    elif isinstance(ev, ToolCallStart):
+        ev.name = unmark(ev.name)
+    elif isinstance(ev, ToolCallsDelta):
+        for call in ev.calls:
+            call.name, call.parameters = unmark(call.name), unmark(call.parameters)
+    return ev
 
 
 @dataclass
@@ -624,7 +641,7 @@ async def generate_events(
                 completion_tokens = ev.completion_tokens
             elif first_token_at is None:
                 first_token_at = time.monotonic()
-            yield ev
+            yield _unmarked(ev)
     except GenerationError as exc:
         error = str(exc)
         raise
@@ -646,6 +663,8 @@ async def generate_full(
     error: str | None = None
     try:
         result = await _generate_full_impl(uid, spec, state)
+        result.reasoning, result.content = unmark(result.reasoning), unmark(result.content)
+        _unmarked(ToolCallsDelta(result.tool_calls))
         return result
     except GenerationError as exc:
         error = str(exc)
