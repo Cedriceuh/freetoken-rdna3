@@ -155,7 +155,8 @@ class GatedResidual(BaseOP):
         if not (_HC_SILU_EPILOGUE and rn.is_cuda and rn.dim() == 2 and rn.dtype is torch.bfloat16
                 and rn.stride(-1) == 1):
             return None
-        from freetoken.kernel.triton.int8_gemv import ROWS_MAX, gemv_int8, gemv_int8_hc_down_mix, gemv_int8_hc_mix
+        from freetoken.kernel.triton.int8_gemv import (ROWS_MAX, gemv_int8, gemv_int8_hc_down_mix, gemv_int8_hc_mix,
+                                                       rows_max)
         from freetoken.layers.quantization.int8_weight_only import Int8WeightOnlyLinearMethod
 
         down = self.input_mix_weight_down_block_inject if self.use_combine else self.input_mix_weight_down
@@ -180,7 +181,9 @@ class GatedResidual(BaseOP):
         if mixed is None and _HC_MIX_IN_GEMV:
             mixed = gemv_int8_hc_mix(lora, up.weight, up.weight_scale, rn, self.hc_count)
         if mixed is None:
-            mixed = hc_gate_mix(rn, gemv_int8(lora, up.weight, up.weight_scale), self.hc_count)
+            # past the up projection's own row limit (its weight is cheaper dequantized for one GEMM): its forward
+            gate = gemv_int8(lora, up.weight, up.weight_scale) if m <= rows_max(*up.weight.shape) else up.forward(lora)
+            mixed = hc_gate_mix(rn, gate, self.hc_count)
         return mixed, s
 
     def _down_mix_sync(self, device: torch.device) -> torch.Tensor | None:

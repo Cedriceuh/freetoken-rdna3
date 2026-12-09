@@ -242,7 +242,8 @@ def test_cheap_snapshots_go_oldest_first_and_a_merged_span_counts(monkeypatch):
     er = pc.evict_mamba(2)                                   # the two oldest cheap ones: at 3 and 5 tokens
     pool.free(er.mamba_slots)
     assert sorted(pc._snapshot_costs().values()) == [2, 7]   # the one at 7 now costs the 7 tokens above it
-    er = pc.evict_mamba(1)                                   # the cheap one left (at 9), not the dear one
+    er = pc.evict_mamba(1)                                   # and goes all the same: the turn after it replaced it
     pool.free(er.mamba_slots)
+    assert sorted(pc._snapshot_costs().values()) == [9]
     m = cm.match_req(_pend(a[:10]))
-    assert m.cuda_handle.cached_len == 7 and m.mamba_value is not None
+    assert m.cuda_handle.cached_len == 9 and m.mamba_value is not None   # the conversation resumes from its end

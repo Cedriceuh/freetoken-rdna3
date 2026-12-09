@@ -91,6 +91,47 @@ _DECAY = 0.9   # per-step memory of a position's acceptance average
 _RELAX = 0.02  # per step, an untried position drifts toward the deepest tried one (so a short depth gets retried)
 
 
+# FREETOKEN_SPEC_STEP_COSTS="1x2:11.5,1x3:12.5,4x2:19.3,..." (requests x rows per request: step ms): a step runs the
+# row count that keeps the most tokens over all its requests per unit of the step's time at that many requests,
+# instead of the most rows any one request wants at the one-request table's ratios: a request on hard text no longer
+# pays the rows an easy one asked for, and the costs are those of the model served. A shape missing from the list
+# costs what the line through the listed ones gives for its total rows (a step's time grows with them). The table is
+# a setting, not a measurement of the running server: every rank must pick the same rows, and their clocks differ.
+# The kept tokens do not depend on the row count, only the speed
+def _step_costs() -> dict[tuple[int, int], float]:
+    costs = {}
+    for item in os.environ.get("FREETOKEN_SPEC_STEP_COSTS", "").split(","):
+        if ":" in item and "x" in item:
+            shape, ms = item.split(":")
+            r, m = shape.split("x")
+            costs[(int(r), int(m))] = float(ms)
+    return costs
+
+
+class StepCosts:
+    """Time of a decode step per (requests, rows per request)."""
+
+    def __init__(self, ms: dict[tuple[int, int], float]) -> None:
+        self.ms, self._fit = dict(ms), None
+        pts = [(r * m, c) for (r, m), c in self.ms.items()]
+        if len({x for x, _ in pts}) >= 2:
+            mx, my = sum(x for x, _ in pts) / len(pts), sum(y for _, y in pts) / len(pts)
+            slope = sum((x - mx) * (y - my) for x, y in pts) / sum((x - mx) ** 2 for x, _ in pts)
+            if slope > 0:
+                self._fit = (my - slope * mx, slope)
+
+    def cost(self, reqs: int, m: int) -> float:
+        if (reqs, m) in self.ms:
+            return self.ms[(reqs, m)]
+        if self._fit is not None:
+            return max(self._fit[0] + self._fit[1] * reqs * m, 1e-3)
+        return _cost(m)
+
+
+STEP_COSTS = StepCosts(_step_costs())
+SPEC_BATCH_ROWS = bool(STEP_COSTS.ms)
+
+
 def _cost(m: int) -> float:
     global SPEC_COSTS
     if SPEC_COSTS is None:
@@ -122,18 +163,22 @@ class DepthStats:
             for j in range(m - 1, len(self.rate)):
                 self.rate[j] += _RELAX * (ref - self.rate[j])
 
+    def expect(self, m: int) -> float:
+        """Tokens a step of ``m`` rows is expected to keep."""
+        expect, run = 1.0, 1.0
+        for j in range(m - 1):
+            run *= self.rate[j]
+            expect += run
+        return expect
+
     def best_rows(self) -> int:
         """The row count (> 1) with the most expected kept tokens per unit of step time."""
         best, best_m = -1.0, SPEC_M
         for m in SPEC_MS:
             if m < 2:
                 continue
-            expect, run = 1.0, 1.0
-            for j in range(m - 1):
-                run *= self.rate[j]
-                expect += run
-            if expect / _cost(m) > best:
-                best, best_m = expect / _cost(m), m
+            if self.expect(m) / _cost(m) > best:
+                best, best_m = self.expect(m) / _cost(m), m
         return best_m
 
 
@@ -150,6 +195,33 @@ def _rows_cap(reqs) -> int:
     return max((k for k in SPEC_MS if k <= SHALLOW_M), default=1)
 
 
+_PRIOR_STATS: DepthStats | None = None
+
+
+def _batch_rows(reqs, cap: int) -> int:
+    """The row count (> 1, at most ``cap``) with the most tokens expected over the step's requests per unit of the
+    step's time at this many requests."""
+    global _PRIOR_STATS
+    if _PRIOR_STATS is None or len(_PRIOR_STATS.rate) != max(SPEC_M - 1, 0):
+        _PRIOR_STATS = DepthStats()
+    best, best_m = -1.0, min(SPEC_M, cap)
+    for m in SPEC_MS:
+        if m < 2 or m > cap:
+            continue
+        gain = sum((getattr(r, "spec_stats", None) or _PRIOR_STATS).expect(m) for r in reqs) / STEP_COSTS.cost(len(reqs), m)
+        if gain > best:
+            best, best_m = gain, m
+    return best_m
+
+
+def _step_rows(reqs) -> int:
+    """Rows per request a verify step of ``reqs`` wants, before the caps of the drafts held and the room left."""
+    cap = _rows_cap(reqs)
+    if SPEC_BATCH_ROWS and SPEC_DYNAMIC:
+        return _batch_rows(reqs, cap)
+    return min(max(_wanted_rows(r) for r in reqs), cap)
+
+
 def _room(req) -> int:
     """Tokens ``req`` may still emit (its ``max_device_len`` is at most the page table's width)."""
     return getattr(req, "remain_len", SPEC_M)
@@ -161,7 +233,7 @@ def draft_depth(reqs, m: int = 1) -> int:
     decode. The chain writes its KV up to the step's last row + depth - 1, kept below ``max_device_len``."""
     if len(reqs) > SPEC_BS_MAX or SPEC_M < 2:
         return 0
-    return min(min(max(_wanted_rows(r) for r in reqs), _rows_cap(reqs)) - 1, min(_room(r) for r in reqs) - m + 2)
+    return min(_step_rows(reqs) - 1, min(_room(r) for r in reqs) - m + 2)
 
 
 def rows_for(reqs) -> int:
@@ -173,8 +245,7 @@ def rows_for(reqs) -> int:
     if len(reqs) > SPEC_BS_MAX or SPEC_MS[-1] == 1:
         m = SPEC_MS[0]
     else:
-        cap = min(max(_wanted_rows(r) for r in reqs), _rows_cap(reqs),
-                  1 + min(getattr(r, "spec_drafts", SPEC_M - 1) for r in reqs))
+        cap = min(_step_rows(reqs), 1 + min(getattr(r, "spec_drafts", SPEC_M - 1) for r in reqs))
         m = max((k for k in SPEC_MS if k <= cap), default=SPEC_MS[0])
     room = min(_room(r) for r in reqs)
     return m if m <= room else max((k for k in SPEC_MS if k <= room), default=1)
@@ -320,6 +391,6 @@ class SpecTimer:
             log.info_rank0(f"[spec-time] {reqs} req x {m} rows, {steps} steps, ms gpu/host: {parts}")
 
 
-__all__ = ["SHALLOW_M", "SPEC_BS_DEEP", "SPEC_BS_MAX", "SPEC_DYNAMIC", "SPEC_GLUE_KERNELS", "SPEC_M", "SPEC_MS",
-           "DepthStats", "RollbackTarget", "SpecTimer", "apply_rollback", "block_contiguous", "draft_depth", "register",
-           "rows_for", "rows_of"]
+__all__ = ["SHALLOW_M", "SPEC_BATCH_ROWS", "SPEC_BS_DEEP", "SPEC_BS_MAX", "SPEC_DYNAMIC", "SPEC_GLUE_KERNELS", "SPEC_M",
+           "SPEC_MS", "STEP_COSTS", "DepthStats", "RollbackTarget", "SpecTimer", "StepCosts", "apply_rollback",
+           "block_contiguous", "draft_depth", "register", "rows_for", "rows_of"]

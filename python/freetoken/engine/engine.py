@@ -1723,6 +1723,9 @@ class Engine:
         )
         if self.spec is not None:
             self.spec.capture_graphs(runner.graph_bs_list, runner.graph_pool)
+        if self.moe_offload_cache is not None:
+            # the captures reset the slot cache: where it holds every expert, fill it now (FREETOKEN_MOE_WARM_ALL)
+            self.moe_offload_cache.warm_all()
         return runner
 
     def _graph_vocab(self, config: EngineConfig) -> int:

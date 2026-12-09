@@ -267,17 +267,44 @@ def test_evict_mamba_gives_up_the_cheap_snapshots_before_a_long_reads(hyb, monke
     monkeypatch.setattr(hrc, "_EVICT_CHEAP_TOKENS", 2 * PAGE)
     hyb.do_insert(ids(1, 2, 3))                 # an idle conversation: one snapshot, 3 pages from the root
     long_read = donated(hyb)
-    hyb.do_insert(ids(4, 5, 6))                 # a busy one: a long read, then two turns of one page
-    hyb.do_request(ids(4, 5, 6, 7), prompt_pages=3)
-    turn_1 = donated(hyb)
-    hyb.do_request(ids(4, 5, 6, 7, 8), prompt_pages=4)
+    hyb.do_insert(ids(4))                       # a short one after it: one page to read again
+    short = donated(hyb)
     hyb.check()
 
     hyb.do_evict_second(1)                      # the model checks the choice: cheap ones first, oldest first
-    assert turn_1 in hyb.second.free and long_read not in hyb.second.free
+    assert short in hyb.second.free and long_read not in hyb.second.free
     hyb.check()
     m, _ = hyb.do_match(ids(1, 2, 3))
     assert (m.cached_len, m.second) == (3 * PAGE, long_read)
+
+
+def test_evict_mamba_gives_up_a_replaced_snapshot_before_a_waiting_conversations(hyb, monkeypatch):
+    """A conversation waiting for its turn holds the oldest snapshot, a whole context behind it; the busy one beside
+    it left a snapshot three pages of reading stand behind too, but its next turn's snapshot replaced it: that one
+    goes, whatever its age. Where two conversations part (a shared prompt) the snapshot is kept for the next one."""
+    import freetoken.kvcache.hybrid_radix_cache as hrc
+
+    monkeypatch.setattr(hrc, "_EVICT_CHEAP_TOKENS", 2 * PAGE)
+    hyb.do_insert(ids(1, 2, 3))                 # waiting: one snapshot, 3 pages from the root, the oldest
+    waiting = donated(hyb)
+    hyb.do_insert(ids(4, 5, 6))                 # busy: a long read ...
+    read = donated(hyb)
+    hyb.do_request(ids(4, 5, 6, 7, 8, 9), prompt_pages=3)   # ... and a turn of three pages after it
+    turn = donated(hyb)
+    hyb.check()
+
+    hyb.do_evict_second(1)
+    assert read in hyb.second.free and waiting not in hyb.second.free and turn not in hyb.second.free
+    hyb.check()
+    m, _ = hyb.do_match(ids(1, 2, 3))
+    assert (m.cached_len, m.second) == (3 * PAGE, waiting)
+
+    hyb.do_insert(ids(4, 5, 6, 7, 8, 9, 10, 11, 12))        # the busy conversation again: its turn is replaced
+    hyb.do_insert(ids(4, 5, 6, 7, 8, 9, 20, 21, 22))        # and a second conversation leaves from the same turn
+    hyb.check()
+    hyb.do_evict_second(1)                      # nothing replaced, nothing cheap: the oldest, the waiting one
+    assert turn not in hyb.second.free
+    hyb.check()
 
 
 def test_evict_mamba_counts_snapshots_not_tokens(hyb):

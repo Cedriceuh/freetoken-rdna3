@@ -55,10 +55,10 @@ class Int8WeightOnlyLinearMethod:
 
     def apply(self, layer: Any, x: torch.Tensor) -> torch.Tensor:
         if layer.bias is None and x.is_cuda and x.dim() == 2 and x.dtype is torch.bfloat16 and x.stride(-1) == 1:
-            from freetoken.kernel.triton.int8_gemv import ROWS_MAX, gemv_int8
+            from freetoken.kernel.triton.int8_gemv import gemv_int8, rows_max
 
-            # one row per decoding request; beyond ROWS_MAX rows (prefill) the dequantized GEMM below is cheaper
-            if x.shape[0] == 1 or (1 < x.shape[0] <= ROWS_MAX and x.is_contiguous()):
+            # one row per decoding request; beyond rows_max rows (prefill) the dequantized GEMM below is cheaper
+            if x.shape[0] == 1 or (1 < x.shape[0] <= rows_max(*layer.weight.shape) and x.is_contiguous()):
                 return gemv_int8(x, layer.weight, layer.weight_scale)
         # int8 * fp32 computes in fp32 and rounds once into the activation dtype: the bits of
         # (weight.float() * scale).to(dtype), without the full-size fp32 temporary

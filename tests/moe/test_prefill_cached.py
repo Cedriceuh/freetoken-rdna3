@@ -177,6 +177,63 @@ def test_prefill_plan_after_hit_bonus_stamps():
 
 
 @cuda
+def test_a_cache_that_holds_every_expert_is_filled_and_skips_the_plan():
+    """FREETOKEN_MOE_WARM_ALL: a cache with a slot for every expert of every layer is filled at once, each expert's
+    bytes in its slot. FREETOKEN_PREFILL_ALL_RESIDENT: a cached chunk then gets the layer's slots with no plan (the
+    clock does not move, nothing is copied or demoted); an expert a full-layer chunk pushed out is brought back by
+    the next cached chunk. A smaller cache does neither."""
+    from freetoken.moe.offload_cache import OffloadMoeCache
+
+    dev = torch.device("cuda")
+    L, E = 3, 8
+    g = torch.Generator().manual_seed(9)
+    sources = {
+        "gate_up": [torch.randn(E, 32, 8, generator=g).bfloat16().pin_memory() for _ in range(L)],
+        "down": [torch.randn(E, 8, 16, generator=g).bfloat16().pin_memory() for _ in range(L)],
+    }
+
+    def resident(cache, layer, expert):
+        s = int(cache.slot_for_id[layer, expert])
+        return s >= 0 and int(cache.id_of_slot[s]) == layer * E + expert and all(
+            torch.equal(cache.bank_caches[name][s].cpu(), per_layer[layer][expert]) for name, per_layer in sources.items())
+
+    cache = OffloadMoeCache(num_layers=L, num_experts=E, cache_size=L * E, device=dev, prefill_overlap=False)
+    cache.set_bank_sources(sources)
+    cache.reset()
+    assert cache.warm_all()
+    assert all(resident(cache, layer, e) for layer in range(L) for e in range(E))
+
+    cache.begin_cached_chunk(True)
+    assert cache.prefill_all_resident
+    step = int(cache.step)
+    ids = torch.tensor([0, 3, 5], dtype=torch.int32, device=dev).view(-1, 1)
+    row = cache.ensure_prefill_routed(1, ids, (2, ids.clone()), async_copy=True)
+    cache.wait_prefill_fix()
+    cache.demote_prefill_slots()
+    assert torch.equal(row, cache.slot_for_id[1]) and int(cache.step) == step
+
+    s = int(cache.slot_for_id[2, 5])        # a full-layer chunk staged over this slot
+    cache.slot_for_id[2, 5] = -1
+    cache.id_of_slot[s] = -1
+    cache.usage[s] = 0
+    for name in sources:
+        cache.bank_caches[name][s].zero_()
+    cache.begin_cached_chunk(False)         # that chunk itself: the full-layer path
+    assert not cache.prefill_all_resident
+    cache.begin_cached_chunk(True)
+    torch.cuda.synchronize()
+    assert cache.prefill_all_resident
+    assert all(resident(cache, layer, e) for layer in range(L) for e in range(E))
+
+    small = OffloadMoeCache(num_layers=L, num_experts=E, cache_size=2 * E, device=dev, prefill_overlap=False)
+    small.set_bank_sources(sources)
+    small.reset()
+    assert not small.warm_all()
+    small.begin_cached_chunk(True)
+    assert not small.prefill_all_resident and int((small.slot_for_id >= 0).sum()) == 0
+
+
+@cuda
 def test_prefill_split_copy_matches_sources():
     """The hit/miss-split prefetch of a full layer into the double buffer (the small banks as whole layers, the misses of
     the big ones through the batched copy engine): every buffer row equals its source, including an expert left in a
@@ -323,7 +380,8 @@ def test_path_is_decided_once_per_forward_for_every_layer(monkeypatch):
     monkeypatch.setattr(moe, "_PREFILL_CACHED_SET", None)  # the default threshold, whatever FREETOKEN_PREFILL_CACHED_MAX says
 
     all_ok = [True]
-    cache = SimpleNamespace(prefill_chunk_cached=False, prefill_cached_all_ok=lambda: all_ok[0])
+    cache = SimpleNamespace(prefill_chunk_cached=False, prefill_cached_all_ok=lambda: all_ok[0],
+                            begin_cached_chunk=lambda cached: None)
     method = SimpleNamespace(kernel=SimpleNamespace(supports_prefill_slot_map=True))
 
     def layer(i):

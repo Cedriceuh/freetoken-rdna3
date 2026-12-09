@@ -36,7 +36,10 @@ class TorchLinearKernel(LinearKernel):
         if w.dtype != x.dtype:
             w = w.to(x.dtype)
             b = b.to(x.dtype) if b is not None else None
-        if (b is None and x.is_cuda and x.dim() == 2 and 1 <= x.shape[0] <= _GEMV_ROWS_MAX
+        # past 8 rows a small weight is read faster by the BLAS GEMM, whose time does not grow with the rows (the
+        # 256 x 2048 router: 10.4 us at 2-12 rows, the GEMV 10.3 at 8 and 12.4 at 12)
+        rows_max = _GEMV_ROWS_MAX if w.numel() >= 4 << 20 else min(_GEMV_ROWS_MAX, 8)
+        if (b is None and x.is_cuda and x.dim() == 2 and 1 <= x.shape[0] <= rows_max
                 and x.dtype is torch.bfloat16 and x.is_contiguous()):
             # decode on RDNA3 (one row per request, up to FREETOKEN_INT8_ROWS_MAX): a split-K Triton GEMV for the
             # shapes where it beats the BLAS pick; each row gets the bits it would get alone (batch-invariant)

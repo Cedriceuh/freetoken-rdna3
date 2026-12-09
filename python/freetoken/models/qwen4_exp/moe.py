@@ -133,7 +133,9 @@ class Qwen4ExpMoE(Qwen3_5MoE):
         cached = getattr(self.experts, "prefill_cached", None)  # offload experts only
         if cached is not None and get_global_ctx().batch.is_prefill:
             nxt = _BLOCKS.get(self.experts.layer_id + 1) if _PREDICT else None
-            if nxt is not None and nxt is not self and cached(num_tokens):
+            # (nothing to prefetch while every expert holds its slot: FREETOKEN_PREFILL_ALL_RESIDENT)
+            if (nxt is not None and nxt is not self and cached(num_tokens)
+                    and not self.experts.offload_cache.prefill_all_resident):
                 logits = nxt.gate.forward(hidden_states)
                 width = max(1, min(self.experts.top_k + _PREDICT_EXTRA, logits.shape[-1]))
                 predicted = torch.topk(logits, width, dim=-1).indices

@@ -639,6 +639,23 @@ fi
 if [ -z "${image_set:-}" ] && [ -n "$p_image" ]; then image="$p_image"; fi
 if [ -z "${served_set:-}" ] && [ -n "$p_served" ]; then served="$p_served"; fi
 if [ -z "${served_set:-}" ] && [ -z "$p_served" ] && [ "$(ckpt_kind "$model")" = nvfp4-35b ]; then served="qwen4-35b-a3b"; fi
+if [ "$profile" = xtx-xt-4x262k ] && [ "$(ckpt_kind "$model")" = nvfp4-35b ]; then
+  # Qwen4-35B-A3B on the two cards: a step of this model costs ~8 ms plus ~1 ms a row (Flash-Next: more a row), so
+  # every running request verifies drafts at full depth and the rows a step takes are chosen from its measured times
+  # (FREETOKEN_SPEC_STEP_COSTS, ms by requests x rows); the int8 projections take up to 16 rows as GEMVs. Measured at
+  # temperature 0.6 on six conversations' server against the profile's settings: 3 requests +18 % each, 4 +7 %,
+  # 6 +44 %; six tool agents +14 to +27 % tokens a second while three to six of them write.
+  running=4; [ "${agents:-0}" -le 4 ] || running="$agents"
+  kept=()
+  for ((i = 0; i < ${#envs[@]}; i += 2)); do
+    [[ "${envs[i + 1]}" == FREETOKEN_SPEC_BS_MAX=* || "${envs[i + 1]}" == FREETOKEN_SPEC_BS_DEEP=* ]] || kept+=("${envs[i]}" "${envs[i + 1]}")
+  done
+  # A long read beside writing requests: eight decode steps after each chunk that leaves prompt to read (three writers
+  # beside a cold 105k-token read: silent 15.4 s -> 2.7 s at most, the read 15.7 -> 16.6 s; agent turns as without).
+  envs=("${kept[@]}" -e FREETOKEN_INT8_ROWS_MAX=16 -e FREETOKEN_DECODE_INTERLEAVE=8 -e FREETOKEN_DECODE_INTERLEAVE_LONG=1)
+  [ -n "$no_mtp" ] || envs+=(-e "FREETOKEN_SPEC_BS_MAX=$running" -e "FREETOKEN_SPEC_BS_DEEP=$running"
+    -e FREETOKEN_SPEC_STEP_COSTS=1x2:10.0,1x3:10.9,1x4:12.5,2x2:13.3,2x3:14.1,2x4:16.7,3x2:15.2,3x3:20.1,3x4:23.3,4x2:17.0,4x3:23.0,4x4:28.4,5x2:21.0,5x3:27.8,5x4:32.6,6x2:24.7,6x3:30.5,6x4:34.6)
+fi
 if [ -n "$model_file" ]; then
   if [ -z "${served_set:-}" ] && [ -z "$p_served" ] && [[ "$model_file" == Qwen4-35B-A3B* ]]; then served="qwen4-35b-a3b"; fi
   # the GGUF's dense tensors in bf16 through the checkpoints' own loader (tensor parallelism, the int8 dense kernels);

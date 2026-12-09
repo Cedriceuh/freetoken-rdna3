@@ -15,9 +15,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import os
 import time
 from collections.abc import AsyncIterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from types import SimpleNamespace
 from typing import Any
 
 from . import request_ring
@@ -35,7 +38,7 @@ try:
 except Exception:  # pragma: no cover — jinja2 always ships with transformers
     _TemplateError = ()
 
-from freetoken.tokenizer.qwen4_chat import unmark
+from freetoken.tokenizer.qwen4_chat import THINK_C, TOOL_CALL_O, unmark
 
 from .function_call_parser import FunctionCallParser, TOOLS_TAG_LIST, ToolCallItem
 from .reasoning_parser import (
@@ -47,6 +50,8 @@ from .reasoning_parser import (
 
 
 #: ``UserReply.error_code`` of the replies that end in-flight requests after a backend worker death.
+logger = logging.getLogger(__name__)
+
 BACKEND_FAILED = "backend_failed"
 
 
@@ -621,6 +626,91 @@ def _record_generation(
     )
 
 
+# A thought longer than this many tokens is cut and the answer resumed after it (0: no limit). A request's
+# chat_template_kwargs.thinking_budget overrides it. Qwen4's protocol only.
+THINK_BUDGET = int(os.environ.get("FREETOKEN_THINK_BUDGET", "0"))
+# what the cut thought ends with: the model reads its time is up and answers from what it has
+THINK_BUDGET_NOTE = (
+    "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n"
+)
+
+
+async def _think_budget(spec: GenSpec, state: Any) -> int:
+    """The request's thinking budget in tokens, 0 when it has none or cannot have one (thinking off, a model whose
+    prompt cannot carry a thought so far)."""
+    ctk = spec.chat_template_kwargs or {}
+    budget = ctk.get("thinking_budget", THINK_BUDGET)
+    if isinstance(budget, bool) or not isinstance(budget, int) or budget <= 0:
+        return 0
+    if ctk.get("enable_thinking") is False or ctk.get("reasoning_effort") in ("off", "none"):
+        return 0
+    if ctk.get("thought_so_far") is not None:
+        return 0
+    build = getattr(state, "frontend_tokenizer", None)
+    if build is None:
+        return 0
+    try:
+        manager = await asyncio.to_thread(build)
+    except Exception:  # noqa: BLE001 -- no frontend tokenizer: no budget, the request runs as without one
+        return 0
+    return budget if getattr(manager, "_qwen4", None) is not None else 0
+
+
+async def _acks(uid: int, spec: GenSpec, state: Any):
+    """The engine's replies for ``uid``, under the request's thinking budget. A thought still open after that many
+    tokens is cut: the generation is aborted and a second one resumes the same answer after the thought, which ends
+    with THINK_BUDGET_NOTE and the closing tag (both reach the consumer as output, so the client's history holds the
+    thought the second prompt was built with and the next request finds it cached). The prompt is counted once; the
+    second generation gets the tokens the first left of max_tokens."""
+    budget = await _think_budget(spec, state)
+    if budget <= 0:
+        async for ack in state.wait_for_ack(uid):
+            yield ack
+        return
+    thought, used, open_thought, cut = "", 0, True, False
+    first = state.wait_for_ack(uid)
+    try:
+        async for ack in first:
+            if open_thought and not getattr(ack, "error", None):
+                thought += ack.incremental_output or ""
+                used += ack.completion_tokens_delta
+                open_thought = THINK_C not in thought and TOOL_CALL_O not in thought
+                cut = open_thought and not ack.finished and used >= budget
+            yield ack
+            if cut:
+                break
+    finally:
+        await first.aclose()
+    if not cut:
+        return
+    await state.abort_user(uid)
+    logger.info("Thinking budget: request %s cut after %d thinking tokens", uid, used)
+    yield SimpleNamespace(
+        error=None, incremental_output=THINK_BUDGET_NOTE + THINK_C, finished=False, prompt_tokens_delta=0,
+        completion_tokens_delta=0, cached_tokens=0, timings=None,
+    )
+    resumed = replace(
+        spec,
+        sampling_params=replace(spec.sampling_params, max_tokens=max(1, spec.sampling_params.max_tokens - used)),
+        chat_template_kwargs={**(spec.chat_template_kwargs or {}), "thought_so_far": unmark(thought) + THINK_BUDGET_NOTE},
+    )
+    uid2 = await submit_generation(resumed, state)
+    second, ended = state.wait_for_ack(uid2), False
+    try:
+        async for ack in second:
+            if getattr(ack, "error", None):
+                ended = True
+            else:
+                ack.prompt_tokens_delta = 0  # the prompt was counted with the first generation
+                ack.cached_tokens = 0
+                ended = ack.finished
+            yield ack
+    finally:
+        await second.aclose()
+        if not ended:
+            asyncio.create_task(state.abort_user(uid2))
+
+
 async def generate_events(
     uid: int, spec: GenSpec, state: Any, *, source: str | None = None, usage: GenUsage | None = None
 ) -> AsyncIterator[GenEvent]:
@@ -782,7 +872,7 @@ async def _generate_events_impl(
     engine_finish_reason: str | None = None
     engine_matched_stop: str | None = None
     timings: dict[str, Any] | None = None
-    async for ack in state.wait_for_ack(uid):
+    async for ack in _acks(uid, spec, state):
         if getattr(ack, "error", None):
             raise GenerationError(ack.error, getattr(ack, "error_code", None))
         usage.prompt_tokens += ack.prompt_tokens_delta
@@ -887,7 +977,7 @@ async def _generate_full_impl(uid: int, spec: GenSpec, state: Any) -> GenResult:
     timings: dict[str, Any] | None = None
     engine_finish_reason: str | None = None
     engine_matched_stop: str | None = None
-    async for ack in state.wait_for_ack(uid):
+    async for ack in _acks(uid, spec, state):
         if getattr(ack, "error", None):
             raise GenerationError(ack.error, getattr(ack, "error_code", None))
         prompt_tokens += ack.prompt_tokens_delta

@@ -726,6 +726,12 @@ class HybridModel(RefModel):
             cur = self.trie.parent_group(cur)
         return n
 
+    def _replaced(self, g: MGroup) -> bool:
+        """One child and a snapshot below: a request walking past ``g`` resumes from the deeper one."""
+        e = g.end
+        return len(self.trie.kids.get(e, {})) == 1 and any(
+            h.mamba is not None and len(h.start) > len(e) and h.start[:len(e)] == e for h in self.trie.groups())
+
     def evict_second(self, n: int, obs_kv: Sequence[int], obs_mamba: Sequence[int]) -> None:
         """``evict_mamba(n)`` counts SNAPSHOTS, not tokens."""
         tag = "model.evict_mamba"
@@ -740,9 +746,11 @@ class HybridModel(RefModel):
                 raise _fail(tag, f"evict_mamba freed snapshot slot {obs_mamba[pm]} which the model "
                                  f"does not consider an eligible snapshot")
             victim = owners[0]
-            # snapshots cheap to lose go first (FREETOKEN_GDN_EVICT_CHEAP_TOKENS), LRU among them
+            # FREETOKEN_GDN_EVICT_CHEAP_TOKENS: the snapshots a deeper one of the same conversation replaced go
+            # first, then those cheap to lose, LRU among each
+            first = [g for g in cands if _hrc._EVICT_CHEAP_TOKENS > 0 and self._replaced(g)]
             cheap = [g for g in cands if self._lost_tokens(g) < _hrc._EVICT_CHEAP_TOKENS]
-            self._pick_victim(cheap if cheap else cands, victim, tag)
+            self._pick_victim(first or cheap or cands, victim, tag)
             cands.remove(victim)
             freed += 1
             if self.trie.is_leaf(victim) and victim.ref == 0:

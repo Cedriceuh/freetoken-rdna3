@@ -294,6 +294,7 @@ class OffloadMoELayer(MoELayer):
             cache.prefill_chunk_cached = (0 < num_tokens <= limit and self.quant_method is not None
                                           and self.quant_method.kernel.supports_prefill_slot_map
                                           and cache.prefill_cached_all_ok())
+            cache.begin_cached_chunk(cache.prefill_chunk_cached)
         return cache.prefill_chunk_cached
 
     def can_overlap_copy(self) -> bool:

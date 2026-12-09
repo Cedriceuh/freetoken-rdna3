@@ -29,6 +29,15 @@ _SMALL_BANK_FEAT_BYTES = 256 * 1024
 # event) instead of right after the plan (a sync that drained the GPU queue at every layer); the same copies into the
 # same slots
 _PREFETCH_DEFER = os.environ.get("FREETOKEN_PREFILL_PREFETCH_DEFER", "1") == "1"
+# FREETOKEN_PREFILL_ALL_RESIDENT=1 (default): a short prefill chunk that reads its experts from the slot cache
+# (FREETOKEN_PREFILL_CACHED_MAX) skips the slot bookkeeping (the plan, the copies, the next layer's prediction and
+# prefetch, the demotion) while every expert of every layer has its slot: nothing is absent, nothing gets evicted. The
+# same GEMMs on the same slots, the same bits.
+_ALL_RESIDENT = os.environ.get("FREETOKEN_PREFILL_ALL_RESIDENT", "1") == "1"
+# FREETOKEN_MOE_WARM_ALL=1 (default): a slot cache with a slot for every expert of every layer is filled once the
+# graphs are captured, instead of on first use (Qwen4-35B-A3B on two cards: ~3,300 of 10,496 experts resident after a
+# few conversations, so every short prefill chunk copied the experts it routed to that were still absent)
+_WARM_ALL = os.environ.get("FREETOKEN_MOE_WARM_ALL", "1") == "1"
 # FREETOKEN_MOE_MISS_READS (default 1): a decode expert kernel that reads the slots being filled from host memory itself
 # (decode_reads_misses: the EXL3 and NVFP4 Triton GEMVs) gets the step's copy plan, and the cache copies only the other
 # banks
@@ -1186,6 +1195,62 @@ class OffloadMoeCache:
         self._pending_fetch_cap = cap
         return ensure_experts_hybrid(self, layer_id, expert_ids, weights, max_fetch, fraction, clamp, cap)
 
+    def _holds_every_expert(self) -> bool:
+        """A slot for every expert of every layer, all of them plain GPU layers with pinned banks."""
+        return (self.cache_size >= self.num_layers * self.num_experts and len(self.pool_sizes) == 1
+                and self.decode_target == "gpu" and self._copy_fused_ok and not self._unpinned_layers
+                and not any(self.is_cpu_layer(layer) for layer in range(self.num_layers)))
+
+    def _fill_absent(self) -> bool:
+        """Give every expert its slot (decode's ensure and copy, a layer at a time: only the absent ones cross PCIe);
+        whether every expert holds one afterwards."""
+        freq, self.collect_decode_freq = self.collect_decode_freq, False
+        try:
+            for layer in range(self.num_layers):
+                ids = torch.arange(self.num_experts, dtype=torch.int32, device=self.device).view(-1, 1)
+                self.ensure_experts(layer, ids)
+                self.copy_missing()
+        finally:
+            self.collect_decode_freq = freq
+        return bool((self.slot_for_id >= 0).all())
+
+    def warm_all(self) -> bool:
+        """Fill every expert's slot when the cache holds them all (FREETOKEN_MOE_WARM_ALL): decode steps then never
+        miss and short prefill chunks skip the slot bookkeeping (FREETOKEN_PREFILL_ALL_RESIDENT). False where the
+        cache is smaller than the model's experts or a layer is not a plain GPU layer with pinned banks."""
+        if not (_WARM_ALL and self._holds_every_expert()):
+            return False
+        done = self._fill_absent()
+        torch.cuda.synchronize(self.device)
+        logger.info_rank0(f"MoE slot cache: every expert resident ({self.num_layers} layers x {self.num_experts})" if done
+                          else "MoE slot cache: the warm fill left experts without a slot")
+        return done
+
+    # set by begin_cached_chunk for the forward that follows
+    prefill_all_resident = False
+
+    def begin_cached_chunk(self, cached: bool) -> None:
+        """Layer 0 of a prefill chunk, once its path is decided (``cached``: through the slot cache): whether every
+        expert of every layer holds a slot (FREETOKEN_PREFILL_ALL_RESIDENT; one host sync). A full-layer chunk before
+        it staged its layers over slots of the cache: the experts those held are brought back first
+        (FREETOKEN_MOE_WARM_ALL). True for the whole forward: with nothing absent no slot changes hands until the next
+        chunk asks again."""
+        self.prefill_all_resident = False
+        if not (cached and _ALL_RESIDENT):
+            return
+        if not bool((self.slot_for_id >= 0).all()):
+            if not (_WARM_ALL and self._holds_every_expert()):
+                return
+            self.drain_prefill_prefetch()
+            if not self._fill_absent():
+                return
+        # the copies a decode step or an earlier chunk queued on the side streams, before the first GEMM reads
+        cur = torch.cuda.current_stream(self.device)
+        for stream in (getattr(self, "_copy_side_stream", None), self.prefill_copy_stream):
+            if stream is not None:
+                cur.wait_stream(stream)
+        self.prefill_all_resident = True
+
     def prefill_cached_all_ok(self) -> bool:
         """``prefill_cached_ok`` for every layer (the MTP head's included): the path is taken by all of them or none."""
         return all(self.prefill_cached_ok(layer) for layer in range(self.num_layers))
@@ -1230,6 +1295,9 @@ class OffloadMoeCache:
         from freetoken.moe.offload_kernels import prefill_routed_plan
 
         self._flush_prefetch()
+        if self.prefill_all_resident:
+            self._prefill_loaded = self._prefill_fix_event = None
+            return self.slot_for_id[layer_id]
         pending = self._prefill_prefetch.pop(layer_id, None)
         loaded = []
         if pending is not None:
@@ -1565,7 +1633,8 @@ class OffloadMoeCache:
     def wait_prefill_fix(self) -> None:
         """The current stream waits for ``ensure_prefill_routed(async_copy=True)``'s copy (not for the prefetch queued
         after it on the same stream)."""
-        torch.cuda.current_stream(self.device).wait_event(self._prefill_fix_event)
+        if self._prefill_fix_event is not None:
+            torch.cuda.current_stream(self.device).wait_event(self._prefill_fix_event)
 
     def wait_copy(self) -> None:
         torch.cuda.current_stream(self.device).wait_stream(self._copy_side_stream)

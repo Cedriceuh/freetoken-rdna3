@@ -30,7 +30,7 @@ import torch
 from jinja2 import TemplateError
 
 ENABLED = os.environ.get("FREETOKEN_QWEN4_SEGMENTS", "1") != "0"
-_ENTRIES = int(os.environ.get("FREETOKEN_TOKENIZE_PREFIX_CACHE", "8"))
+_ENTRIES = int(os.environ.get("FREETOKEN_TOKENIZE_PREFIX_CACHE", "32"))
 _MIN_CHARS = 16384  # shorter prompts are encoded whole and not kept
 # a noncharacter: no text holds it, and JSON leaves it as it is
 MARK = chr(0xFDD0)
@@ -180,8 +180,11 @@ def _trim(block: List[Segment]) -> List[Segment]:
 
 
 def segments(messages: list, tools: list | None = None, *, enable_thinking: Any = None, reasoning_effort: Any = None,
-             preserve_thinking: Any = True, add_generation_prompt: bool = True, **_ignored: Any) -> List[Segment]:
-    """The conversation as the release's encoder segments it; the joined texts are what the template renders."""
+             preserve_thinking: Any = True, add_generation_prompt: bool = True, thought_so_far: str | None = None,
+             **_ignored: Any) -> List[Segment]:
+    """The conversation as the release's encoder segments it; the joined texts are what the template renders.
+    ``thought_so_far`` closes the answer's thought with that text (a thinking budget's cut: the server resumes the
+    answer after it), written as a kept thought of the history is, so the next request finds it cached."""
     effort = _effort(enable_thinking, reasoning_effort)
     if preserve_thinking is not None and not isinstance(preserve_thinking, bool):
         raise TemplateError(f"Unexpected preserve_thinking {preserve_thinking}. Expected true, false or none.")
@@ -219,6 +222,8 @@ def segments(messages: list, tools: list | None = None, *, enable_thinking: Any 
         out += [(IM_START + "assistant\n", False), (THINK_O, False)]
         if effort == "off":
             out.append((THINK_C, False))
+        elif thought_so_far is not None:
+            out += [(thought_so_far.strip(), True), (THINK_C, False)]
     return [s for s in out if s[0]]
 
 

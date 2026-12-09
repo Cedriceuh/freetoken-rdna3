@@ -162,6 +162,31 @@ def test_wide_batches_verify_two_rows(monkeypatch):
     assert spec.rows_for(reqs) == 1 and spec.draft_depth(reqs) == 0
 
 
+def test_step_costs_extend_the_listed_shapes_by_total_rows(monkeypatch):
+    _depth_env(monkeypatch)
+    assert spec.StepCosts({}).cost(4, 3) == spec._cost(3)  # nothing listed: the one-request table
+    monkeypatch.setenv("FREETOKEN_SPEC_STEP_COSTS", "1x2:12,2x4:20")
+    costs = spec.StepCosts(spec._step_costs())
+    assert costs.cost(1, 2) == 12.0 and costs.cost(2, 4) == 20.0
+    # (2 rows, 12 ms) and (8 rows, 20 ms): a shape of 4 rows in all costs 12 + 2 * 8 / 6
+    assert abs(costs.cost(2, 2) - (12.0 + 2 * 8.0 / 6)) < 1e-6
+
+
+def test_batch_rows_weigh_every_request_against_the_step_time(monkeypatch):
+    _depth_env(monkeypatch, bs_max=4)
+    monkeypatch.setattr(spec, "SPEC_BATCH_ROWS", True)
+    costs = spec.StepCosts({(4, 2): 19.0, (4, 3): 24.0, (4, 4): 29.0, (1, 2): 11.5, (1, 3): 12.5, (1, 4): 14.5})
+    monkeypatch.setattr(spec, "STEP_COSTS", costs)
+    easy, hard = _Req(), _Req()
+    easy.spec_stats, hard.spec_stats = spec.DepthStats(), spec.DepthStats()
+    easy.spec_stats.rate, hard.spec_stats.rate = [0.95, 0.95, 0.95], [0.3, 0.3, 0.3]
+    assert spec.rows_for([easy]) == 4 and spec.rows_for([hard]) == 2
+    # one easy request among three hard ones does not make the step pay four rows, as its own wish would
+    assert spec.rows_for([easy, hard, hard, hard]) == 2
+    assert spec.rows_for([easy, easy, easy, hard]) == 4
+    assert spec.draft_depth([easy, hard, hard, hard], 2) == 1
+
+
 def test_runtime_cache_rebuild_refused_with_verify_rows(monkeypatch):
     """The rollback targets hold the state pools registered at the first capture: a runtime rebuild that replaced
     those pools would leave the rollback writing into the old tensors, so it is refused before anything is freed."""

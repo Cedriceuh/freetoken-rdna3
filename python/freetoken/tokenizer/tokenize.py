@@ -116,8 +116,8 @@ class TokenizeManager:
 
     @staticmethod
     def _qwen4_kwargs(chat_template_kwargs: dict[str, Any]) -> dict[str, Any]:
-        return {k: chat_template_kwargs[k] for k in ("enable_thinking", "reasoning_effort", "preserve_thinking")
-                if k in chat_template_kwargs}
+        keys = ("enable_thinking", "reasoning_effort", "preserve_thinking", "thought_so_far")
+        return {k: chat_template_kwargs[k] for k in keys if k in chat_template_kwargs}
 
     def render_prompt(self, msg: TokenizeMsg) -> str:
         """The template/encoder half of ``tokenize``, exposed so the frontend can

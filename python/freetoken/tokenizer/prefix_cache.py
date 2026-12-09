@@ -12,7 +12,8 @@ after it. :class:`PromptPrefixCache` keeps the last prompts it encoded and, for 
 prefix with one of them, takes that prompt's tokens up to the last cut token (``<|im_start|>``-like) inside the shared
 part and encodes only the rest: the same tokens as encoding the whole prompt.
 
-FREETOKEN_TOKENIZE_PREFIX_CACHE=n: keep the last n prompts (default 8; 0 = off).
+FREETOKEN_TOKENIZE_PREFIX_CACHE=n: keep the last n prompts (default 32, a few MiB each at most: agents with sub-agents
+hold more conversations than the server runs at once, and one more than n encodes every prompt whole again; 0 = off).
 FREETOKEN_TOKENIZE_PREFIX_CHECK=1: also encode every prompt whole, log a mismatch and use the whole encoding (tests).
 """
 
@@ -28,7 +29,7 @@ from freetoken.utils import init_logger
 
 logger = init_logger(__name__)
 
-_ENTRIES = int(os.environ.get("FREETOKEN_TOKENIZE_PREFIX_CACHE", "8"))
+_ENTRIES = int(os.environ.get("FREETOKEN_TOKENIZE_PREFIX_CACHE", "32"))
 _CHECK = os.environ.get("FREETOKEN_TOKENIZE_PREFIX_CHECK", "0") == "1"
 # prompts shorter than this are encoded whole and not kept (the encode costs well under a millisecond)
 _MIN_CHARS = 16384

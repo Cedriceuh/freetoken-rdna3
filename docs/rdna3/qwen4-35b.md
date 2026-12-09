@@ -72,8 +72,8 @@ One request at a time, `xtx-xt-4x262k`:
 
 | | |
 |---|---|
-| decode, 512 tokens on a short prompt (`rdna3/bench/quick_bench.py`, four runs) | 150-156 tok/s |
-| cold read of 8,352 tokens | 1.26-1.28 s (6,540-6,620 tok/s) |
+| decode, 512 tokens on a short prompt (`rdna3/bench/quick_bench.py`, four runs) | 173-180 tok/s |
+| cold read of 8,352 tokens | 1.24-1.30 s (6,430-6,750 tok/s) |
 | agent turn, ~1.5k new tokens on a cached conversation | 0.22-0.23 s to the first token (0.8-1.1 s the first time after a start) |
 | cold read of 253,124 tokens of source code and documentation | 40.5 s (6,255 tok/s) |
 | decode after those 253k tokens | 174 tok/s (greedy, and at temperature 0.6) |
@@ -84,7 +84,72 @@ all four were read within 147 s, the twelve values asked for at different depths
 returned exactly, the following turns started in 0.2-2.1 s and wrote 88-98 tok/s each while the other conversations
 were still being read or answered. No error in the server's log.
 
-Decode is greedy unless said; the same prompt gives the same text from one run to the next.
+Decode is greedy unless said; the same prompt gives the same text from one run to the next when the server reads it
+alone. Read in one batch with other new prompts, its values round differently (a relative difference of a few 1e-3
+after the first layer, as a noise of 5e-4 on the embeddings gives) and a greedy text can branch after a few tokens;
+decoding beside other requests changes nothing.
+
+### Several requests at once
+
+`xtx-xt-4x262k --agents 6`, temperature 0.6, 600 tokens each on eight prompts chosen hard to predict (code, proofs,
+prose), requests sent together:
+
+| Requests at once | Each | Together |
+|---:|---:|---:|
+| 1 | 248 tok/s | 248 tok/s |
+| 2 | 181-184 | 337-345 |
+| 3 | 132-135 | 344-358 |
+| 4 | 111-113 | 402-413 |
+| 6 | 89-91 | 460-462 |
+
+With this checkpoint `rdna3/serve.sh` lets every running request verify drafts at full depth and picks each step's rows
+from the step times measured here (`FREETOKEN_SPEC_STEP_COSTS`, `FREETOKEN_INT8_ROWS_MAX=16`:
+[options-internals.md](options-internals.md)): a step of this model costs ~8 ms plus ~1 ms a row.
+
+Six tool-using agents at once (thinking on, temperature 0.6, up to 60 turns each, conversations grown to 59k-149k
+tokens): all six ended, no repeated tool call, no error; a turn's first token came after 0.48 s (median; 0.97 s for one
+turn in ten), turns of 200 tokens or more wrote 74 tok/s each (median). Eight agents on the same six conversations'
+server: all eight ended; a turn then waits for a free slot (first token 2.4 s median, 4.4 s for one in ten, 20 s at
+worst) and no conversation is read again from its start.
+
+While one conversation reads a long prompt the others keep writing, eight steps after each chunk of the read
+(`FREETOKEN_DECODE_INTERLEAVE`, [options.md](options.md)): three requests writing beside a cold read of 105k tokens
+went silent for 2.7 s at most, and the read took 16.6 s instead of 15.7.
+
+A turn's first token on one conversation of 100k tokens, by what the turn adds (a tool result): ~100 tokens 0.13-0.16 s,
+~300 0.14-0.17 s, ~1,000 0.21-0.25 s, ~3,000 0.52-0.61 s, ~8,000 1.43-1.48 s.
+
+## Thoughts that never end, tool calls that repeat
+
+Seen with an orchestrator and five sub-agents reviewing code (thinking on, temperature 0.6, 32,768 tokens a response at
+most):
+
+- **A thought that fills the response.** Some turns think until the token limit and return nothing. One such turn (a
+  118k-token conversation) sent again 12 times: 3 reached the limit, 25,079 tokens in the median. At the model card's
+  thinking settings (temperature 1.0, `top_p` 0.95, `top_k` 20): none of 12, 6,862 tokens in the median; 1.0 instead
+  of 0.6 writes 202 tok/s instead of 207 on one request and the same 89 tok/s each on six. With
+  `FREETOKEN_THINK_BUDGET=8192` ([options.md](options.md#sampling)) at 0.6: all 12 end with a tool call or an answer,
+  8,283 tokens in the median, 7 of them cut at the budget; three other turns that had reached the limit, six replays
+  each: 18 of 18 end so. A budget of 4,096 or 16,384 does the same on the first turn (4,168 and 16,455 tokens in the
+  median). The whole review (three rounds, about ten sub-agents) given 1,500 s:
+
+  | Setting | Ended | In |
+  |---|---:|---|
+  | temperature 0.6, no budget | 1 of 4 | 793 s; the others in their first or second round, one in the repeated call below |
+  | temperature 1.0, no budget | 0 of 1 | second round; thoughts up to 96k characters |
+  | 0.6, budget 8,192 | 1 of 2 | 764 s; the other in its second round |
+  | 0.6, budget 4,096 | 2 of 2 | 1,216 s and 1,446 s |
+
+  A cut thought often goes on in the next turn: with 4,096 two sub-agents took 53 thoughts each, restarting the same
+  analysis after a tool call. The budget bounds what one response can waste, not how long an agent works.
+- **The same tool call again and again.** A sub-agent that had closed every thought empty since its first turn (35 of
+  40 replays of that first turn do) sent the same `grep` 681 times, one a response, each answered "No matches found".
+  Sampling does not break it: a request taken deep in the loop gives the same call 20 times out of 20 at temperature
+  0.6, at 1.0 and with `presence_penalty` 1.0. A refusal does: with the last result replaced by "this exact call was
+  already made, it cannot give new information", 0 of 20 repeat it and 16 of 20 start thinking and conclude. The
+  refusal has to come early, from the agent harness (the third identical call with the same result): after three
+  refusals in a row 16 of 20 repeat the call again. With such a guard in the harness, a run above had four calls
+  refused in two sub-agents (one sent its call three more times before moving on); both went on to their reports.
 
 ## Depth sweep, two cards and one
 
@@ -168,4 +233,5 @@ text or from the experimental change was not settled, and its answers were not t
 ## Not measured
 
 - Its answers against the FP8 reference (precision), and any agentic benchmark.
+- The quality of answers under a thinking budget: a problem that needs a longer thought is answered from a cut one.
 - The quality of its answers past 262,144 tokens beyond the retrieval of planted values.

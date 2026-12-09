@@ -32,6 +32,10 @@ _CONFIGS: dict[tuple[int, int], tuple[int, int, int, int]] = {
     (2560, 2560): (2, 4096, 1, 4),     # PLE value             13.1 us (v1 19.3)
     (124160, 2560): (16, 512, 1, 8),   # LM head: v2 tiles gave nothing (~430 us)
     (512, 2560): (2, 512, 1, 1),       # router, when not kept bf16
+    # Qwen4-35B-A3B (hidden 2048), 7900 XTX and XT under CUDA-graph replay at 4 rows
+    (272, 8192): (1, 2048, 1, 8),      # HC down + inject        9.7 -> 6.1 us (XT 10.5 -> 7.1)
+    (256, 8192): (1, 2048, 1, 8),      # top-level HC down
+    (640, 2048): (2, 4096, 1, 4),      # index projection        6.1 -> 4.7 us
     # uneven TP split (FREETOKEN_TP_SPLIT=0.55): the shared expert's gate_up is 704 / 576 rows; untuned, the 640 row
     # config (the other new shapes -- GDN 9270/7210 x 2560, out_proj 2560 x 3456/2688, down 2560 x 352/288 -- already
     # get their even-split neighbour's config from _default_config)
@@ -83,6 +87,10 @@ def _config(N: int, K: int) -> tuple[int, int, int, int]:
 def _default_config(N: int, K: int) -> tuple[int, int, int, int]:
     # v2 tuning favoured 1-2 rows per program and a K block covering the row (one iteration)
     block_k = min(4096, max(512, triton.next_power_of_2(K)))
+    if N >= 1024 and block_k == 2048:
+        # K = 2048 (Qwen4-35B-A3B): the 4096-wide tile reads the row in one iteration too (the same bits) and is the
+        # one the HIP kernels take at 2-8 rows (GDN in_proj 6948 x 2048 at 4 rows 29.1 -> 22.0 us, LM head 469 -> 342)
+        block_k = 4096
     return (2 if N >= 1024 else 1, block_k, 1, 4 if block_k >= 2048 else 1)
 
 
@@ -351,6 +359,18 @@ def _act_pair_body(pid_n, a_ptr, w_ptr, scale_ptr, out_ptr, D, K, stride_wn, k_p
 # FREETOKEN_INT8_ROWS_MAX (default 8): decode batches up to this many rows (concurrent requests) use the row-looped
 # GEMVs instead of dequantizing the whole weight per call; each row is bit-identical to a batch of one.
 ROWS_MAX = max(1, int(os.environ.get("FREETOKEN_INT8_ROWS_MAX", "8")))
+
+
+def rows_max(N: int, K: int) -> int:
+    """The most rows the row-looped GEMV takes for an [N, K] weight: FREETOKEN_INT8_ROWS_MAX, and past 8 rows no more
+    than where dequantizing the weight for one GEMM gets cheaper. That GEMM's time does not grow with the rows (7900
+    XTX, us a call at 8-24 rows: 8192 x 256 14, 6948 x 2048 54, 2048 x 2304 26, 272 x 8192 28, 576 x 2048 12) while
+    the row loop's does (at 12 / 16 rows: 19 / 24, 56 / 77, 28 / 36, 22 / 29, 9 / 12)."""
+    if ROWS_MAX <= 8:
+        return ROWS_MAX
+    if K <= 512:
+        return 8
+    return min(ROWS_MAX, 12 if N * K >= 4 << 20 else 16)
 # FREETOKEN_INT8_ROW_GROUPS=1 (default): several rows of a K-blocked shape share each weight tile (_gemv_int8_row_group)
 _ROW_GROUPS = os.environ.get("FREETOKEN_INT8_ROW_GROUPS", "1") == "1"
 # FREETOKEN_INT8_ACT_PAIR4 (default 1): a K-blocked gate | up projection at 3-4 rows (a verify step) runs its GEMV and
@@ -386,6 +406,10 @@ def gemv_int8(x: torch.Tensor, qweight: torch.Tensor, scale: torch.Tensor, *, si
             return ex.gemv_int8_exact_n4w8(x2, qweight, scale)
         if cfg == (1, 2048, 1, 8) and K % 8 == 0:
             return ex.gemv_int8_exact_k2048(x2, qweight, scale, silu_hc, silu_cols)
+    if M > 8 and block_k == 4096 and K <= 2048 and split == 1:
+        # past the HIP kernels' 8 rows this row loop is faster with the tile that just covers the row (the same bits:
+        # one iteration either way; 6948 x 2048 at 12 rows 85 -> 57 us)
+        block_k = 2048
     k_per = triton.cdiv(triton.cdiv(K, split), block_k) * block_k
     out = torch.empty((M, N), dtype=torch.bfloat16, device=x.device)
     one_pass = split == 1 and k_per >= K and block_k >= K
@@ -471,7 +495,7 @@ def gemv_int8_act_mul(x: torch.Tensor, qweight: torch.Tensor, scale: torch.Tenso
     M = x.shape[0] if x.dim() == 2 else 1
     x2 = x.reshape(M, K) if x.dim() != 2 else x
     block_n, block_k, split, warps = _config(N, K)
-    if split != 1 or N % 2 or M > ROWS_MAX:
+    if split != 1 or N % 2 or M > rows_max(N, K):
         return None
     D = N // 2
     k_per = triton.cdiv(K, block_k) * block_k

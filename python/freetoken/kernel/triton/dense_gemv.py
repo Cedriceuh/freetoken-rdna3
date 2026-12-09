@@ -24,6 +24,8 @@ _BF16_CONFIGS: dict[tuple[int, int], tuple[int, int, int, int]] = {
     (10240, 320): (16, 512, 1, 8),  # HC input_mix up        XT 17.9 -> 16.1 us
     (512, 2560): (16, 128, 4, 8),   # router                 XT 11.0 -> 10.1 us
     (640, 2560): (32, 128, 4, 8),   # shared gate_up, index  XT 11.5 -> 10.9 us
+    # Qwen4-35B-A3B, whole on each rank; under CUDA-graph replay on the 7900 XT at 2 / 4 rows
+    (256, 2048): (16, 256, 8, 4),   # router                 10.2 -> 6.8 / 7.7 us (as fast at 8 rows, slower past them)
 }
 
 _ENABLED = os.environ.get("FREETOKEN_TRITON_GEMV", "1") != "0"

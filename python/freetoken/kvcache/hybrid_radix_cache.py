@@ -29,9 +29,10 @@ from .radix_cache import RadixTreeNode, _get_key_fn
 
 logger = init_logger(__name__)
 
-# FREETOKEN_GDN_EVICT_CHEAP_TOKENS (0: plain LRU, upstream's): evict_mamba first takes, oldest first, the snapshots
-# whose loss costs a returning request fewer than this many tokens to read again (the tokens since the snapshot above
-# it on its path)
+# FREETOKEN_GDN_EVICT_CHEAP_TOKENS (0: plain LRU, upstream's): evict_mamba first takes, oldest first, the snapshots a
+# deeper one of the same conversation has replaced (one child, a snapshot below: a request resuming on that path
+# restores the deeper one), then those whose loss costs a returning request fewer than this many tokens to read again
+# (the tokens since the snapshot above it on its path)
 _EVICT_CHEAP_TOKENS = int(os.environ.get("FREETOKEN_GDN_EVICT_CHEAP_TOKENS", "2048") or 0)
 
 
@@ -207,8 +208,12 @@ class HybridRadixCache:
             # those tokens again); a snapshot tens of thousands of tokens from the one above it is a long read. Plain
             # LRU frees an idle conversation's snapshots, the long one too, before the turn ends a busy conversation
             # leaves behind, and a tie between a path's nodes (one clock read stamps them all) falls anywhere.
+            # The deepest snapshot of a conversation waiting for its turn is the oldest of all and a whole context to
+            # read again (with more conversations than the pool was sized for: 3.5 M tokens read from zero in ten
+            # minutes of 8 agents on 6 slots); the snapshots its busy neighbours left behind them cost nothing.
             cost = self._snapshot_costs()
-            cands = [(cost[id(n)] >= _EVICT_CHEAP_TOKENS, n.timestamp, i, n)
+            replaced = self._replaced_snapshots()
+            cands = [(0 if id(n) in replaced else 1 + (cost[id(n)] >= _EVICT_CHEAP_TOKENS), n.timestamp, i, n)
                      for i, n in enumerate(self._snapshot_nodes()) if n.mamba_ref_count == 0]
         else:
             cands = [n for n in self._snapshot_nodes() if n.mamba_ref_count == 0]
@@ -566,6 +571,25 @@ class HybridRadixCache:
                     since = 0
             stack.extend((c, since) for c in n.children.values() if not c.on_host)
         return costs
+
+    def _replaced_snapshots(self) -> set:
+        """The device snapshot nodes (by id) with one child and a device snapshot below it: every request that walks
+        past such a node resumes from the deeper snapshot. A node where conversations part (a shared prompt) is not
+        one: a new conversation resumes there."""
+        order, stack = [], [self.root]
+        while stack:
+            n = stack.pop()
+            order.append(n)
+            stack.extend(c for c in n.children.values() if not c.on_host)
+        below: dict = {}
+        out: set = set()
+        for n in reversed(order):  # children before their parent
+            kids = [c for c in n.children.values() if not c.on_host]
+            has = any(c.mamba_value is not None or below[id(c)] for c in kids)
+            below[id(n)] = has
+            if has and len(n.children) == 1 and n.mamba_value is not None and not n.is_root():
+                out.add(id(n))
+        return out
 
     def _snapshot_nodes(self) -> List[RadixTreeNode]:
         out, stack = [], [self.root]
