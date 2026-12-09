@@ -34,8 +34,8 @@ build).
   262k conversations and one of 1M measured, quality to 988k.
 
 - [Qwen4-35B-A3B](docs/rdna3/qwen4-35b.md): the 35B model of the same family from its NVFP4 checkpoint, on the same
-  profiles -- how to run it, the measured speeds (greedy decode 171-197 tok/s from 9k to 260k tokens on two cards,
-  149-156 on an XTX and 131-139 on an XT up to 124k; reading at 6.1-6.9k, 4.8-5.2k and 4.3-4.7k tok/s) and memory
+  profiles -- how to run it, the measured speeds (greedy decode 218-269 tok/s from 9k to 260k tokens on two cards,
+  159-180 on an XTX and 138-157 on an XT up to 124k; reading at 6.1-7.0k, 4.8-5.3k and 4.3-4.8k tok/s) and memory
   (four 262k conversations in ~47 GiB of RAM, six in 58, six of 500k or three of 1M in 88; 26 GiB on one card).
 
 - [ERNIE 5.5 Flash Preview](docs/rdna3/ernie55.md): the 280B MoE from its Q3_K_M GGUF on the two
