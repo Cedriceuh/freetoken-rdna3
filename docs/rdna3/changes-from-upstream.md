@@ -524,6 +524,9 @@ Line counts here are on top of the lines listed in the sections above.
 | `python/freetoken/kernel/csrc/jit/host_allreduce.cuh`, `kernel/host_allreduce.py` | 1/1, 1/1 | the stream combine inside the host-memory all-reduce takes stream widths from 1,032 (this model's is 2,048); the same text with it on and off |
 | `rdna3/serve.sh`, `rdna3/download.sh` | 29/13, 5/3 | the checkpoint kind `nvfp4-35b` with its measured RAM figures on two cards and one (`--check`, the warning at start), the served name `qwen4-35b-a3b`; `download.sh qwen4-35b` |
 | `tests/tokenizer/test_tokenizer_compat.py`, `tests/server/test_parser_auto_selection.py`, `tests/rdna3/test_serve_sh.py` | new, 7/0, 21/0 | the compat tokenizer and a root tokenizer that wins, the parsers picked for the architecture, the RAM lines and the served name on the fake machine |
+| `python/freetoken/models/gguf/tokenizer.py`, `tests/models/test_gguf_qwen4_tokenizer.py` | 9/2, new | a GGUF whose pre-tokenizer is `qwen4` takes the release's split pattern and whole vocabulary words as they are, instead of the GPT-2 split an unknown name falls back to (17 % more tokens on a Python file); the same ids as `tokenizer-compat/` |
+| `python/freetoken/engine/engine.py`, `tests/engine/test_spec_sample.py` | 25/6, 21/0 | a verify step under a presence or frequency penalty counts the drafts its rows have seen in one indexed add (no draft id read on the host) and keeps the candidates path, each rank penalizing its shard (`FREETOKEN_SPARSE_PENALTIES`); the same answers |
+| `python/freetoken/server/generation.py`, `tests/server/test_think_budget.py` | 58/20, 39/1 | `FREETOKEN_THINK_LOOP` / `chat_template_kwargs.thinking_loop` (off by default): a thought that writes one line that many times is cut and resumed as the thinking budget does, with a note of its own |
 
 Measurements: [qwen4-35b.md](qwen4-35b.md).
 

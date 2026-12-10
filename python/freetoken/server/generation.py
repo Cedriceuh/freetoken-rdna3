@@ -635,39 +635,74 @@ THINK_BUDGET_NOTE = (
 )
 
 
-async def _think_budget(spec: GenSpec, state: Any) -> int:
-    """The request's thinking budget in tokens, 0 when it has none or cannot have one (thinking off, a model whose
-    prompt cannot carry a thought so far)."""
+# A thought that writes the same line (THINK_LOOP_MIN_CHARS characters or more) this many times is cut like a thought
+# over its budget (0: never). A request's chat_template_kwargs.thinking_loop overrides it. Qwen4's protocol only.
+THINK_LOOP = int(os.environ.get("FREETOKEN_THINK_LOOP", "0"))
+THINK_LOOP_MIN_CHARS = 30
+THINK_LOOP_NOTE = "\n\nI am repeating myself: I stop thinking here and act on what I have found.\n"
+
+
+class _RepeatedLines:
+    """Counts a streamed thought's lines; ``feed`` is True once a long enough line was written ``limit`` times."""
+
+    def __init__(self, limit: int) -> None:
+        self.limit, self.tail, self.counts = limit, "", {}
+
+    def feed(self, text: str) -> bool:
+        *lines, self.tail = (self.tail + text).split("\n")
+        hit = False
+        for line in lines:
+            line = line.strip()
+            if len(line) >= THINK_LOOP_MIN_CHARS:
+                n = self.counts[line] = self.counts.get(line, 0) + 1
+                hit = hit or n >= self.limit
+        return hit
+
+
+async def _think_limits(spec: GenSpec, state: Any) -> tuple[int, int]:
+    """The request's thinking budget in tokens and its repeated-line limit, each 0 when it has none or cannot have one
+    (thinking off, a model whose prompt cannot carry a thought so far)."""
     ctk = spec.chat_template_kwargs or {}
-    budget = ctk.get("thinking_budget", THINK_BUDGET)
-    if isinstance(budget, bool) or not isinstance(budget, int) or budget <= 0:
-        return 0
+
+    def asked(key: str, default: int) -> int:
+        value = ctk.get(key, default)
+        return 0 if isinstance(value, bool) or not isinstance(value, int) or value <= 0 else value
+
+    budget, loop = asked("thinking_budget", THINK_BUDGET), asked("thinking_loop", THINK_LOOP)
+    if not (budget or loop) or await _no_thought_to_cut(ctk, state):
+        return 0, 0
+    return budget, loop
+
+
+async def _no_thought_to_cut(ctk: dict, state: Any) -> bool:
     if ctk.get("enable_thinking") is False or ctk.get("reasoning_effort") in ("off", "none"):
-        return 0
+        return True
     if ctk.get("thought_so_far") is not None:
-        return 0
+        return True
     build = getattr(state, "frontend_tokenizer", None)
     if build is None:
-        return 0
+        return True
     try:
         manager = await asyncio.to_thread(build)
     except Exception:  # noqa: BLE001 -- no frontend tokenizer: no budget, the request runs as without one
-        return 0
-    return budget if getattr(manager, "_qwen4", None) is not None else 0
+        return True
+    return getattr(manager, "_qwen4", None) is None
 
 
 async def _acks(uid: int, spec: GenSpec, state: Any):
-    """The engine's replies for ``uid``, under the request's thinking budget. A thought still open after that many
-    tokens is cut: the generation is aborted and a second one resumes the same answer after the thought, which ends
-    with THINK_BUDGET_NOTE and the closing tag (both reach the consumer as output, so the client's history holds the
+    """The engine's replies for ``uid``, under the request's thinking budget and repeated-line limit. A thought still
+    open after that many tokens, or that wrote one line that many times, is cut: the generation is aborted and a
+    second one resumes the same answer after the thought, which ends with THINK_BUDGET_NOTE (THINK_LOOP_NOTE for a
+    repeated line) and the closing tag (both reach the consumer as output, so the client's history holds the
     thought the second prompt was built with and the next request finds it cached). The prompt is counted once; the
     second generation gets the tokens the first left of max_tokens."""
-    budget = await _think_budget(spec, state)
-    if budget <= 0:
+    budget, loop = await _think_limits(spec, state)
+    if budget <= 0 and loop <= 0:
         async for ack in state.wait_for_ack(uid):
             yield ack
         return
     thought, used, open_thought, cut = "", 0, True, False
+    repeated, note = _RepeatedLines(loop) if loop > 0 else None, THINK_BUDGET_NOTE
     first = state.wait_for_ack(uid)
     try:
         async for ack in first:
@@ -675,7 +710,9 @@ async def _acks(uid: int, spec: GenSpec, state: Any):
                 thought += ack.incremental_output or ""
                 used += ack.completion_tokens_delta
                 open_thought = THINK_C not in thought and TOOL_CALL_O not in thought
-                cut = open_thought and not ack.finished and used >= budget
+                looping = repeated is not None and repeated.feed(ack.incremental_output or "")
+                if open_thought and not ack.finished and (looping or 0 < budget <= used):
+                    cut, note = True, THINK_LOOP_NOTE if looping else THINK_BUDGET_NOTE
             yield ack
             if cut:
                 break
@@ -684,15 +721,16 @@ async def _acks(uid: int, spec: GenSpec, state: Any):
     if not cut:
         return
     await state.abort_user(uid)
-    logger.info("Thinking budget: request %s cut after %d thinking tokens", uid, used)
+    logger.info("Thinking %s: request %s cut after %d thinking tokens", "loop" if note is THINK_LOOP_NOTE else "budget",
+                uid, used)
     yield SimpleNamespace(
-        error=None, incremental_output=THINK_BUDGET_NOTE + THINK_C, finished=False, prompt_tokens_delta=0,
+        error=None, incremental_output=note + THINK_C, finished=False, prompt_tokens_delta=0,
         completion_tokens_delta=0, cached_tokens=0, timings=None,
     )
     resumed = replace(
         spec,
         sampling_params=replace(spec.sampling_params, max_tokens=max(1, spec.sampling_params.max_tokens - used)),
-        chat_template_kwargs={**(spec.chat_template_kwargs or {}), "thought_so_far": unmark(thought) + THINK_BUDGET_NOTE},
+        chat_template_kwargs={**(spec.chat_template_kwargs or {}), "thought_so_far": unmark(thought) + note},
     )
     uid2 = await submit_generation(resumed, state)
     second, ended = state.wait_for_ack(uid2), False

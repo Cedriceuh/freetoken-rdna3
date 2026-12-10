@@ -124,3 +124,24 @@ def test_verify_rows_take_the_penalties_of_a_step_by_step_decode():
     before = counts.clone()
     Engine._penalize_verify_rows(rows, ids, [(1, counts, 0.5, 0.25)])
     assert torch.equal(counts, before)  # the counts move only with the kept tokens
+
+
+def test_a_rank_penalizes_its_shard_of_the_verify_rows_with_the_same_values():
+    """FREETOKEN_SPARSE_PENALTIES: each rank penalizes its vocabulary shard of a verify step's rows; side by side the
+    shards are the penalized whole rows bit for bit, so their merged candidates are the whole rows' largest logits."""
+    from freetoken.engine.engine import Engine
+
+    torch.manual_seed(1)
+    reqs, m, V = 3, 4, 23
+    rows = torch.randn(reqs, m, V).to(torch.bfloat16)
+    ids = torch.randint(0, V, (reqs, m))
+    ids[2, 2] = ids[2, 1]
+    pens = [(0, torch.randint(0, 3, (V,), dtype=torch.int32), 1.0, 0.0),
+            (2, torch.randint(0, 3, (V,), dtype=torch.int32), 0.5, 0.25)]
+    whole = Engine._penalize_verify_rows(rows, ids, pens)
+    for shards in ([(0, 13), (13, 10)], [(0, 7), (7, 9), (16, 7)]):
+        parts = [Engine._penalize_verify_rows(rows[..., s:s + w], ids, pens, s, w) for s, w in shards]
+        assert torch.equal(torch.cat(parts, -1), whole)
+        k = 5
+        vals = torch.cat([p.topk(k, -1).values for p in parts], -1).topk(k, -1).values
+        assert torch.equal(vals, whole.topk(k, -1).values)

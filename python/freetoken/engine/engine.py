@@ -54,6 +54,11 @@ logger = init_logger(__name__)
 # every rank's k best instead (LM head ``candidates``), any other step the whole rows as before. The same argmax
 # (lowest id among equal maxima) and the same sampling support and probabilities
 SPARSE_LOGITS = os.environ.get("FREETOKEN_SPARSE_LOGITS", "0") == "1"
+# FREETOKEN_SPARSE_PENALTIES (default 1): a verify step of requests with presence / frequency penalties keeps the sparse
+# path: each rank penalizes its shard of the rows before the candidates are taken (0: such a step gathers the logits)
+SPARSE_PENALTIES = os.environ.get("FREETOKEN_SPARSE_PENALTIES", "1") == "1"
+
+
 def _disable_unsafe_cpu_moe_graphs(config: EngineConfig, executor, dtype, tp_cpu_group) -> None:
     safe = torch.tensor([executor.graph_capture_safe(dtype)], dtype=torch.int32)
     if config.tp_info.size > 1:
@@ -1780,7 +1785,7 @@ class Engine:
         drawing from its top_k_max largest logits (spec_sample.sparse_ok); greedy rows need the first one."""
         from freetoken.engine.spec_sample import sparse_ok
 
-        if not self.__dict__.get("_logits_local") or (args is not None and args.penalties):
+        if not self.__dict__.get("_logits_local") or (args is not None and args.penalties and not SPARSE_PENALTIES):
             return False
         return args is None or args.temperatures is None or sparse_ok(args.top_k, args.top_k_max)
 
@@ -1908,6 +1913,12 @@ class Engine:
         if self._candidates_ok(args):
             # FREETOKEN_SPARSE_LOGITS: each row's largest logits only (the first is the argmax), from this rank's shard
             k = 1 if args.temperatures is None else args.top_k_max
+            if args.penalties:
+                # FREETOKEN_SPARSE_PENALTIES: this rank's shard of the penalized rows, so the candidates are the
+                # largest penalized logits (the values _penalize_verify_rows gives the gathered rows)
+                start, width = self.model.lm_head.vocab_range
+                logits = self._penalize_verify_rows(logits.view(-1, m, logits.shape[-1]), batch.input_ids.view(reqs, m),
+                                                    args.penalties, start, width).view(-1, logits.shape[-1])
             vals, ids, amax = self.model.lm_head.candidates(logits, k, real * m)  # spec_sample's topk rows
             tokens = amax.view(reqs, m)
             cands = (vals.view(reqs, m, k)[:real], ids.view(reqs, m, k)[:real], self.model.lm_head.num_embeddings)
@@ -1965,17 +1976,25 @@ class Engine:
         return ForwardOutput(kept, tokens_cpu, done, drafts, kept_n, n_acc_cpu)
 
     @staticmethod
-    def _penalize_verify_rows(rows: torch.Tensor, ids: torch.Tensor, penalties: list) -> torch.Tensor:
+    def _penalize_verify_rows(rows: torch.Tensor, ids: torch.Tensor, penalties: list, start: int = 0,
+                              width: int | None = None) -> torch.Tensor:
         """Presence / frequency penalties on a verify step's rows (Sampler.sample's, one row a request there): row j of
         a request counts its output so far plus the drafts it verifies before j (``ids[r, 1:j + 1]``), so each row
-        holds the distribution a step-by-step decode would have sampled from."""
+        holds the distribution a step-by-step decode would have sampled from. ``start``, ``width``: the rows are
+        that slice of the vocabulary (a rank's shard), penalized with the same values."""
         rows = rows.float().clone()
         m = rows.shape[1]
+        # (row j, draft i) pairs with i < j: row j has seen drafts 0..j-1. One indexed add, no draft id read on the host
+        # (an id used as a Python index waits for the whole forward)
+        pair_rows, pair_drafts = torch.tril_indices(m, m - 1, offset=-1, device=rows.device)
         for r, counts, presence, frequency in penalties:
             c = counts.unsqueeze(0).repeat(m, 1)
-            for j in range(1, m):
-                c[j:, ids[r, j].long()] += 1
-            rows[r] -= frequency * c + presence * (c > 0)
+            if m > 1:
+                seen = ids[r, 1:].long()[pair_drafts]
+                c.index_put_((pair_rows, seen), torch.ones_like(seen, dtype=c.dtype), accumulate=True)
+            if width is not None:
+                c = c[:, start:start + width]
+            rows[r, :, :c.shape[1]] -= frequency * c + presence * (c > 0)
         return rows
 
     @staticmethod

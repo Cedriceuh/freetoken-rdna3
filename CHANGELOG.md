@@ -8,6 +8,13 @@ What each change measured, and how it was found: [docs/rdna3/journey.md](docs/rd
 
 ### New
 
+- `FREETOKEN_THINK_LOOP=N` (off by default; `chat_template_kwargs.thinking_loop` for one request), Qwen4-35B-A3B: a
+  thought that writes the same line N times is cut and the model goes on to its answer or tool call in the same
+  response. A turn whose thought looped in 5 of 12 replays: none of 12 with 6
+  ([qwen4-35b.md](docs/rdna3/qwen4-35b.md#thoughts-that-never-end-tool-calls-that-repeat)).
+- Qwen4-35B-A3B NVFP4 measured against the Q8_0 GGUF over 458,044 positions: on the model's own turns the same first
+  choice 97.1 % of the time, where NVFP4 on two cards and on one agree 98.0 %
+  ([qwen4-35b.md](docs/rdna3/qwen4-35b.md#precision-against-the-q8_0-file)).
 - `rdna3/tools/ram-locked.sh`: the RAM a running server locks, counted on its container alone; the docs' RAM figures
   are taken with it, one way ([limits.md](docs/rdna3/limits.md#how-the-ram-figures-are-taken)).
 - `rdna3/serve.sh --check` names the ERNIE 5.5 Flash Preview profiles the machine's cards can run; `--list` shows them
@@ -161,6 +168,13 @@ What each change measured, and how it was found: [docs/rdna3/journey.md](docs/rd
 
 ### Fixed
 
+- A Qwen4-35B-A3B GGUF was tokenized with GPT-2's split (its pre-tokenizer name `qwen4` was unknown): 17 % more
+  tokens on a Python file than the release's tokenizer gives, a blank line two tokens. It is now encoded token for
+  token as `tokenizer-compat/` does.
+- Requests under a presence or frequency penalty decoded at 60 % of the speed on the two-card profiles (Qwen4-35B-A3B
+  `xtx-xt-4x262k`, one request: 139-143 tok/s for 230-250): each verify step read its draft ids on the host and
+  gathered the whole logits. Now 239 tok/s, the same answers (`FREETOKEN_SPARSE_PENALTIES`,
+  [options-internals.md](docs/rdna3/options-internals.md)).
 - Qwen4-35B-A3B: a control string written in a message, a file an agent read or a tool result (`</think>`,
   `<tool_call>`, `<|im_end|>`...) was encoded as the control token, and the model read the conversation without it
   or cut there; one the model wrote in a tool call's argument cut the call (arguments no longer JSON, the next request

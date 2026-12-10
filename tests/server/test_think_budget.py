@@ -11,7 +11,14 @@ import pytest
 from freetoken.core import SamplingParams
 from freetoken.message import TokenizeMsg, UserReply
 from freetoken.server import generation
-from freetoken.server.generation import THINK_BUDGET_NOTE, GenSpec, ReasoningDelta, generate_events, generate_full
+from freetoken.server.generation import (
+    THINK_BUDGET_NOTE,
+    THINK_LOOP_NOTE,
+    GenSpec,
+    ReasoningDelta,
+    generate_events,
+    generate_full,
+)
 from freetoken.tokenizer.qwen4_chat import segments
 
 
@@ -111,6 +118,37 @@ def test_the_stream_carries_the_note_and_a_reader_gone_aborts_the_second_generat
 
     assert asyncio.run(run()).strip() == ("aabb" + THINK_BUDGET_NOTE).strip()
     assert st.aborted == [1, 2]
+
+
+LINE = "Hmm, I am not finding a clear bug. Let me look at the tests.\n"
+LOOP = [_ack(1, "start\n", 2, prompt=10), *[_ack(1, LINE, 5) for _ in range(6)], _ack(1, "</think>late", 2, finished=True)]
+
+
+def test_a_thought_that_repeats_a_line_is_cut_at_the_limit_and_resumed_with_its_own_note():
+    st = State({1: LOOP, 2: [_ack(2, "answer", 3, prompt=40, finished=True)]})
+    result = asyncio.run(generate_full(1, _spec(thinking_loop=4), st))
+    assert st.aborted == [1]  # cut at the fourth copy of the line, not at the sixth
+    thought = "start\n" + LINE * 4
+    (msg,) = st.sent
+    assert msg.chat_template_kwargs["thought_so_far"] == thought + THINK_LOOP_NOTE
+    assert msg.sampling_params.max_tokens == 100 - 22
+    assert result.reasoning == (thought + THINK_LOOP_NOTE).strip() and result.content == "answer"
+
+
+def test_short_lines_and_a_few_copies_do_not_cut_a_thought():
+    short = [_ack(1, "OK.\n", 1, prompt=10) for _ in range(9)] + [_ack(1, "</think>done", 2, finished=True)]
+    st = State({1: short})
+    assert asyncio.run(generate_full(1, _spec(thinking_loop=4), st)).content == "done" and not st.aborted
+    st = State({1: LOOP})
+    assert asyncio.run(generate_full(1, _spec(thinking_loop=7), st)).content == "late" and not st.aborted
+
+
+def test_a_line_streamed_in_pieces_is_counted_once_it_ends():
+    pieces = [_ack(1, "x\n", 1, prompt=10)]
+    for _ in range(3):
+        pieces += [_ack(1, LINE[:20], 2), _ack(1, LINE[20:], 3)]
+    st = State({1: pieces + [_ack(1, "</think>late", 2, finished=True)], 2: [_ack(2, "answer", 3, finished=True)]})
+    assert asyncio.run(generate_full(1, _spec(thinking_loop=3), st)).content == "answer" and st.aborted == [1]
 
 
 def test_the_prompt_ends_with_the_thought_so_far_closed():

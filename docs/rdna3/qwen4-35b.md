@@ -142,6 +142,20 @@ most):
 
   A cut thought often goes on in the next turn: with 4,096 two sub-agents took 53 thoughts each, restarting the same
   analysis after a tool call. The budget bounds what one response can waste, not how long an agent works.
+
+  `presence_penalty` 1.0 is no cure. Four such turns sent again 12 times each, six at once, at 0.6, without and with
+  it (median thinking tokens; replays that reached the limit): 25,079 -> 5,637 (3 -> 0); 17,950 -> 14,816 (the thought
+  looping on one line in 5 -> 3 replays); 25,601 -> 16,121 (3 -> 0); and one turn it makes worse, 87 -> 8,722
+  (0 -> 1). It costs no speed (239 tok/s on one request, 80 each on six). `frequency_penalty` 0.5 shortens the
+  thoughts and breaks their sentences: not usable.
+
+  Some of these thoughts are a literal loop, one line written again 21 to 146 times.
+  `FREETOKEN_THINK_LOOP=N` ([options.md](options.md#sampling)) cuts a thought at the N-th copy of a line: the looping
+  turn above with 6, 12 replays: none loops, all 12 end with a tool call, 3 were cut (one on a line of a list it was
+  going through, not a loop: thoughts that do not loop repeat a line up to 7 times, so 10 is the safer value). It does
+  not shorten the thoughts that wander without repeating (15,458 tokens in the median). The whole review three times
+  with 10: two ended (1,259 s and 1,109 s), one was in its third round at 1,500 s; 2 of 508 responses were cut, both
+  went on to a tool call, and 5 reached the token limit, none of them on a repeated line. Off by default.
 - **The same tool call again and again.** A sub-agent that had closed every thought empty since its first turn (35 of
   40 replays of that first turn do) sent the same `grep` 681 times, one a response, each answered "No matches found".
   Sampling does not break it: a request taken deep in the loop gives the same call 20 times out of 20 at temperature
@@ -206,6 +220,11 @@ With `xtx-xt-4x262k` the XTX keeps about 7 GiB free for a desktop.
   does, so a `</think>` or an `<|im_end|>` in a file an agent reads stays text, and reads an answer's control tokens
   by their ids, so an argument that names them comes back whole
   ([`FREETOKEN_QWEN4_SEGMENTS`](options-internals.md#qwen4-35b-a3b-specifics)).
+- **The GGUF files' pre-tokenizer.** The GGUF conversions name their pre-tokenizer `qwen4`. It is read as the
+  release's: its split pattern, whole-word merges ignored. (Unknown names fall back to GPT-2's split, under which a
+  file encoded 17 % more tokens than the release's tokenizer does: 3,221 instead of 2,754 for 12,000 characters of
+  Python, a blank line two tokens instead of one.) Checked token for token against `tokenizer-compat/`
+  (`tests/models/test_gguf_qwen4_tokenizer.py`).
 - **Architecture name.** `Qwen4MoeForConditionalGeneration` is registered on the Qwen3.8-Flash-Next model class.
 - **Residual streams of 2,048.** The combine of the four streams done inside the host-memory all-reduce
   (`FREETOKEN_HOST_AR_HC_COMBINE`) accepted widths above 2,048 only; it now takes this model's. With it on and off the
@@ -230,8 +249,31 @@ per-layer loop, ~22 ms against ~12 ms), so it only wins where the text is very p
 Its card reports 4.3-5.8 tokens a step on math and code benchmarks with thinking on; whether the gap comes from the
 text or from the experimental change was not settled, and its answers were not the same text as the two other rows'.
 
+## Precision against the Q8_0 file
+
+The reference is the Q8_0 GGUF (`unsloth/Qwen4-35B-A3B-GGUF`, served on both cards with
+[`FREETOKEN_GGUF_DENSE_BF16`](options.md)). Both read the same 458,044 tokens (eleven files of this repository as raw text, six requests of agent sessions of
+12k to 118k tokens) and each position's 40 most likely next tokens are compared (`FREETOKEN_DUMP_PROMPT_TOPK`). The
+floor is the NVFP4 checkpoint against itself, on two cards and on one: the same weights, sums in another order.
+
+| Positions | | NVFP4 vs Q8_0: same first choice | KL | floor: same first choice | KL |
+|---|---:|---:|---:|---:|---:|
+| the model's own turns (thoughts, answers, tool calls) | 101,202 | 97.1 % | 0.013 | 98.0 % | 0.006 |
+| ... where the first choice is given 0.9 or more | 74,282 | 99.99 % | | 100.00 % | |
+| files as raw text | 35,007 | 92.7 % | 0.034 | 94.8 % | 0.016 |
+| user messages | 3,019 | 86.8 % | 0.102 | 91.9 % | 0.064 |
+| tool results | 259,281 | 80.2 % | 0.533 | 83.1 % | 0.429 |
+| system prompt (the tool definitions) | 59,535 | 67.7 % | 0.454 | 71.5 % | 0.353 |
+
+On what the model writes, NVFP4 picks Q8_0's token 97.1 % of the time where two runs of NVFP4 itself agree 98.0 %,
+and the distance to Q8_0 is about twice the floor everywhere. The low figures are positions the model only reads, and
+they are low in the floor too: the text of the tool definitions is 10 to 25 times more sensitive to rounding than
+Python or prose at equal confidence, with Q8_0 as with NVFP4 (the same block read under a 0.55 and a 0.50 split of the
+two cards: KL 0.334 with NVFP4, 0.339 with Q8_0; Python 0.009 and 0.011). Why that text is so sensitive was not
+found; the turns the model writes after it are not.
+
 ## Not measured
 
-- Its answers against the FP8 reference (precision), and any agentic benchmark.
+- Any agentic benchmark.
 - The quality of answers under a thinking budget: a problem that needs a longer thought is answered from a cut one.
 - The quality of its answers past 262,144 tokens beyond the retrieval of planted values.

@@ -3280,7 +3280,49 @@ two or three with several sub-agents on six conversations at once, not seen with
   string on 400 random conversations, and the published example gives the published ids); whether this is what the
   reported sessions hit depends on their text, which was not looked at.
 
-## 56. Still open
+## 56. Qwen4-35B-A3B: penalties, thoughts in a loop, the GGUF's tokenizer, NVFP4 against Q8_0 (2026-12-10)
+
+- **Presence penalty against the endless thoughts: no.** Four turns that had thought to the token limit, 12 replays
+  each, six at once, T 0.6, without and with `presence_penalty` 1.0 (median thinking tokens, replays at the limit):
+  25,079 -> 5,637 (3 -> 0), 17,950 -> 14,816 (literal loops 5 -> 3), 25,601 -> 16,121 (3 -> 0), 87 -> 8,722 (0 -> 1).
+  0.5 on the first: 17,597, 3 at the limit. `frequency_penalty` 0.5: short thoughts, broken sentences.
+- **Found on the way: a penalty cost 40 % of the decode speed.** 139-143 tok/s for 230-250 on one request, 59-62 for 82
+  on six. Two causes in a verify step: penalties sent it off the candidates path (`FREETOKEN_SPARSE_LOGITS`) to a
+  gather of the whole rows, and the rows' counts indexed by draft ids read one at a time, each a wait for the forward.
+  The counts are now one indexed add, and each rank penalizes its shard before its candidates
+  (`FREETOKEN_SPARSE_PENALTIES`): 239 and 80 tok/s; the indexed add alone 218-232 and 74-75. Six greedy prompts under
+  the penalty: the same texts on the image and on each step of the change.
+- **A thought in a literal loop** writes one line 21-146 times (5 of 12 replays of one turn); the others repeat a line
+  at most 7 times. `FREETOKEN_THINK_LOOP` cuts at the N-th copy and resumes like the thinking budget: with 6, 12 of 12
+  end with a tool call, 3 cut, one of them on a list's line. Three whole reviews (orchestrator and sub-agents, 1,500 s
+  each, the harness guard on) with 10: two end (1,259 s, 1,109 s), one is in its third round at the time limit; 2 of
+  508 responses cut, both followed by a tool call; 5 at the token limit, their most repeated line written 7 times at
+  most. The long thoughts of a real session wander, they seldom loop. Off by default.
+- **The Q8_0 GGUF was tokenized wrong.** Its `tokenizer.ggml.pre` is `qwen4`, a name the loader did not know: GPT-2's
+  split and merges applied inside whole words. 12,000 characters of Python: 3,221 tokens for 2,754; a 12,404-token
+  agent request: 13,505. Seen when the two checkpoints' dumps could not be aligned. With the release's pattern and
+  `ignore_merges`: the same ids as `tokenizer-compat/`.
+- **NVFP4 against Q8_0**, teacher-forced over 458,044 positions (`FREETOKEN_DUMP_PROMPT_TOPK`), each position's top
+  40: same first choice 83.3 %, KL 0.367 overall, which says little: NVFP4 on two cards against NVFP4 on one (the
+  floor) agrees no better on the same positions. By the role of the text: the model's own turns 97.1 % (KL 0.013) for
+  a floor of 98.0 % (0.006); raw files 92.7 % for 94.8 %; tool results 80.2 % for 83.1 %; the system prompt 67.7 %
+  for 71.5 %. The untuned prefill kernels give the tuned ones' dump bit for bit, and two starts of one profile the
+  same dump.
+- **Where the floor comes from.** Sent alone as raw text, the tool definitions give KL 0.33 between two cards and one,
+  Python and this README 0.01; with or without the control tokens, the `system` line or the effort line. The same
+  between a 0.55 and a 0.50 split of the two cards, with NVFP4 (0.334) as with Q8_0 (0.339). The residual streams of
+  two cards and one differ by 1.2-1.3 % after the first layer on all three texts (bf16 sums in another order) and
+  by 12-14 % after the last on Python and the README, 33 % on the tool definitions, apart from about layer 17. Why
+  that text: not found.
+- A test server of this session took an amdgpu page fault on the 7900 XTX 21 minutes after its start (one request
+  decoding at 107k tokens; GPU reset, the desktop session lost); both ranks raised and the server exited within 20 s.
+  Not out of memory (the card had ~4.6 GiB free in steady state); not seen again in the servers after it.
+
+## 57. Still open
+
+- Qwen4-35B-A3B: the text of an agent's tool definitions and tool results is 10 to 25 times more sensitive to rounding
+  than Python or prose at equal confidence, with Q8_0 as with NVFP4 (section 56); what in the model or the engine
+  makes it so is not known.
 
 - In NVFP4 the model needs ~63 GiB of RAM for its experts alone (the engine keeps every expert in RAM). The EXL3 3.05
   bpw checkpoint needs 42.6 GiB and serves under a 56 GiB container limit with `serve.sh --low-ram` (section 50), but
