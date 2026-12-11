@@ -156,3 +156,12 @@ def test_the_prompt_ends_with_the_thought_so_far_closed():
     assert text.endswith("<|im_start|>assistant\n<think>so far</think>")
     off = "".join(s for s, _ in segments([{"role": "user", "content": "hi"}], enable_thinking=False, thought_so_far="x"))
     assert off.endswith("<|im_start|>assistant\n<think></think>")
+
+
+def test_the_cut_line_reaches_the_server_log():
+    """A thought's cut is logged at INFO: the module's logger must be one the server's log shows at that level."""
+    import logging
+
+    from freetoken.server import generation
+
+    assert generation.logger.handlers and generation.logger.isEnabledFor(logging.INFO)

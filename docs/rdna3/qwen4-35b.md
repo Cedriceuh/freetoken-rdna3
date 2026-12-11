@@ -25,7 +25,9 @@ rdna3/serve.sh xtx --model ~/models/Qwen4-35B-A3B-NVFP4                 # one ca
 
 The API reports the model as `qwen4-35b-a3b` (`--served-name` changes it). Tool calls and thinking use the parsers of
 Qwen3.8-Flash-Next (`qwen3_coder`, `qwen3`), picked automatically; `reasoning_effort` (`low`, `high`, `xhigh`) and
-`chat_template_kwargs: {"enable_thinking": false}` work as the checkpoint's chat template defines them.
+`chat_template_kwargs: {"enable_thinking": false}` work as the checkpoint's chat template defines them. A request
+whose `chat_template_kwargs` already names a thinking setting (`enable_thinking`, as some clients always send) is
+rendered with those alone: its effort then goes inside them, `"reasoning_effort": "low"` beside `enable_thinking`.
 
 ## Contexts and conversations at once
 
@@ -156,6 +158,22 @@ most):
   not shorten the thoughts that wander without repeating (15,458 tokens in the median). The whole review three times
   with 10: two ended (1,259 s and 1,109 s), one was in its third round at 1,500 s; 2 of 508 responses were cut, both
   went on to a tool call, and 5 reached the token limit, none of them on a repeated line. Off by default.
+
+  What the long thoughts are: the work itself. Asked to find bugs in code it has already read, the model reviews it
+  inside the thought, one function after the other (91-100 % of the lines unique), then calls its tools. A thought is
+  short (under ~2,000 tokens) or long (over ~10,000) with little in between, so count the long ones, not a median.
+  Long in 77 of 114 replays of the four turns above; the Q8_0 GGUF: 37 of 60; `reasoning_effort` `low`: 31 of 48;
+  temperature 1.0 on the whole review: 22 responses of 342 at 8,000 tokens or more against 43 of 509 at 0.6. None of
+  these is a cure.
+
+  What the response limit does to them: the four turns sent 12 times each with 65,536 tokens a response instead of
+  32,768. Nine of the 48 thoughts pass 32,768; six of them end by themselves, at 33,186 to 43,487 tokens, with their
+  tool calls, and three fill the 65,536. The whole
+  review twice with 65,536: both ended (in ~1,200 s and ~1,490 s); of 355 responses five pass 32,768, four of them
+  end by themselves (32,817 to 52,543 tokens) and one fills the 65,536. Twice with 32,768 on the same build: both
+  ended too (~1,260 s and ~950 s), two of 296 responses lost to the limit. So a client that lets a response run to
+  65,536 tokens (OpenCode: the model's `limit.output`) loses fewer thoughts to the limit, and the review is no
+  shorter for it.
 - **The same tool call again and again.** A sub-agent that had closed every thought empty since its first turn (35 of
   40 replays of that first turn do) sent the same `grep` 681 times, one a response, each answered "No matches found".
   Sampling does not break it: a request taken deep in the loop gives the same call 20 times out of 20 at temperature
@@ -269,8 +287,15 @@ On what the model writes, NVFP4 picks Q8_0's token 97.1 % of the time where two 
 and the distance to Q8_0 is about twice the floor everywhere. The low figures are positions the model only reads, and
 they are low in the floor too: the text of the tool definitions is 10 to 25 times more sensitive to rounding than
 Python or prose at equal confidence, with Q8_0 as with NVFP4 (the same block read under a 0.55 and a 0.50 split of the
-two cards: KL 0.334 with NVFP4, 0.339 with Q8_0; Python 0.009 and 0.011). Why that text is so sensitive was not
-found; the turns the model writes after it are not.
+two cards: KL 0.334 with NVFP4, 0.339 with Q8_0; Python 0.009 and 0.011).
+
+What amplifies the rounding is the routing of the experts. The router is nearly flat over its first choices and its
+bf16 logits are coarse: the eighth and the ninth expert are exactly tied at 28-55 % of a layer's positions, so a 2 %
+difference in a layer's input sends a third of the positions to another set of eight experts, and the difference
+grows from layer to layer. A one-card server made to route like the two-card one agrees with it on the first choice
+at 95.3 % of the tool definitions' positions (KL 0.018) instead of 58.5 % (0.90), and at 98-99 % of Python, prose and
+a tool result (KL 0.004-0.005 instead of 0.025-0.031). It is the model's router, not a kernel: nothing to switch.
+The turns the model writes after such text are not sensitive in this way (the first row of the table).
 
 ## Not measured
 

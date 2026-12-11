@@ -52,6 +52,10 @@ def _plan(B, V, device):
     return G, CHUNK
 
 
+# rows a launch takes: G is 1 at this size, and 2^22 blocks of 8 warps stay under 2^32 threads
+_MAX_ROWS = 1 << 22
+
+
 def _next_pow2(x):
     return 1 << (x - 1).bit_length()
 
@@ -138,6 +142,13 @@ def softmax(logits, temperature=None, enable_pdl=None):
     B, V = logits.shape
     if B == 0:
         return logits.clone()
+    if B > _MAX_ROWS:
+        # a launch of more than 2^32 threads is refused (HIP: invalid argument); rows are independent
+        t = temperature
+        return torch.cat([
+            softmax(logits[i:i + _MAX_ROWS], t[i:i + _MAX_ROWS] if isinstance(t, torch.Tensor) else t, enable_pdl)
+            for i in range(0, B, _MAX_ROWS)
+        ])
     probs = torch.empty_like(logits)
     G, CHUNK = _plan(B, V, logits.device)
     if temperature is None:

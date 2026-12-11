@@ -74,3 +74,15 @@ def test_sampling_softmax_fallback_with_masked_logits(mask):
     expected = torch.softmax(logits / temperature[:, None], dim=-1)
 
     torch.testing.assert_close(softmax(logits, temperature), expected, rtol=1e-5, atol=1e-7)
+
+
+def test_sampling_softmax_slices_a_batch_over_its_row_limit(monkeypatch):
+    from freetoken.kernel.triton import sampling
+
+    torch.manual_seed(0)
+    logits = torch.randn((11, 4096), device="cuda") * 3
+    temperature = torch.rand(11, device="cuda") + 0.5
+    whole, whole_scalar = sampling.softmax(logits, temperature), sampling.softmax(logits, 0.7)
+    monkeypatch.setattr(sampling, "_MAX_ROWS", 4)  # 11 rows: slices of 4, 4 and 3
+    assert sampling.softmax(logits, temperature).equal(whole)
+    assert sampling.softmax(logits, 0.7).equal(whole_scalar)

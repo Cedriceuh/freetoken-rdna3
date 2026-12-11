@@ -12,6 +12,11 @@ What each change measured, and how it was found: [docs/rdna3/journey.md](docs/rd
   thought that writes the same line N times is cut and the model goes on to its answer or tool call in the same
   response. A turn whose thought looped in 5 of 12 replays: none of 12 with 6
   ([qwen4-35b.md](docs/rdna3/qwen4-35b.md#thoughts-that-never-end-tool-calls-that-repeat)).
+- Qwen4-35B-A3B's long thoughts looked into: the review itself written inside the thought, not a loop, and the same
+  with the Q8_0 GGUF, `reasoning_effort` `low` or temperature 1.0. A client that lets a response run to 65,536 tokens
+  instead of 32,768 loses fewer of them (six of nine thoughts that pass 32,768 end by themselves); a whole review is
+  no shorter for it
+  ([qwen4-35b.md](docs/rdna3/qwen4-35b.md#thoughts-that-never-end-tool-calls-that-repeat)).
 - Qwen4-35B-A3B NVFP4 measured against the Q8_0 GGUF over 458,044 positions: on the model's own turns the same first
   choice 97.1 % of the time, where NVFP4 on two cards and on one agree 98.0 %
   ([qwen4-35b.md](docs/rdna3/qwen4-35b.md#precision-against-the-q8_0-file)).
@@ -168,6 +173,10 @@ What each change measured, and how it was found: [docs/rdna3/journey.md](docs/rd
 
 ### Fixed
 
+- The fp32 sampler's `softmax` on more than 2^22 rows was refused by HIP when its first call was that large (`invalid
+  argument`; `tests/spec/test_rejection.py` on the 7900 XT). Such a batch now runs in slices of 2^22 rows.
+- The server's line for a thought cut by `FREETOKEN_THINK_BUDGET` or `FREETOKEN_THINK_LOOP` (`Thinking budget: request
+  N cut after M thinking tokens`) never reached the log.
 - A Qwen4-35B-A3B GGUF was tokenized with GPT-2's split (its pre-tokenizer name `qwen4` was unknown): 17 % more
   tokens on a Python file than the release's tokenizer gives, a blank line two tokens. It is now encoded token for
   token as `tokenizer-compat/` does.

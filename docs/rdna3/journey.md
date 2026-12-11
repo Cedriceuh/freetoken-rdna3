@@ -3312,17 +3312,61 @@ two or three with several sub-agents on six conversations at once, not seen with
   Python and this README 0.01; with or without the control tokens, the `system` line or the effort line. The same
   between a 0.55 and a 0.50 split of the two cards, with NVFP4 (0.334) as with Q8_0 (0.339). The residual streams of
   two cards and one differ by 1.2-1.3 % after the first layer on all three texts (bf16 sums in another order) and
-  by 12-14 % after the last on Python and the README, 33 % on the tool definitions, apart from about layer 17. Why
-  that text: not found.
+  by 12-14 % after the last on Python and the README, 33 % on the tool definitions, apart from about layer 17.
+- **What amplifies it: the experts' routing.** A debug hook saved every layer's router logits and a projection of its
+  MoE input on five raw texts (823-2,382 tokens), on two cards and on one; a third server on one card then routed
+  with the two-card run's logits. Two cards against one: the first 1,430 tokens of the tool definitions agree on the
+  first choice 58.5 % of the time (KL 0.90), their next 824 tokens 88.5 % (0.15), a tool result, Python and the
+  README 95-97 % (0.025-0.031). With the routing imposed: 95.3 % (0.018), 97.7 % (0.008), 98-99 % (0.004-0.005);
+  routed with its own saved logits, the one-card server gives its own dump bit for bit. At the first layer the MoE
+  inputs differ by 2 % and 34-39 % of the positions already choose another set of eight experts; without the imposed
+  routing the tool definitions end with 2-3 experts of 8 changed at 95 % of the positions and inputs 35-45 % apart
+  (Python: 54-58 %, 18 %), with it the inputs stay 1.4-4.2 % apart through the 40 layers. The router is flat (the
+  eighth expert weighs 8-11 % of the eight) and its bf16 logits, around -3.8, move by steps of 1/64 to 1/32: the
+  eighth and the ninth are exactly tied at 28-55 % of a layer's positions, within one step at 62-92 %. Not the sum
+  over the two cards: a rank's partial output is 0.62-0.77 of the sum's norm. The eight chosen on fp32 logits instead
+  (a prefill-only trial, the weights unchanged): 10-14 % of the first layer's positions differ instead of 34-39 %, but
+  the end moves little (the tool definitions 62.3 %, KL 0.81; the others 10-35 % lower KL), and the same cards with
+  and without it are as far apart as two cards and one. Not built. Why the tool definitions more than the rest is
+  still a guess: text the chat training never asked the model to predict (the system prompt, the tool schemas, tool
+  results and user turns are the low rows of the table above; a tool result sent raw behaves like Python).
+- **Three more things that do not shorten the long thoughts.** The experts chosen on fp32 logits (a trial patch, decode
+  included): the 12 replays of the first turn above think 28,159 tokens in the median, 4 at the limit, against 14,557
+  and 2 on the same build without it the same evening (25,079 and 3 the day before: the spread of 12 replays is that
+  wide). Temperature 1.0 for the whole server, on the agent stack itself (an orchestrator and its workers reviewing a
+  repository, a guard against repeated tool calls on): 22 of 342 responses think 8,000 tokens or more and 1 reaches
+  the limit, against 43 of 509 and 5 at 0.6; two runs against three, too few to call it a gain. And the closing tag
+  kept at the probability the model gives it at temperature 1 while everything else stays at 0.6 (a trial): 16,342
+  and 3 of 12. Counted on that server: `</think>` is among a row's 20 candidates on 13 % of the verify rows, and above
+  5 % on 14 rows of 322,000. None of the three is in the tree. Nor is it the NVFP4 quantization: the Q8_0 GGUF on the
+  same four turns, 12 replays each, thinks 8,000 tokens or more in 37 replays of 60 (5 at the limit), NVFP4 in 77 of
+  114 (the first turn 11 of 24 against 52 of 78, the fourth 7 of 12 against 3 of 12). The lengths fall in two groups,
+  under ~2,000 tokens or over ~10,000, so a median of 12 replays says little: count the long ones. Nor does the
+  template's `reasoning_effort` `low` shorten them: 31 long replays of 48 on the same four turns, 9 at the limit (sent
+  inside `chat_template_kwargs`: beside an `enable_thinking` there, a top-level `reasoning_effort` is not read). What
+  such a thought holds, read on 17 of them: not a loop but the work itself. Asked to find bugs in code it has already
+  read, the model reviews it inside the thought, one function after the other (up to 100 numbered sections, 91-100 % of
+  the lines unique, some functions visited again), then calls its tools: 11 of the 17 did, the others reached the
+  client's 32,768-token limit first and were lost. The short ones stop at "let me look at the rest of" and call a tool.
+  With 65,536 tokens a response on the four turns, 12 replays each: 9 of 48 thoughts pass 32,768, 6 of them end by
+  themselves (33,186-43,487 tokens, tool calls after), 3 fill the 65,536. The whole
+  review twice with that limit: both ended, 5 of 355 responses pass 32,768 and 4 of them end by themselves; twice at
+  32,768 on the same build: both ended as well, 2 of 296 responses lost, and no slower.
+- **`softmax` on more than 2^22 rows** (the fp32 sampler's kernel; `tests/spec/test_rejection.py` draws 18 M rows) was
+  refused by HIP on the 7900 XT when its first call was that large (`invalid argument`: a launch of more than 2^32
+  threads). It now runs such a batch in slices of 2^22 rows; serving never came near it. Also: the server's line for a
+  thought cut by the budget or the loop cut was written to a logger without a handler and never reached the log.
 - A test server of this session took an amdgpu page fault on the 7900 XTX 21 minutes after its start (one request
   decoding at 107k tokens; GPU reset, the desktop session lost); both ranks raised and the server exited within 20 s.
   Not out of memory (the card had ~4.6 GiB free in steady state); not seen again in the servers after it.
 
 ## 57. Still open
 
-- Qwen4-35B-A3B: the text of an agent's tool definitions and tool results is 10 to 25 times more sensitive to rounding
-  than Python or prose at equal confidence, with Q8_0 as with NVFP4 (section 56); what in the model or the engine
-  makes it so is not known.
+- Qwen4-35B-A3B: two numerically different runs route 30-40 % of a layer's positions to another set of experts
+  (section 56: a flat router, bf16 logits tied between the eighth and the ninth expert), which is where the floor of
+  its precision comparisons comes from. Whether choosing the experts on fp32 logits, or any other way of routing more
+  alike from run to run, changes what an agent does was not measured (it needs an agentic benchmark); it does not
+  shorten the long thoughts (section 56).
 
 - In NVFP4 the model needs ~63 GiB of RAM for its experts alone (the engine keeps every expert in RAM). The EXL3 3.05
   bpw checkpoint needs 42.6 GiB and serves under a 56 GiB container limit with `serve.sh --low-ram` (section 50), but
@@ -3344,8 +3388,9 @@ two or three with several sub-agents on six conversations at once, not seen with
   starts, section 36) and one on 2026-10-22 (EXL3, the XTX, the first request, 1 in ~20 starts, section 38): cause not
   found; two hypotheses ruled out in section 38. Not seen in ~80 starts on 2026-10-25 and 26 (section 39's build, both
   checkpoints), 31 of them in a row with the launcher's pools (19 EXL3, 12 NVFP4), a 7.5k-token first request and ROCm's
-  debug agent loaded to name the faulting kernel (`HSA_TOOLS_LIB=librocm-debug-agent.so.2`, in the image; it costs ~0.2
-  µs a kernel, so only for such a hunt). One more on 2026-10-27 (EXL3, the XTX, the end of a start, 1 in ~70, section
+  debug agent asked for to name the faulting kernel (`HSA_TOOLS_LIB=librocm-debug-agent.so.2`, in the image; it costs
+  ~0.2 µs a kernel, so only for such a hunt; on the current image the variable alone does not load it, see the end of
+  this item). One more on 2026-10-27 (EXL3, the XTX, the end of a start, 1 in ~70, section
   41), then 45 clean starts in a row, 60 more on 2026-10-28 (EXL3 and NVFP4 in turn, a ~3k-token first request), and
   none in the other starts of both nights. One on 2026-10-29 while serving, not at a start (EXL3 3.05 bpw, `xtx-xt`, the
   XT, a write: a 1k-token agent turn on 207k cached tokens in the depth sweep's first pass, after 16k-token chunks); the
@@ -3358,7 +3403,16 @@ two or three with several sub-agents on six conversations at once, not seen with
   without RCCL (section 50): the fault does not need RCCL; the 19 starts of that mode after it were clean. The host
   all-reduce's shared region is mapped without any page touched by the host, so GPU kernels write each page first, at a
   start's first requests; GPU kernels writing 2.9 M never-touched pages of freshly registered host memory, alone on the
-  idle XT, did not fault (nor with the pages written by the host first).
+  idle XT, did not fault (nor with the pages written by the host first). The debug agent on the current image: with
+  `HSA_TOOLS_LIB` alone no server process maps it (`import torch` starts the HSA runtime without its tools); it loads
+  when `hsa_init()` is called before that import (a `.pth` line in the container doing so through `ctypes`), and then
+  every process of the server maps it. With it, 150 starts in a row of `xtx-xt-4x262k` with six conversations (NVFP4;
+  each a cold 28k-token read, then six requests decoding) were clean. In the next series, one fault while a server was
+  shutting down, after its last request: both cards in the same second, a read by the CPC in the kernel's own address
+  space (`vmid:0 pasid:0`, permission fault 0x3, pages `0x7fff008b6000` and `0x7fff008b7000`), no reset, the next start
+  normal; one stop in about 185 that night. Not a process's address space, so the debug agent names nothing; it
+  suggests the driver's side of a queue's removal (kernel 7.0) rather than a kernel of the engine. Not reproduced on
+  purpose.
 - A one-card `--no-mtp` server decoding ~30 % below its speed for its first minutes, then at it: 2 of the 7 such
   servers of the last two release measures (sections 43 and 49), the next start each time normal from its first
   answer; not explained.
@@ -3484,9 +3538,9 @@ two or three with several sub-agents on six conversations at once, not seen with
   answers, speed and test results as 2.14; not adopted while no build for ROCm 10.1 exists. With it the cache plan would
   need a `--memory-ratio` 0.007 higher for the same slots (the RCCL communicator then exists before the plan's
   baseline).
-- `tests/moe/test_cpu_moe.py` run alone fails one of its graph tests each time (`hipErrorStreamCaptureInvalidated` at
-  the capture of the CPU executor's probe, upstream's kernel IO; 13 runs of 13 on both cards, section 50); the whole
-  suite on a card usually passes it. Not looked into.
+- `tests/moe/test_cpu_moe.py` run alone failed one of its graph tests each time on section 50's image
+  (`hipErrorStreamCaptureInvalidated` at the capture of the CPU executor's probe, 13 runs of 13 on both cards). On the
+  current image it passes alone (3 runs on the XT, 1 on the XTX); what changed between the two was not looked for.
 - More than two GPUs, other RDNA3 cards, RDNA4 and NVIDIA are untested.
 - Image input (`serve.sh --vision`) is measured on `xtx-xt`, `xtx` and `xt` only. The derived profiles (`xtx-xtx`,
   `xt-xt`, `gre`) are untested with it, as they are without it.

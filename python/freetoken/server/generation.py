@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 import os
 import time
 from collections.abc import AsyncIterator
@@ -29,6 +28,7 @@ from freetoken.message import TokenizeMsg
 from freetoken.mm.media import collect_image_refs, fetch_image_bytes, image_reject_reason
 from freetoken.tokenizer.tokenize import resolve_thinking_mode
 from freetoken.tokenizer.inline_system import InlineSystemError
+from freetoken.utils import init_logger
 
 try:
     # Chat templates render through jinja2 (a transformers dependency): a TemplateError means
@@ -49,9 +49,9 @@ from .reasoning_parser import (
 )
 
 
-#: ``UserReply.error_code`` of the replies that end in-flight requests after a backend worker death.
-logger = logging.getLogger(__name__)
+logger = init_logger(__name__, "FrontendAPI")
 
+#: ``UserReply.error_code`` of the replies that end in-flight requests after a backend worker death.
 BACKEND_FAILED = "backend_failed"
 
 
