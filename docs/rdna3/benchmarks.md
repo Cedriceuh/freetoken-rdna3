@@ -132,6 +132,29 @@ bpw against 0.55-0.65 s with NVFP4: such a turn copies the routed experts the ca
 ([how-it-works.md](how-it-works.md#short-chunks-agent-turns)), and a 3.05 bpw expert weighs 1.86 MB against 2.76 MB (not
 measured apart).
 
+## One card with the full 262,144 tokens (`--ctx 262144`)
+
+The one-card profiles start with 131,072 tokens of context because a longer context's K/V takes VRAM from the expert
+cache, which slows decode down; it is not a limit. `rdna3/serve.sh xtx --model DIR --ctx 262144` (or `xt`) serves
+the full 262,144 tokens with each of the three checkpoints. One server per row, MTP head on, one pass of the depth
+sweep to 260k once the kernels are compiled; RAM locked is the profile's, the K/V being in VRAM:
+
+| Checkpoint, profile | TG, 9k to 260k | TG at the default context, 9k to 124k | PP of a new block | Agent turn | VRAM peak |
+|---|---:|---:|---:|---:|---:|
+| Qwen4-35B-A3B NVFP4, `xtx` | 145-170 tok/s | 156-179 tok/s | 4490-5360 tok/s | 0.28-0.33 s | 21.8 of 24.0 GiB |
+| Qwen4-35B-A3B NVFP4, `xt` | 125-144 tok/s | 138-157 tok/s | 4070-4870 tok/s | 0.34-0.40 s | 17.8 of 20.0 GiB |
+| Qwen3.8-Flash-Next NVFP4, `xtx` | 34-43 tok/s | 46-55 tok/s | 2320-2900 tok/s | 1.29-1.68 s | 22.0 of 24.0 GiB |
+| Qwen3.8-Flash-Next NVFP4, `xt` | 27-31 tok/s | 37-43 tok/s | 2170-2660 tok/s | 1.38-1.52 s | 18.2 of 20.0 GiB |
+| Qwen3.8-Flash-Next EXL3 3.05 bpw, `xtx` | 56-61 tok/s | 68-75 tok/s | 2240-2600 tok/s | 0.93-1.06 s | 21.3 of 24.0 GiB |
+| Qwen3.8-Flash-Next EXL3 3.05 bpw, `xt` | 42-45 tok/s | 54-60 tok/s | 2150-2400 tok/s | 1.02-1.15 s | 17.6 of 20.0 GiB |
+
+- The full context costs Qwen4-35B-A3B 5-9 % of its decode speed and Qwen3.8-Flash-Next 18-27 %; reading a prompt
+  keeps its speed. No error in the servers' logs.
+- The RAM tier keeps the size the profile gives it (`FREETOKEN_HOST_KV_TOKENS=131072`).
+- One start out of nine (EXL3 on `xtx`, the first with this context) stopped answering at its first agent turn,
+  one thread of the server busy and nothing in its log; the same command then ran three times without it, once with
+  an empty kernel cache. Not explained.
+
 ## Agent turns on real code (`xtx-xt`)
 
 Conversations built from this repository's own source and docs (77-113k tokens), then 8 turns each: a ~2k-token tool

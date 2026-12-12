@@ -15,7 +15,7 @@ A start that takes twice as long with nothing new to compile: look for `host-map
 in the log and at the driver's `evicted_ms` ([below](#long-pauses-in-the-middle-of-a-run)). The host was short of free
 memory, the kernel compacted during the load and the driver stopped the GPU queues meanwhile; the two host settings
 below and `FREETOKEN_MLOCK_EARLY` (on by default) keep it to seconds. The expert files are read from the disk at each
-start, by each rank (Qwen3.8-Flash-Next NVFP4: 2 x 63 GB, 46-55 s on the reference machine's PCIe 3 drive, whose
+start, by each rank (Qwen3.8-Flash-Next NVFP4: 2 x 63 GiB, 46-55 s on the reference machine's PCIe 3 drive, whose
 ceiling measured with `dd` is 3.0-3.3 GB/s); the log line `expert banks: ... page-locked for the GPU in` gives the
 time the driver took to map them.
 
@@ -75,7 +75,7 @@ warning, report the machine: kernel version, cards, the lines from the log.
   sampled during the first long prompt shows how close the peak comes; the card driving the display also holds the
   desktop's buffers. On `xtx-xt`, `--memory-ratio` 0.80 -> 0.78 lowered the 7900 XTX's peak by 350 MiB.
 - The container needs `--ulimit memlock=-1` (pinned RAM for the experts and the RAM tier) and enough RAM under its
-  `--memory` limit (the profile's `MEMORY`: 110g, 104g with the K/V in RAM); an OOM kill shows as exit code 137.
+  `--memory` limit (the profile's `MEMORY`: 110g, 104g with the K/V in RAM, 115g for ERNIE's two and three 262k conversations); an OOM kill shows as exit code 137.
 
 ## Long pauses in the middle of a run
 
@@ -153,7 +153,7 @@ when it stops.
 ## The server stops answering and one card's VRAM empties
 
 The host ran out of RAM and the kernel's OOM killer stopped one rank: `journalctl -k | grep -i "killed process"` names a
-`python3`. The engine locks its experts and its K/V pool in RAM (~95 GiB for the two ranks with NVFP4 and a pool of
+`python3`. The engine locks its experts and its K/V pool in RAM (~97 GiB for the two ranks with NVFP4 and a pool of
 787,500 tokens), so the desktop and every other program share what is left. `serve.sh` starts the container with
 `--oom-score-adj -999` (not with rootless Docker, which cannot lower it): the kernel kills other processes first, and
 the engine only when nothing else is left (the container's own `--memory` limit, for instance). When a rank dies, the

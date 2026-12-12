@@ -46,7 +46,7 @@ a smaller size ([qwen4-35b.md](qwen4-35b.md)), ERNIE 5.5 Flash Preview its own (
 | PLE | per-layer n-gram embeddings: big lookup tables (51 GB; 33 GB in EXL3 3.05 bpw) read from disk |
 | NVFP4 | 4-bit floating-point weights with shared scales, the experts' format in the RadixArk checkpoint |
 | EXL3 | exllamav3's trellis format (3.05 bits per weight here), read by this build for the EXL3 checkpoint ([how-it-works.md](how-it-works.md#exl3-checkpoints)) |
-| MTP | multi-token prediction, the model's speculative-decoding head: it drafts tokens that one step checks (on in the profiles, `rdna3/serve.sh --no-mtp` turns it off: [options.md](options.md#speculative-decoding-with-the-mtp-head-qwen38-flash-next)) |
+| MTP | multi-token prediction, the model's speculative-decoding head: it drafts tokens that one step checks (on in the profiles except `gre`, `rdna3/serve.sh --no-mtp` turns it off: [options.md](options.md#speculative-decoding-with-the-mtp-head-qwen38-flash-next)) |
 | greedy | decoding that always takes the most likely token (temperature 0): a request alone gives the same answer to the same prompt, which is how exactness is checked |
 | bit-exact | a change that gives the same greedy answers as without it |
 | agentic benchmark | the maintainers' private test: 29 planted bugs an agent must fix in long sessions; the reference for changes that are not bit-exact |

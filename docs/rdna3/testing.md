@@ -32,11 +32,11 @@ docker run --rm -w /opt/FreeToken --entrypoint python3 freetoken-rdna3:latest -m
 ```
 
 Five to six minutes (310 and 330 s on the reference machine with `--cpus 8`), no GPU needed, on the tree the image was
-built from: over 1,900 tests pass, none fails (the GPU tests skip). The whole suite in one process peaks above 12 GB
+built from: over 2,400 tests pass, none fails (the GPU tests skip). The whole suite in one process peaks above 12 GB
 of RAM: under a container memory limit, run it one `tests/` subdirectory at a time.
 
 To test source changes without rebuilding, mount your tree instead (`-v "$PWD":/src:ro -w /src -e
-PYTHONPATH=/src/python`); `test_swiglu_clamp.py::test_cpu_extension_supports_swiglu_clamp` then fails, because the
+PYTHONPATH=/src/python`); `test_cpu_moe_situ.py::test_cpu_extension_supports_situ` then fails, because the
 compiled CPU extension lives in the image's tree, not in yours; or build the extensions in your tree first (`python3
 setup.py build_ext --inplace` in the container, your tree mounted at `/opt/FreeToken`).
 

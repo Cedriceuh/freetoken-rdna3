@@ -62,9 +62,9 @@
       <div class="sub">Big MoE models on AMD Radeon RX 7900 XTX / XT, one or two cards</div>
     </div>
     <div class="chips">
-      <div class="chip"><b>262k</b> context on two cards, <b>131k</b> on one</div>
-      <div class="chip"><b>4</b> requests decoding at once</div>
       <div class="chip">OpenAI / Anthropic API</div>
+      <div class="chip">tool calls &nbsp;·&nbsp; thinking &nbsp;·&nbsp; images</div>
+      <div class="chip">one Docker image &nbsp;·&nbsp; ROCm 10.1</div>
     </div>
   </header>
 
@@ -76,8 +76,8 @@
       <div class="size">4-bit experts &nbsp;·&nbsp; 135 GB</div>
       <div class="rows mono">
 <div class="k">XTX+XT</div><div class="track"><div class="ext" style="width: 47.3%"></div><div class="fill" style="width: 38.3%"></div></div><div class="v">115–142<small> tok/s</small></div><div class="sub">PP <b>3.2–4.0k</b> tok/s &nbsp;·&nbsp; RAM <b>85</b> GiB &nbsp;·&nbsp; max context <b>262k</b></div>
-        <div class="k">XTX</div><div class="track"><div class="ext" style="width: 18.3%"></div><div class="fill" style="width: 15.3%"></div></div><div class="v">46–55<small> tok/s</small></div><div class="sub">PP <b>2.4–2.9k</b> tok/s &nbsp;·&nbsp; RAM <b>74</b> GiB &nbsp;·&nbsp; max context <b>131k</b></div>
-        <div class="k">XT</div><div class="track"><div class="ext" style="width: 14.3%"></div><div class="fill" style="width: 12.3%"></div></div><div class="v">37–43<small> tok/s</small></div><div class="sub">PP <b>2.2–2.6k</b> tok/s &nbsp;·&nbsp; RAM <b>74</b> GiB &nbsp;·&nbsp; max context <b>131k</b></div>
+        <div class="k">XTX</div><div class="track"><div class="ext" style="width: 18.3%"></div><div class="fill" style="width: 15.3%"></div></div><div class="v">46–55<small> tok/s</small></div><div class="sub">PP <b>2.4–2.9k</b> tok/s &nbsp;·&nbsp; RAM <b>74</b> GiB &nbsp;·&nbsp; max context <b>262k</b></div>
+        <div class="k">XT</div><div class="track"><div class="ext" style="width: 14.3%"></div><div class="fill" style="width: 12.3%"></div></div><div class="v">37–43<small> tok/s</small></div><div class="sub">PP <b>2.2–2.6k</b> tok/s &nbsp;·&nbsp; RAM <b>74</b> GiB &nbsp;·&nbsp; max context <b>262k</b></div>
       </div>
       <div class="ref mono">RadixArk/Qwen3.8-Flash-Next-NVFP4</div>
     </div>
@@ -87,8 +87,8 @@
       <div class="size">3-bit experts &nbsp;·&nbsp; 85 GB</div>
       <div class="rows mono">
         <div class="k">XTX+XT</div><div class="track"><div class="ext" style="width: 57.3%"></div><div class="fill" style="width: 45.0%"></div></div><div class="v">135–172<small> tok/s</small></div><div class="sub">PP <b>3.5–3.8k</b> tok/s &nbsp;·&nbsp; RAM <b>63</b> GiB &nbsp;·&nbsp; max context <b>262k</b></div>
-        <div class="k">XTX</div><div class="track"><div class="ext" style="width: 25.0%"></div><div class="fill" style="width: 22.7%"></div></div><div class="v">68–75<small> tok/s</small></div><div class="sub">PP <b>2.4–2.7k</b> tok/s &nbsp;·&nbsp; RAM <b>53</b> GiB &nbsp;·&nbsp; max context <b>131k</b></div>
-        <div class="k">XT</div><div class="track"><div class="ext" style="width: 20.0%"></div><div class="fill" style="width: 18.0%"></div></div><div class="v">54–60<small> tok/s</small></div><div class="sub">PP <b>2.2–2.4k</b> tok/s &nbsp;·&nbsp; RAM <b>53</b> GiB &nbsp;·&nbsp; max context <b>131k</b></div>
+        <div class="k">XTX</div><div class="track"><div class="ext" style="width: 25.0%"></div><div class="fill" style="width: 22.7%"></div></div><div class="v">68–75<small> tok/s</small></div><div class="sub">PP <b>2.4–2.7k</b> tok/s &nbsp;·&nbsp; RAM <b>53</b> GiB &nbsp;·&nbsp; max context <b>262k</b></div>
+        <div class="k">XT</div><div class="track"><div class="ext" style="width: 20.0%"></div><div class="fill" style="width: 18.0%"></div></div><div class="v">54–60<small> tok/s</small></div><div class="sub">PP <b>2.2–2.4k</b> tok/s &nbsp;·&nbsp; RAM <b>53</b> GiB &nbsp;·&nbsp; max context <b>262k</b></div>
       </div>
       <div class="ref mono">turboderp/Qwen3.8-Flash-Next-exl3</div>
     </div>
@@ -97,14 +97,14 @@
       <div class="fmt">NVFP4</div>
       <div class="size">4-bit experts &nbsp;·&nbsp; 47 GB</div>
       <div class="rows mono">
-        <div class="k">XTX+XT</div><div class="track"><div class="ext" style="width: 93.7%"></div><div class="fill" style="width: 60.3%"></div></div><div class="v">181–281<small> tok/s</small></div><div class="sub">PP <b>6.0–7.0k</b> tok/s &nbsp;·&nbsp; RAM <b>32</b> GiB &nbsp;·&nbsp; max context <b>262k</b></div>
-        <div class="k">XTX</div><div class="track"><div class="ext" style="width: 59.7%"></div><div class="fill" style="width: 52.0%"></div></div><div class="v">156–179<small> tok/s</small></div><div class="sub">PP <b>4.8–5.2k</b> tok/s &nbsp;·&nbsp; RAM <b>26</b> GiB &nbsp;·&nbsp; max context <b>131k</b></div>
-        <div class="k">XT</div><div class="track"><div class="ext" style="width: 52.3%"></div><div class="fill" style="width: 46.0%"></div></div><div class="v">138–157<small> tok/s</small></div><div class="sub">PP <b>4.4–4.7k</b> tok/s &nbsp;·&nbsp; RAM <b>26</b> GiB &nbsp;·&nbsp; max context <b>131k</b></div>
+        <div class="k">XTX+XT</div><div class="track"><div class="ext" style="width: 93.7%"></div><div class="fill" style="width: 60.3%"></div></div><div class="v">181–281<small> tok/s</small></div><div class="sub">PP <b>6.0–7.0k</b> tok/s &nbsp;·&nbsp; RAM <b>32</b> GiB &nbsp;·&nbsp; max context <b>1M</b></div>
+        <div class="k">XTX</div><div class="track"><div class="ext" style="width: 59.7%"></div><div class="fill" style="width: 52.0%"></div></div><div class="v">156–179<small> tok/s</small></div><div class="sub">PP <b>4.8–5.2k</b> tok/s &nbsp;·&nbsp; RAM <b>26</b> GiB &nbsp;·&nbsp; max context <b>262k</b></div>
+        <div class="k">XT</div><div class="track"><div class="ext" style="width: 52.3%"></div><div class="fill" style="width: 46.0%"></div></div><div class="v">138–157<small> tok/s</small></div><div class="sub">PP <b>4.4–4.7k</b> tok/s &nbsp;·&nbsp; RAM <b>26</b> GiB &nbsp;·&nbsp; max context <b>262k</b></div>
       </div>
       <div class="ref mono">RadixArk/Qwen4-35B-A3B-NVFP4</div>
     </div>
   </div>
 
   <div class="legal"><span>FreeToken engine &nbsp;·&nbsp; ROCm &nbsp;·&nbsp; Apache-2.0</span>
-    <span>bars: decode, one request, MTP head on, greedy &nbsp;·&nbsp; PP: new 6-52k-token blocks &nbsp;·&nbsp; from 9k tokens to the max context</span></div>
+    <span>bars: decode speed, one request &nbsp;·&nbsp; PP: prompt reading speed</span></div>
 </body></html>

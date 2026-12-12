@@ -125,7 +125,7 @@ After a merge, update the base commit named in `NOTICE`, this file and
 [changes-from-upstream.md](changes-from-upstream.md), and its line counts
 (`git diff --numstat $(git merge-base HEAD upstream/main)`). Then, in this order, each step gating the next:
 
-1. CPU tests ([testing.md](testing.md)): only the environment failures listed there.
+1. CPU tests ([testing.md](testing.md)): none fails, except the one test it names when the tree is mounted over the image's.
 2. `docker build -f Dockerfile.rdna3 -t freetoken-rdna3:<tag> .` (its content checks must pass).
 3. GPU validation ([testing.md](testing.md), the procedure): smoke test with sampling and a tool call, greedy answers
    identical to the previous build, decode / prefill windows interleaved against it, the depth sweep, several agents.

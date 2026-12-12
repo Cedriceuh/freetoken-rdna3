@@ -21,6 +21,7 @@ rdna3/serve.sh xtx-xt-4x262k --model ~/models/Qwen4-35B-A3B-NVFP4 --vision   # t
 rdna3/serve.sh xtx-xt-4x262k --model ~/models/Qwen4-35B-A3B-NVFP4 --agents 6                  # six of 262,144
 rdna3/serve.sh xtx-xt-4x262k --model ~/models/Qwen4-35B-A3B-NVFP4 --agents 3 --ctx 1000000   # three of 1M
 rdna3/serve.sh xtx --model ~/models/Qwen4-35B-A3B-NVFP4                 # one card (or xt), 131,072 tokens
+rdna3/serve.sh xtx --model ~/models/Qwen4-35B-A3B-NVFP4 --ctx 262144    # one card, the full 262,144
 ```
 
 The API reports the model as `qwen4-35b-a3b` (`--served-name` changes it). Tool calls and thinking use the parsers of
@@ -39,6 +40,7 @@ On the 128 GB reference machine; RAM is what the server locks after its start, w
 | Cards | Start with | Holds | RAM locked |
 |---|---|---|---:|
 | one XTX or XT | `xtx` / `xt` | 1 conversation of 131,072 tokens | 26 GiB |
+| one XTX or XT | `xtx --ctx 262144` / `xt --ctx 262144` | 1 conversation of 262,144 tokens, decode 5-9 % slower ([measured](benchmarks.md#one-card-with-the-full-262144-tokens---ctx-262144)) | 26 GiB |
 | XTX + XT | `xtx-xt` | 4 requests sharing 262,144 tokens | 32 GiB |
 | XTX + XT | `xtx-xt-4x262k` | 4 conversations of 262,144 each | 47 GiB |
 | XTX + XT | `xtx-xt-4x262k --agents 6` | 6 conversations of 262,144 each | 58 GiB |

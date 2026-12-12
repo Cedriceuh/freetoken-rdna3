@@ -235,7 +235,7 @@ branch `3.05bpw_h5_ng5` (routed experts at 3 bits per weight, most other linears
 - **The MTP head's experts** are EXL3 too and join the bank as they are.
 - A card's slice of the 640-wide expert intermediate must be whole 128-wide Hadamard blocks: two cards get 384 / 256
   (`FREETOKEN_TP_SPLIT=0.55` rounds to that), the shared expert too; an even split (320 / 320) is refused at start, so
-  the profiles of two equal cards (`xtx-xtx`, `xt-xt`) need `FREETOKEN_TP_SPLIT=0.6` in their file (untested).
+  the profiles of two equal cards (`xtx-xtx`, `xt-xt`) get `FREETOKEN_TP_SPLIT=0.6` from `rdna3/serve.sh` (untested).
 - Prefill rotates the inputs in one kernel, runs the gate|up GEMM, the step between the products, then the down GEMM
   with the rotation out, the scales and the router weight as its epilogue (a program owns a 128-column block), and a
   plain per-token sum.

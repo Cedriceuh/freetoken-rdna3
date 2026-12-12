@@ -12,6 +12,7 @@ Two independent things decide how much context a server holds:
 
 | Profile | K/V | Pool, all requests together | One request, up to | Positions |
 |---|---|---:|---:|---|
+| `xtx`, `xt` | VRAM | 131,072, or `--ctx` | 131,072, or `--ctx` up to 262,144 | native |
 | `xtx-xt` | VRAM | 262,144 | 262,144 | native |
 | `xtx-xt-4x262k` | host RAM | 1,050,000 (4 x 262,144 and a spare page each), or what `--agents` sizes | 262,144, or `--ctx` up to the model's positions | native |
 | `xtx-xt-1m` | host RAM | 1,000,000 | 1,000,000 | extended to 1,048,576 (Qwen3.8-Flash-Next) |
@@ -46,8 +47,9 @@ rdna3/serve.sh --check --model DIR xtx-xt-4x262k --agents 6 --ctx 500000   # doe
   `--check` lists what fits at 262,144, 500,000 and 1,000,000 tokens
   ([measured](qwen4-35b.md#contexts-and-conversations-at-once)). With Qwen3.8-Flash-Next `--agents` refuses it: one longer
   conversation is `xtx-xt-1m`.
-- **More than four requests together**: each one decodes without drafts while five or six decode at once (the MTP head
-  verifies up to four, `FREETOKEN_SPEC_BS_MAX`). Six is the most run here.
+- **More than four requests together**: with Qwen3.8-Flash-Next each one decodes without drafts while five or six
+  decode at once (the MTP head verifies up to four, `FREETOKEN_SPEC_BS_MAX`); with Qwen4-35B-A3B `rdna3/serve.sh`
+  raises that to N and every request keeps its drafts. Six is the most run here.
 - **Your client** takes the same context (`--ctx`) as its window, and can run N agents at once.
 
 `--agents N` is `-- --kv-reserve-tokens` of N x (C + 356) and, past four, `--max-running-requests N

@@ -52,7 +52,7 @@ build).
 - [How it works](docs/rdna3/how-it-works.md): memory layout, decode step, split, all-reduce, prefill, sampler, RAM tier, EXL3 checkpoints
 - [Decisions](docs/rdna3/decisions.md): each design choice with alternatives, pros, cons and the deciding measurement
 - [Journey](docs/rdna3/journey.md): dated, chronological record of what was tried, kept and dropped, with numbers (the only dated page)
-- [Limits and FAQ](docs/rdna3/limits.md): RAM (64 GB: only with EXL3, untested), VRAM, other GPUs, NVIDIA, TP>2, other models, security
+- [Limits and FAQ](docs/rdna3/limits.md): RAM (64 GB: Qwen4-35B-A3B on one card, or EXL3 with `--low-ram`; no real 64 GB machine tried), VRAM, other GPUs, NVIDIA, TP>2, other models, security
 - [Troubleshooting](docs/rdna3/troubleshooting.md): symptoms, causes, fixes, what to put in a bug report
 - [Testing](docs/rdna3/testing.md): CPU suite, GPU checks, micro-benchmarks, the release validation procedure
 - [Maintaining](docs/rdna3/maintaining.md): relation to upstream, sync and release procedure

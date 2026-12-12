@@ -8,7 +8,7 @@ GiB as Linux reports it, a desktop on):
 
 **what the server locks + ~3 GiB it grows by in use + ~30 GiB for everything else <= your RAM (`free -g`)**
 
-- With ~31 GiB left beside it after the start (NVFP4, three conversations of 262k in RAM: 94.4 GiB locked), it served
+- With ~31 GiB left beside it after the start (NVFP4, three conversations of 262k in RAM: 94.4 GiB locked on an earlier build, 97 now), it served
   751 requests with 16 GB still free; hours later it held ~97 GiB.
 - With ~29 GiB left and 13-15 GiB of other programs beside the desktop, the host ran out of memory
   ([journey.md](journey.md#30-a-rank-killed-by-the-hosts-oom-killer-2026-10-17)); with ~25 GiB left (four
@@ -157,7 +157,7 @@ only (more ranks would use RCCL). Nothing beyond two GPUs has been run.
 ## Other models?
 
 The profiles are tuned for Qwen3.8-Flash-Next NVFP4 (the tuned kernel tiles, the chunk sizes and the memory ratios are
-this model's). Qwen4-35B-A3B NVFP4, the 35B model of the same family, runs on the same profiles: 150-156 tok/s and four
+this model's). Qwen4-35B-A3B NVFP4, the 35B model of the same family, runs on the same profiles: 173-180 tok/s and four
 262k conversations in ~47 GiB of RAM on `xtx-xt-4x262k` ([qwen4-35b.md](qwen4-35b.md)). ERNIE 5.5 Flash Preview, a
 280B model of another family, runs from its Q3_K_M GGUF on the two cards through a server and profiles of its own
 ([ernie55.md](ernie55.md)). Other models FreeToken supports ([models.md](../models.md)) should load with upstream's behavior plus
@@ -194,13 +194,13 @@ On in the profiles except `gre` (`FREETOKEN_MTP=1 FREETOKEN_SPEC_VERIFY_M=4`); `
 `xtx` and `xt` with Qwen3.8-Flash-Next ([benchmarks.md](benchmarks.md#speculative-decoding-mtp-head)):
 
 - **One request gains the most.** On `xtx-xt`, a request alone decodes 55 % faster at the sampling `rdna3/serve.sh`
-  gives (122 against 79 tok/s) and 48-74 % faster greedy along a sweep to 260k of context.
+  gives (122 against 79 tok/s) and 55-83 % faster greedy along a sweep to 260k of context.
 - **Up to four at once in `xtx-xt` and its K/V-in-RAM variants.** There up to four requests decoding together verify
   drafts (`FREETOKEN_SPEC_BS_MAX=4`), 2 rows each past two (`FREETOKEN_SPEC_BS_DEEP=2`): on `xtx-xt-4x262k` +6-9 % each
   at three, +3-6 % at four greedy (-0.3 to +2.5 % at T 0.6). Where more requests decode than `FREETOKEN_SPEC_BS_MAX`
   allows (1 in the other profiles), steps run one row per request: on `xtx-xt` with `1`, 3-4 requests took 3-4 % longer
   than without the head (an earlier build).
-- **One card gains less**: +14-19 % at `rdna3/serve.sh`'s sampling and +9-18 % greedy on `xtx` or `xt`. Its step costs
+- **One card gains less**: +14-19 % at `rdna3/serve.sh`'s sampling and +13-20 % greedy on `xtx` or `xt`. Its step costs
   keep the verify steps mostly at 2 rows: the extra rows' missing experts cross PCIe there.
 - **Greedy answers are unchanged**: identical to plain decode on every profile (chat prompts, 60 code and math items,
   108k-token turns, the functional checks), with the default fp32 GDN state (`FREETOKEN_MAMBA_SSM_DTYPE`). Sampled requests use exact speculative sampling: the same

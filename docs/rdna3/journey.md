@@ -3509,7 +3509,34 @@ two or three with several sub-agents on six conversations at once, not seen with
   connection's next message beside the generation; after the body it can only be the disconnect, which cancels the
   generation and aborts the request in the engine. Same test: aborted at the second the socket closes, one chunk read.
 
-## 61. Still open
+## 61. A tour of the pages, and one card at 262,144 tokens (2026-12-12)
+
+Every page except this one was read against the code, the profiles and `rdna3/serve.sh`, and the same figure
+compared across pages. About forty statements were corrected: the head's gains still quoted from before the last
+re-measure (`decisions.md`, `limits.md`, `profiles.md`), the cached experts in `decisions.md`, Qwen4-35B-A3B's
+decode in `limits.md`, what `--agents` past four does with Qwen4-35B-A3B (it keeps its drafts), the switches a
+derived profile lacks, the test that fails on a mounted tree (`test_cpu_extension_supports_situ`), the length of the
+CPU suite, the counts of default-on switches, `--low-ram`'s saving (11 GiB since the GatedDeltaNet states moved to
+RAM), ERNIE's pointers to a page that does not hold its variables.
+
+**131,072 tokens on one card was a setting, not a limit.** The pages gave it as what fits, from one VRAM peak of
+Qwen3.8-Flash-Next NVFP4 on the XT. Measured with `--ctx 262144` on the image of `a4b6e7f`, one server per row and a
+depth sweep to 260k: all six rows (three checkpoints, `xtx` and `xt`) read and answer to 259.8k without an error,
+Qwen4-35B-A3B 5-9 % slower in decode than at 131,072 and Qwen3.8-Flash-Next 18-27 % slower, the VRAM peaking at
+21.3-22.0 of 24.0 GiB on the XTX and 17.6-18.2 of 20.0 on the XT
+([benchmarks.md](benchmarks.md#one-card-with-the-full-262144-tokens---ctx-262144)). The profiles keep 131,072 as
+their default.
+
+- Past 262,144 on one card: Qwen4-35B-A3B on the XTX with `FREETOKEN_QSA_KV_HOST=1` put in place of
+  `FREETOKEN_HOST_KV=1` in the launcher's command and `--ctx 1000000` started in 68 s, locked 42.4 GiB, decoded at
+  152-162 tok/s up to 24k and read a 974,131-token prompt in 268.4 s (3,630 tok/s) with the planted value returned,
+  the XTX peaking at 21.4 GiB. One run; no profile ships this.
+- One start out of nine (EXL3 3.05 bpw on `xtx`, the first with this context on the image) stopped answering at the
+  first agent turn of the sweep (a 1,106-token turn on 8,768 cached tokens): one thread of the rank at 100 % CPU for
+  sixteen minutes, nothing in the log, no kernel message. The same command ran three more times without it, once with
+  an empty kernel cache and `PYTHONFAULTHANDLER=1` ready to give the stack. Not explained.
+
+## 62. Still open
 
 - Qwen4-35B-A3B: two numerically different runs route 30-40 % of a layer's positions to another set of experts
   (section 56: a flat router, bf16 logits tied between the eighth and the ninth expert), which is where the floor of

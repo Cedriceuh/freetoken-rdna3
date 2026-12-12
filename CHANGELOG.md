@@ -87,7 +87,12 @@ What each change measured, and how it was found: [docs/rdna3/journey.md](docs/rd
   with two in 96 s instead of 124 s. Same tensors, same answers, the same RAM during the load.
 - The depth sweeps, the cold reads and the banner are measured again on this build (the nine rows of the banner and
   the `--no-mtp` rows of [benchmarks.md](docs/rdna3/benchmarks.md#summary)).
-- The MTP head's drafts score the Latin-script tokens only (`FREETOKEN_DRAFT_VOCAB=latin`, in the two-card
+- One card serves the full 262,144 tokens with `--ctx 262144`: measured on `xtx` and `xt` with the three checkpoints
+  (Qwen4-35B-A3B 5-9 % slower in decode than at the profiles' 131,072, Qwen3.8-Flash-Next 18-27 %); the pages gave
+  131,072 as a limit. The pages were read against the code and the profiles, and about forty statements corrected
+  ([benchmarks.md](docs/rdna3/benchmarks.md#one-card-with-the-full-262144-tokens---ctx-262144),
+  [journey.md](docs/rdna3/journey.md)).
+- The MTP head's drafts score the Latin-script tokens only (`FREETOKEN_DRAFT_VOCAB=latin`, in the measured two-card
   profiles): 143,589 of 248,320, 99.998-100 % of the tokens of the measured English, code and French answers; the
   verify step keeps the whole head. `xtx-xt-4x262k`, one request: EXL3 3.05 bpw +1.7 % greedy, +1.3 % at T 0.6,
   French +1.6 %; NVFP4 +0.8 to +1.2 %; the same answers, greedy and sampled.
@@ -111,7 +116,7 @@ What each change measured, and how it was found: [docs/rdna3/journey.md](docs/rd
   one request (sampled).
 - Decode on two cards: each rank's largest logits all-gathered instead of the whole vocabulary's, put back in
   `torch.topk`'s order; a verify step's and a draft's sampling in one kernel each, with the torch ops' bits; the LM
-  head's rows split like the experts (`FREETOKEN_SPARSE_LOGITS`, `FREETOKEN_LMHEAD_SPLIT`, on in the two-card
+  head's rows split like the experts (`FREETOKEN_SPARSE_LOGITS`, `FREETOKEN_LMHEAD_SPLIT`, on in the measured two-card
   profiles); the graphs' positions in one flat buffer, no GPU hashing for the disk PLE store. `xtx-xt-4x262k`, one request: EXL3 3.05 bpw 94.1 -> 95.1 tok/s greedy, 95.2 -> 99.8 at T 0.6; NVFP4
   94.8 -> 96.5 and 94.0 -> 99.3; the same greedy and sampled answers.
 - The MoE router's top-k picks each expert in one reduction instead of three (`FREETOKEN_ROUTER_KEYS`, on by default
