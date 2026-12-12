@@ -375,7 +375,8 @@ The first build pulls the ROCm PyTorch base image (25 GB, pinned by digest); aft
 minutes. Build from a git clone, not from a downloaded archive: the build records the commit it was made from
 (`/opt/FreeToken-BUILD-PROVENANCE.txt` in the image, which `serve.sh --check` compares with your checkout) and fails
 without `.git`. `--build-arg GPU_ARCH=gfx1100` is the default and the only architecture tested. Do not use
-`install.sh` or `scripts/`: they install and build upstream's NVIDIA / CUDA wheels.
+`install.sh` or `scripts/`: they install and build upstream's NVIDIA / CUDA wheels. How the image, the clone, the model
+and the cards fit together: [how-it-works.md](how-it-works.md#the-whole-picture).
 
 ## 4. Download the model
 
@@ -747,7 +748,7 @@ verify steps mostly stay at 2 rows, the extra rows' missing experts crossing PCI
 | `--max-prefill-length 8192` | | with 16k chunks a single card runs out of working memory: a 60k-token prompt took 166 s and decode fell to 1.9 tok/s |
 | `FREETOKEN_HOST_KV_TOKENS` / `_SNAPSHOTS` | `131072` / `16` | the RAM tier sized to the context (~5 GiB locked, estimated) |
 | `FREETOKEN_GDN_SNAP_HOST` | `1` | as on two cards: the saved GatedDeltaNet states in mapped RAM (7 of 110 MiB, 0.8 GiB), their VRAM as expert slots (NVFP4: `xtx` 4,228 instead of 3,937, +4.1 % greedy and +5.0 % at T 0.6; `xt` 2,992 instead of 2,701, +6.3 % and +7.1 %) |
-| context | 131,072 | the faster setting, not a limit: `--ctx 262144` serves the full context on either card, its K/V taking VRAM from the expert cache (decode 18-27 % slower with Qwen3.8-Flash-Next, 5-9 % with Qwen4-35B-A3B: [benchmarks.md](benchmarks.md#one-card-with-the-full-262144-tokens---ctx-262144)) |
+| context | 131,072 | the faster setting, not a limit: `--ctx 262144` serves the full context on either card, its K/V taking VRAM from the expert cache (decode 18-28 % slower with Qwen3.8-Flash-Next, 5-9 % with Qwen4-35B-A3B: [benchmarks.md](benchmarks.md#one-card-with-the-full-262144-tokens---ctx-262144)) |
 
 RAM: ~74 GiB while serving, locked (73 measured on each card with an earlier build, plus 1.2 GiB, and 0.8 for the GatedDeltaNet states; EXL3 3.05 bpw: ~53 GiB).
 
@@ -1405,14 +1406,14 @@ sweep to 260k once the kernels are compiled; RAM locked is the profile's, the K/
 | Qwen4-35B-A3B NVFP4, `xt` | 125-144 tok/s | 138-157 tok/s | 4070-4870 tok/s | 0.34-0.40 s | 17.8 of 20.0 GiB |
 | Qwen3.8-Flash-Next NVFP4, `xtx` | 34-43 tok/s | 46-55 tok/s | 2320-2900 tok/s | 1.29-1.68 s | 22.0 of 24.0 GiB |
 | Qwen3.8-Flash-Next NVFP4, `xt` | 27-31 tok/s | 37-43 tok/s | 2170-2660 tok/s | 1.38-1.52 s | 18.2 of 20.0 GiB |
-| Qwen3.8-Flash-Next EXL3 3.05 bpw, `xtx` | 56-61 tok/s | 68-75 tok/s | 2240-2600 tok/s | 0.93-1.06 s | 21.3 of 24.0 GiB |
-| Qwen3.8-Flash-Next EXL3 3.05 bpw, `xt` | 42-45 tok/s | 54-60 tok/s | 2150-2400 tok/s | 1.02-1.15 s | 17.6 of 20.0 GiB |
+| Qwen3.8-Flash-Next EXL3 3.05 bpw, `xtx` | 56-62 tok/s | 68-75 tok/s | 2330-2660 tok/s | 0.93-1.06 s | 21.3 of 24.0 GiB |
+| Qwen3.8-Flash-Next EXL3 3.05 bpw, `xt` | 42-45 tok/s | 54-60 tok/s | 2150-2440 tok/s | 1.02-1.15 s | 17.6 of 20.0 GiB |
 
-- The full context costs Qwen4-35B-A3B 5-9 % of its decode speed and Qwen3.8-Flash-Next 18-27 %; reading a prompt
+- The full context costs Qwen4-35B-A3B 5-9 % of its decode speed and Qwen3.8-Flash-Next 18-28 %; reading a prompt
   keeps its speed. No error in the servers' logs.
 - The RAM tier keeps the size the profile gives it (`FREETOKEN_HOST_KV_TOKENS=131072`).
 - One start out of nine (EXL3 on `xtx`, the first with this context) stopped answering at its first agent turn,
-  one thread of the server busy and nothing in its log; the same command then ran three times without it, once with
+  one thread of the server busy and nothing in its log; the same command then ran twice without it, once with
   an empty kernel cache. Not explained.
 
 ## Agent turns on real code (`xtx-xt`)
@@ -1657,6 +1658,32 @@ How to reproduce or check a change: [testing.md](testing.md).
 
 What this build changes in FreeToken, and why, for Qwen3.8-Flash-Next on RDNA3. Upstream's own design (expert
 offload, radix cache, FTW weights, APIs) is described in [FREETOKEN_UPSTREAM_README.md](../FREETOKEN_UPSTREAM_README.md).
+
+## The whole picture
+
+What runs where, from the files on your disk to a token of the answer. The numbers are the order things happen in.
+
+![Your client talks to ft serve in the container; serve.sh starts the container from your git clone; the checkpoint on disk is loaded into system RAM, whose experts are copied to the VRAM of the cards as tokens need them; the compiled GPU kernels are kept in a Docker volume.](assets/whole-picture.png)
+
+1. **`docker build` makes the image**, once per update: ROCm, PyTorch, Triton and the engine at the commit of your
+   clone. Nothing of ROCm is installed on the PC itself: it only needs the kernel's `amdgpu` driver and Docker.
+2. **`rdna3/serve.sh <profile>` starts the container.** It reads the profile in your clone and turns it into one
+   `docker run`: which cards (`/dev/kfd`, `/dev/dri`), which checkpoint, the context, the port.
+3. **The model is loaded.** The checkpoint directory is mounted read-only, never copied into the image. Every expert
+   goes into system RAM and is locked there; the dense weights go to the cards. The n-gram tables stay on the disk
+   and are read row by row.
+4. **Your client talks to `ft serve`** on `http://127.0.0.1:1919`, through the OpenAI or the Anthropic API.
+5. **Each token** runs on the cards. An expert the token needs that is not in VRAM yet is copied there from RAM, and
+   the VRAM left free keeps the experts used most ([where everything lives](#where-everything-lives)).
+
+The GPU kernels are compiled at the first start and kept in a Docker volume named after the image, so the next
+starts are shorter; a new image compiles them once more.
+
+| You changed | What to do |
+|---|---|
+| a profile, or `rdna3/serve.sh` | start the server again |
+| the engine's code (`git pull`) | build the image again, then start the server ([updating](getting-started.md#updating)) |
+| the checkpoint | start the server again with `--model` on the new directory |
 
 ## The problem
 
@@ -5623,7 +5650,7 @@ RAM), ERNIE's pointers to a page that does not hold its variables.
 **131,072 tokens on one card was a setting, not a limit.** The pages gave it as what fits, from one VRAM peak of
 Qwen3.8-Flash-Next NVFP4 on the XT. Measured with `--ctx 262144` on the image of `a4b6e7f`, one server per row and a
 depth sweep to 260k: all six rows (three checkpoints, `xtx` and `xt`) read and answer to 259.8k without an error,
-Qwen4-35B-A3B 5-9 % slower in decode than at 131,072 and Qwen3.8-Flash-Next 18-27 % slower, the VRAM peaking at
+Qwen4-35B-A3B 5-9 % slower in decode than at 131,072 and Qwen3.8-Flash-Next 18-28 % slower, the VRAM peaking at
 21.3-22.0 of 24.0 GiB on the XTX and 17.6-18.2 of 20.0 on the XT
 ([benchmarks.md](benchmarks.md#one-card-with-the-full-262144-tokens---ctx-262144)). The profiles keep 131,072 as
 their default.
@@ -5634,8 +5661,8 @@ their default.
   the XTX peaking at 21.4 GiB. One run; no profile ships this.
 - One start out of nine (EXL3 3.05 bpw on `xtx`, the first with this context on the image) stopped answering at the
   first agent turn of the sweep (a 1,106-token turn on 8,768 cached tokens): one thread of the rank at 100 % CPU for
-  sixteen minutes, nothing in the log, no kernel message. The same command ran three more times without it, once with
-  an empty kernel cache and `PYTHONFAULTHANDLER=1` ready to give the stack. Not explained.
+  sixteen minutes, nothing in the log, no kernel message. The same command ran twice more without it, with
+  `PYTHONFAULTHANDLER=1` ready to give the stack, once on an empty kernel cache. Not explained.
 
 ## 62. Still open
 
@@ -7995,7 +8022,7 @@ On the 128 GB reference machine (RX 7900 XTX + RX 7900 XT); RAM is what the serv
 | Cards | Start with | Holds | NVFP4 | EXL3 3.05 bpw |
 |---|---|---|---:|---:|
 | one XTX or XT | `xtx` / `xt` | 1 conversation of 131,072 tokens | 74 GiB | 53 GiB |
-| one XTX or XT | `xtx --ctx 262144` / `xt --ctx 262144` | 1 conversation of 262,144 tokens, decode 18-27 % slower ([measured](benchmarks.md#one-card-with-the-full-262144-tokens---ctx-262144)) | 74 GiB | 53 GiB |
+| one XTX or XT | `xtx --ctx 262144` / `xt --ctx 262144` | 1 conversation of 262,144 tokens, decode 18-28 % slower ([measured](benchmarks.md#one-card-with-the-full-262144-tokens---ctx-262144)) | 74 GiB | 53 GiB |
 | XTX + XT | `xtx-xt` | 4 requests sharing 262,144 tokens | 85 GiB | 63 GiB |
 | XTX + XT | `xtx-xt-4x262k --agents 2` | 2 conversations of 262,144 each | ~90 GiB | |
 | XTX + XT | `xtx-xt-4x262k --agents 3` | 3 conversations of 262,144 each | 97 GiB, with little else running | |

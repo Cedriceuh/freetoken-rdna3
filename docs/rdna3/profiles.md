@@ -141,7 +141,7 @@ verify steps mostly stay at 2 rows, the extra rows' missing experts crossing PCI
 | `--max-prefill-length 8192` | | with 16k chunks a single card runs out of working memory: a 60k-token prompt took 166 s and decode fell to 1.9 tok/s |
 | `FREETOKEN_HOST_KV_TOKENS` / `_SNAPSHOTS` | `131072` / `16` | the RAM tier sized to the context (~5 GiB locked, estimated) |
 | `FREETOKEN_GDN_SNAP_HOST` | `1` | as on two cards: the saved GatedDeltaNet states in mapped RAM (7 of 110 MiB, 0.8 GiB), their VRAM as expert slots (NVFP4: `xtx` 4,228 instead of 3,937, +4.1 % greedy and +5.0 % at T 0.6; `xt` 2,992 instead of 2,701, +6.3 % and +7.1 %) |
-| context | 131,072 | the faster setting, not a limit: `--ctx 262144` serves the full context on either card, its K/V taking VRAM from the expert cache (decode 18-27 % slower with Qwen3.8-Flash-Next, 5-9 % with Qwen4-35B-A3B: [benchmarks.md](benchmarks.md#one-card-with-the-full-262144-tokens---ctx-262144)) |
+| context | 131,072 | the faster setting, not a limit: `--ctx 262144` serves the full context on either card, its K/V taking VRAM from the expert cache (decode 18-28 % slower with Qwen3.8-Flash-Next, 5-9 % with Qwen4-35B-A3B: [benchmarks.md](benchmarks.md#one-card-with-the-full-262144-tokens---ctx-262144)) |
 
 RAM: ~74 GiB while serving, locked (73 measured on each card with an earlier build, plus 1.2 GiB, and 0.8 for the GatedDeltaNet states; EXL3 3.05 bpw: ~53 GiB).
 

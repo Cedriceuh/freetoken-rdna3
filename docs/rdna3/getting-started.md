@@ -70,7 +70,8 @@ The first build pulls the ROCm PyTorch base image (25 GB, pinned by digest); aft
 minutes. Build from a git clone, not from a downloaded archive: the build records the commit it was made from
 (`/opt/FreeToken-BUILD-PROVENANCE.txt` in the image, which `serve.sh --check` compares with your checkout) and fails
 without `.git`. `--build-arg GPU_ARCH=gfx1100` is the default and the only architecture tested. Do not use
-`install.sh` or `scripts/`: they install and build upstream's NVIDIA / CUDA wheels.
+`install.sh` or `scripts/`: they install and build upstream's NVIDIA / CUDA wheels. How the image, the clone, the model
+and the cards fit together: [how-it-works.md](how-it-works.md#the-whole-picture).
 
 ## 4. Download the model
 

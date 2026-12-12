@@ -145,14 +145,14 @@ sweep to 260k once the kernels are compiled; RAM locked is the profile's, the K/
 | Qwen4-35B-A3B NVFP4, `xt` | 125-144 tok/s | 138-157 tok/s | 4070-4870 tok/s | 0.34-0.40 s | 17.8 of 20.0 GiB |
 | Qwen3.8-Flash-Next NVFP4, `xtx` | 34-43 tok/s | 46-55 tok/s | 2320-2900 tok/s | 1.29-1.68 s | 22.0 of 24.0 GiB |
 | Qwen3.8-Flash-Next NVFP4, `xt` | 27-31 tok/s | 37-43 tok/s | 2170-2660 tok/s | 1.38-1.52 s | 18.2 of 20.0 GiB |
-| Qwen3.8-Flash-Next EXL3 3.05 bpw, `xtx` | 56-61 tok/s | 68-75 tok/s | 2240-2600 tok/s | 0.93-1.06 s | 21.3 of 24.0 GiB |
-| Qwen3.8-Flash-Next EXL3 3.05 bpw, `xt` | 42-45 tok/s | 54-60 tok/s | 2150-2400 tok/s | 1.02-1.15 s | 17.6 of 20.0 GiB |
+| Qwen3.8-Flash-Next EXL3 3.05 bpw, `xtx` | 56-62 tok/s | 68-75 tok/s | 2330-2660 tok/s | 0.93-1.06 s | 21.3 of 24.0 GiB |
+| Qwen3.8-Flash-Next EXL3 3.05 bpw, `xt` | 42-45 tok/s | 54-60 tok/s | 2150-2440 tok/s | 1.02-1.15 s | 17.6 of 20.0 GiB |
 
-- The full context costs Qwen4-35B-A3B 5-9 % of its decode speed and Qwen3.8-Flash-Next 18-27 %; reading a prompt
+- The full context costs Qwen4-35B-A3B 5-9 % of its decode speed and Qwen3.8-Flash-Next 18-28 %; reading a prompt
   keeps its speed. No error in the servers' logs.
 - The RAM tier keeps the size the profile gives it (`FREETOKEN_HOST_KV_TOKENS=131072`).
 - One start out of nine (EXL3 on `xtx`, the first with this context) stopped answering at its first agent turn,
-  one thread of the server busy and nothing in its log; the same command then ran three times without it, once with
+  one thread of the server busy and nothing in its log; the same command then ran twice without it, once with
   an empty kernel cache. Not explained.
 
 ## Agent turns on real code (`xtx-xt`)

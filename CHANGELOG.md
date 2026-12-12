@@ -88,7 +88,7 @@ What each change measured, and how it was found: [docs/rdna3/journey.md](docs/rd
 - The depth sweeps, the cold reads and the banner are measured again on this build (the nine rows of the banner and
   the `--no-mtp` rows of [benchmarks.md](docs/rdna3/benchmarks.md#summary)).
 - One card serves the full 262,144 tokens with `--ctx 262144`: measured on `xtx` and `xt` with the three checkpoints
-  (Qwen4-35B-A3B 5-9 % slower in decode than at the profiles' 131,072, Qwen3.8-Flash-Next 18-27 %); the pages gave
+  (Qwen4-35B-A3B 5-9 % slower in decode than at the profiles' 131,072, Qwen3.8-Flash-Next 18-28 %); the pages gave
   131,072 as a limit. The pages were read against the code and the profiles, and about forty statements corrected
   ([benchmarks.md](docs/rdna3/benchmarks.md#one-card-with-the-full-262144-tokens---ctx-262144),
   [journey.md](docs/rdna3/journey.md)).

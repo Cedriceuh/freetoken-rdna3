@@ -3,6 +3,32 @@
 What this build changes in FreeToken, and why, for Qwen3.8-Flash-Next on RDNA3. Upstream's own design (expert
 offload, radix cache, FTW weights, APIs) is described in [FREETOKEN_UPSTREAM_README.md](../FREETOKEN_UPSTREAM_README.md).
 
+## The whole picture
+
+What runs where, from the files on your disk to a token of the answer. The numbers are the order things happen in.
+
+![Your client talks to ft serve in the container; serve.sh starts the container from your git clone; the checkpoint on disk is loaded into system RAM, whose experts are copied to the VRAM of the cards as tokens need them; the compiled GPU kernels are kept in a Docker volume.](assets/whole-picture.png)
+
+1. **`docker build` makes the image**, once per update: ROCm, PyTorch, Triton and the engine at the commit of your
+   clone. Nothing of ROCm is installed on the PC itself: it only needs the kernel's `amdgpu` driver and Docker.
+2. **`rdna3/serve.sh <profile>` starts the container.** It reads the profile in your clone and turns it into one
+   `docker run`: which cards (`/dev/kfd`, `/dev/dri`), which checkpoint, the context, the port.
+3. **The model is loaded.** The checkpoint directory is mounted read-only, never copied into the image. Every expert
+   goes into system RAM and is locked there; the dense weights go to the cards. The n-gram tables stay on the disk
+   and are read row by row.
+4. **Your client talks to `ft serve`** on `http://127.0.0.1:1919`, through the OpenAI or the Anthropic API.
+5. **Each token** runs on the cards. An expert the token needs that is not in VRAM yet is copied there from RAM, and
+   the VRAM left free keeps the experts used most ([where everything lives](#where-everything-lives)).
+
+The GPU kernels are compiled at the first start and kept in a Docker volume named after the image, so the next
+starts are shorter; a new image compiles them once more.
+
+| You changed | What to do |
+|---|---|
+| a profile, or `rdna3/serve.sh` | start the server again |
+| the engine's code (`git pull`) | build the image again, then start the server ([updating](getting-started.md#updating)) |
+| the checkpoint | start the server again with `--model` on the new directory |
+
 ## The problem
 
 Qwen3.8-Flash-Next: 48 layers (12 attention "QSA" layers + 36 GatedDeltaNet (GDN) linear-attention layers), 512

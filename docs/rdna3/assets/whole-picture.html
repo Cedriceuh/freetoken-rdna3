@@ -1,0 +1,56 @@
+<!doctype html>
+<!-- The diagram of docs/rdna3/how-it-works.md ("The whole picture"). After an edit, render the PNG again:
+     google-chrome --headless=new --disable-gpu --hide-scrollbars --force-device-scale-factor=2 --window-size=1300,650 \
+       --virtual-time-budget=9000 --screenshot=docs/rdna3/assets/whole-picture.png docs/rdna3/assets/whole-picture.html -->
+<html lang="en"><head><meta charset="utf-8"><title>freetoken-rdna3: the whole picture</title>
+<style>
+  html, body { margin: 0; background: #ffffff; }
+  .mermaid { margin: 0; padding: 8px; }
+  .mermaid, .mermaid * { color: #000000 !important; }
+  .mermaid svg { font-family: Ubuntu, "DejaVu Sans", Arial, sans-serif; }
+  .mermaid .edgeLabel, .mermaid .edgeLabel * { color: #000000 !important; background: #ffffff !important; }
+  .mermaid .cluster-label *, .mermaid .nodeLabel { color: #000000 !important; }
+  .mermaid .cluster-label, .mermaid .cluster-label * { white-space: nowrap !important; max-width: none !important; }
+</style></head>
+<body><pre class="mermaid">
+flowchart LR
+  subgraph canvas[" "]
+  direction LR
+  client(["Your client<br/>OpenCode, Claude Code, curl"])
+
+  subgraph pc["Your PC: Linux, amdgpu driver, Docker"]
+    direction LR
+    clone["Git clone<br/>rdna3/serve.sh<br/>rdna3/profiles/*.env"]
+    ckpt[("Checkpoint directory<br/>the model's weights<br/>and n-gram tables")]
+    ctr["Container of the image<br/>freetoken-rdna3:latest<br/>―――<br/>ft serve: the API, port 1919<br/>one process per card<br/>ROCm 10.1, PyTorch 2.14<br/>Triton"]
+    ram["System RAM, locked<br/>―――<br/>every expert of the model<br/>conversations pushed<br/>off the cards"]
+    vram["VRAM of the cards<br/>―――<br/>dense weights<br/>the conversations' K/V<br/>the experts used most"]
+    kc[("Kernel cache<br/>a Docker volume,<br/>one per image")]
+  end
+
+  end
+
+  client -- "④ requests in,<br/>answers streamed back" --> ctr
+  clone -- "① docker build<br/>② serve.sh starts it" --> ctr
+  ckpt -- "③ loaded at the start" --> ram
+  ckpt -. "n-gram rows,<br/>on demand" .-> ctr
+  ctr -- "runs the model<br/>on the cards" --> vram
+  ram -- "⑤ experts copied<br/>when a token<br/>needs them" --> vram
+  ctr <-. "compiled GPU kernels" .-> kc
+
+  classDef you fill:#fde7d3,stroke:#e8590c,color:#000000
+  classDef disk fill:#e7f0fd,stroke:#3b76d6,color:#000000
+  classDef soft fill:#e6f6ea,stroke:#2f9e55,color:#000000
+  classDef hard fill:#f3e8fd,stroke:#8250df,color:#000000
+  class client you
+  class clone,ckpt,kc disk
+  class ctr soft
+  class ram,vram hard
+  style pc fill:#ffffff,stroke:#57606a,stroke-dasharray:4 3,color:#000000
+  style canvas fill:#ffffff,stroke:#ffffff
+  linkStyle default stroke:#333333,color:#000000
+</pre>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({ startOnLoad: true, theme: "default", securityLevel: "strict",
+  themeVariables: { edgeLabelBackground: "#ffffff", primaryTextColor: "#000000", lineColor: "#333333", fontSize: "16px" } });</script>
+</body></html>

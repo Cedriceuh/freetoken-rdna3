@@ -3522,7 +3522,7 @@ RAM), ERNIE's pointers to a page that does not hold its variables.
 **131,072 tokens on one card was a setting, not a limit.** The pages gave it as what fits, from one VRAM peak of
 Qwen3.8-Flash-Next NVFP4 on the XT. Measured with `--ctx 262144` on the image of `a4b6e7f`, one server per row and a
 depth sweep to 260k: all six rows (three checkpoints, `xtx` and `xt`) read and answer to 259.8k without an error,
-Qwen4-35B-A3B 5-9 % slower in decode than at 131,072 and Qwen3.8-Flash-Next 18-27 % slower, the VRAM peaking at
+Qwen4-35B-A3B 5-9 % slower in decode than at 131,072 and Qwen3.8-Flash-Next 18-28 % slower, the VRAM peaking at
 21.3-22.0 of 24.0 GiB on the XTX and 17.6-18.2 of 20.0 on the XT
 ([benchmarks.md](benchmarks.md#one-card-with-the-full-262144-tokens---ctx-262144)). The profiles keep 131,072 as
 their default.
@@ -3533,8 +3533,8 @@ their default.
   the XTX peaking at 21.4 GiB. One run; no profile ships this.
 - One start out of nine (EXL3 3.05 bpw on `xtx`, the first with this context on the image) stopped answering at the
   first agent turn of the sweep (a 1,106-token turn on 8,768 cached tokens): one thread of the rank at 100 % CPU for
-  sixteen minutes, nothing in the log, no kernel message. The same command ran three more times without it, once with
-  an empty kernel cache and `PYTHONFAULTHANDLER=1` ready to give the stack. Not explained.
+  sixteen minutes, nothing in the log, no kernel message. The same command ran twice more without it, with
+  `PYTHONFAULTHANDLER=1` ready to give the stack, once on an empty kernel cache. Not explained.
 
 ## 62. Still open
 
