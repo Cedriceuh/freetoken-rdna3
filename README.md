@@ -41,9 +41,9 @@ running together share the cards, and each one is slower.
 
 | Model | RAM locked | Writing | Reading | Agent turn |
 |---|---:|---:|---:|---:|
-| Qwen4-35B-A3B, NVFP4 | 32 GiB | 218-269 tok/s | 6100-7000 tok/s | 0.20-0.24 s |
-| Qwen3.8-Flash-Next, EXL3 3.05 bpw | 63 GiB | 134-168 tok/s | 3480-3770 tok/s | 0.44-0.46 s |
-| Qwen3.8-Flash-Next, NVFP4 | 85 GiB | 107-133 tok/s | 3100-4020 tok/s | 0.56-0.65 s |
+| Qwen4-35B-A3B, NVFP4 | 32 GiB | 181-281 tok/s | 6000-7000 tok/s | 0.20-0.24 s |
+| Qwen3.8-Flash-Next, EXL3 3.05 bpw | 63 GiB | 135-172 tok/s | 3490-3770 tok/s | 0.45-0.46 s |
+| Qwen3.8-Flash-Next, NVFP4 | 85 GiB | 115-142 tok/s | 3160-4030 tok/s | 0.55-0.65 s |
 | ERNIE 5.5 Flash Preview, Q3_K_M | 105 GiB | 22-26 tok/s | 612 tok/s | 4.4-5.1 s |
 
 The ERNIE 5.5 Flash Preview row is its profile `ernie55-q3km` (2 requests at once, 32k tokens each), measured on its
@@ -54,17 +54,17 @@ own prompts and with the RAM its container uses; its other profiles go up to 3 r
 
 | Model | RAM locked | Writing | Reading | Agent turn |
 |---|---:|---:|---:|---:|
-| Qwen4-35B-A3B, NVFP4 | 26 GiB | 159-180 tok/s | 4800-5300 tok/s | 0.25-0.28 s |
-| Qwen3.8-Flash-Next, EXL3 3.05 bpw | 53 GiB | 67-74 tok/s | 2380-2670 tok/s | 0.79-0.91 s |
-| Qwen3.8-Flash-Next, NVFP4 | 74 GiB | 45-54 tok/s | 2360-2890 tok/s | 1.18-1.28 s |
+| Qwen4-35B-A3B, NVFP4 | 26 GiB | 156-179 tok/s | 4800-5200 tok/s | 0.26-0.28 s |
+| Qwen3.8-Flash-Next, EXL3 3.05 bpw | 53 GiB | 68-75 tok/s | 2380-2680 tok/s | 0.79-0.91 s |
+| Qwen3.8-Flash-Next, NVFP4 | 74 GiB | 46-55 tok/s | 2350-2900 tok/s | 1.18-1.28 s |
 
 **One RX 7900 XT** (profile `xt`: 1 request, 131k tokens of context)
 
 | Model | RAM locked | Writing | Reading | Agent turn |
 |---|---:|---:|---:|---:|
-| Qwen4-35B-A3B, NVFP4 | 26 GiB | 138-157 tok/s | 4300-4800 tok/s | 0.30-0.34 s |
-| Qwen3.8-Flash-Next, EXL3 3.05 bpw | 53 GiB | 52-58 tok/s | 2150-2400 tok/s | 0.91-1.04 s |
-| Qwen3.8-Flash-Next, NVFP4 | 74 GiB | 36-42 tok/s | 2170-2620 tok/s | 1.31-1.40 s |
+| Qwen4-35B-A3B, NVFP4 | 26 GiB | 138-157 tok/s | 4400-4700 tok/s | 0.31-0.34 s |
+| Qwen3.8-Flash-Next, EXL3 3.05 bpw | 53 GiB | 54-60 tok/s | 2160-2420 tok/s | 0.90-1.03 s |
+| Qwen3.8-Flash-Next, NVFP4 | 74 GiB | 37-43 tok/s | 2180-2630 tok/s | 1.30-1.39 s |
 
 Every measurement, by model: [Qwen4-35B-A3B](docs/rdna3/qwen4-35b.md), [Qwen3.8-Flash-Next](docs/rdna3/qwen3.8-flash-next.md) ([benchmarks](docs/rdna3/benchmarks.md)), [ERNIE 5.5 Flash Preview](docs/rdna3/ernie55.md).
 

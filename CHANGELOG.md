@@ -85,6 +85,8 @@ What each change measured, and how it was found: [docs/rdna3/journey.md](docs/rd
   24.8 GB a rank), and each expert's gate and up halves are packed straight into the banks instead of through a
   joined copy. The EXL3 3.05 bpw profile with four contexts starts in 88-89 s instead of 97-118 s, the NVFP4 one
   with two in 96 s instead of 124 s. Same tensors, same answers, the same RAM during the load.
+- The depth sweeps, the cold reads and the banner are measured again on this build (the nine rows of the banner and
+  the `--no-mtp` rows of [benchmarks.md](docs/rdna3/benchmarks.md#summary)).
 - The MTP head's drafts score the Latin-script tokens only (`FREETOKEN_DRAFT_VOCAB=latin`, in the two-card
   profiles): 143,589 of 248,320, 99.998-100 % of the tokens of the measured English, code and French answers; the
   verify step keeps the whole head. `xtx-xt-4x262k`, one request: EXL3 3.05 bpw +1.7 % greedy, +1.3 % at T 0.6,

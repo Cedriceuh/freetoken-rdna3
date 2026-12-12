@@ -258,9 +258,9 @@ RAM: locked while serving;
 |---|---:|---:|
 | download | 135 GB | 85 GB |
 | experts in RAM (without the MTP head's) | 63.3 GiB | 42.6 GiB |
-| decode, `xtx-xt` / `xtx` / `xt` | 107-133 / 45-54 / 36-42 tok/s | 134-168 / 67-74 / 52-58 tok/s |
-| reading a new block, `xtx-xt` | 3100-4020 tok/s | 3480-3770 tok/s |
-| agent turn, first token, `xtx-xt` | 0.56-0.65 s | 0.44-0.46 s |
+| decode, `xtx-xt` / `xtx` / `xt` | 115-142 / 46-55 / 37-43 tok/s | 135-172 / 68-75 / 54-60 tok/s |
+| reading a new block, `xtx-xt` | 3160-4030 tok/s | 3490-3770 tok/s |
+| agent turn, first token, `xtx-xt` | 0.55-0.65 s | 0.45-0.46 s |
 | RAM locked, `xtx-xt` / one card | 85 / 74 GiB | 63 / 53 GiB |
 | expert cache per card, `xtx-xt` | 8.1k | 11.3k |
 | agentic benchmark (29 bugs) | 12 and 18 (two runs) | 13 (one run) |

@@ -48,12 +48,12 @@ One request alone, MTP head on, a conversation grown from 9k tokens to the profi
 
 | | Decode | Reading a new block | Agent turn |
 |---|---:|---:|---:|
-| `xtx-xt`, NVFP4 | 107-133 tok/s | 3100-4020 tok/s | 0.56-0.65 s |
-| `xtx-xt`, EXL3 3.05 bpw | 134-168 tok/s | 3480-3770 tok/s | 0.44-0.46 s |
-| `xtx`, NVFP4 | 45-54 tok/s | 2360-2890 tok/s | 1.18-1.28 s |
-| `xtx`, EXL3 3.05 bpw | 67-74 tok/s | 2380-2670 tok/s | 0.79-0.91 s |
-| `xt`, NVFP4 | 36-42 tok/s | 2170-2620 tok/s | 1.31-1.40 s |
-| `xt`, EXL3 3.05 bpw | 52-58 tok/s | 2150-2400 tok/s | 0.91-1.04 s |
+| `xtx-xt`, NVFP4 | 115-142 tok/s | 3160-4030 tok/s | 0.55-0.65 s |
+| `xtx-xt`, EXL3 3.05 bpw | 135-172 tok/s | 3490-3770 tok/s | 0.45-0.46 s |
+| `xtx`, NVFP4 | 46-55 tok/s | 2350-2900 tok/s | 1.18-1.28 s |
+| `xtx`, EXL3 3.05 bpw | 68-75 tok/s | 2380-2680 tok/s | 0.79-0.91 s |
+| `xt`, NVFP4 | 37-43 tok/s | 2180-2630 tok/s | 1.30-1.39 s |
+| `xt`, EXL3 3.05 bpw | 54-60 tok/s | 2160-2420 tok/s | 0.90-1.03 s |
 
 Several requests at once, the MTP head, precision and images: [benchmarks.md](benchmarks.md).
 

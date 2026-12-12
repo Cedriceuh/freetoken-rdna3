@@ -2,7 +2,7 @@
 <!-- Source of social-preview.png (1280x640, the README banner and the repository's social preview). Every figure comes
      from docs/rdna3/benchmarks.md: decode = the depth sweep's TG range (one request, MTP head on, greedy, from 9k
      tokens to the profile's maximum context; a bar's fill goes to the lowest step, its lighter part to the highest,
-     280 tok/s = the full track), PP = the same sweep's new blocks, RAM = memory locked while serving;
+     300 tok/s = the full track), PP = the same sweep's new blocks, RAM = memory locked while serving;
      update both together, then render (fonts: Ubuntu Sans, Ubuntu Sans Mono):
        google-chrome --headless=new --disable-gpu --hide-scrollbars --window-size=1280,640 \
          --screenshot=docs/rdna3/assets/social-preview.png docs/rdna3/assets/social-preview.html -->
@@ -75,9 +75,9 @@
       <div class="fmt">NVFP4</div>
       <div class="size">4-bit experts &nbsp;·&nbsp; 135 GB</div>
       <div class="rows mono">
-<div class="k">XTX+XT</div><div class="track"><div class="ext" style="width: 47.5%"></div><div class="fill" style="width: 38.2%"></div></div><div class="v">107–133<small> tok/s</small></div><div class="sub">PP <b>3.1–4.0k</b> tok/s &nbsp;·&nbsp; RAM <b>83</b> GiB &nbsp;·&nbsp; max context <b>262k</b></div>
-        <div class="k">XTX</div><div class="track"><div class="ext" style="width: 19.3%"></div><div class="fill" style="width: 16.1%"></div></div><div class="v">45–54<small> tok/s</small></div><div class="sub">PP <b>2.4–2.9k</b> tok/s &nbsp;·&nbsp; RAM <b>74</b> GiB &nbsp;·&nbsp; max context <b>131k</b></div>
-        <div class="k">XT</div><div class="track"><div class="ext" style="width: 15.0%"></div><div class="fill" style="width: 12.9%"></div></div><div class="v">36–42<small> tok/s</small></div><div class="sub">PP <b>2.2–2.6k</b> tok/s &nbsp;·&nbsp; RAM <b>74</b> GiB &nbsp;·&nbsp; max context <b>131k</b></div>
+<div class="k">XTX+XT</div><div class="track"><div class="ext" style="width: 47.3%"></div><div class="fill" style="width: 38.3%"></div></div><div class="v">115–142<small> tok/s</small></div><div class="sub">PP <b>3.2–4.0k</b> tok/s &nbsp;·&nbsp; RAM <b>85</b> GiB &nbsp;·&nbsp; max context <b>262k</b></div>
+        <div class="k">XTX</div><div class="track"><div class="ext" style="width: 18.3%"></div><div class="fill" style="width: 15.3%"></div></div><div class="v">46–55<small> tok/s</small></div><div class="sub">PP <b>2.4–2.9k</b> tok/s &nbsp;·&nbsp; RAM <b>74</b> GiB &nbsp;·&nbsp; max context <b>131k</b></div>
+        <div class="k">XT</div><div class="track"><div class="ext" style="width: 14.3%"></div><div class="fill" style="width: 12.3%"></div></div><div class="v">37–43<small> tok/s</small></div><div class="sub">PP <b>2.2–2.6k</b> tok/s &nbsp;·&nbsp; RAM <b>74</b> GiB &nbsp;·&nbsp; max context <b>131k</b></div>
       </div>
       <div class="ref mono">RadixArk/Qwen3.8-Flash-Next-NVFP4</div>
     </div>
@@ -86,9 +86,9 @@
       <div class="fmt">EXL3 3.05 bpw</div>
       <div class="size">3-bit experts &nbsp;·&nbsp; 85 GB</div>
       <div class="rows mono">
-        <div class="k">XTX+XT</div><div class="track"><div class="ext" style="width: 60.0%"></div><div class="fill" style="width: 47.9%"></div></div><div class="v">134–168<small> tok/s</small></div><div class="sub">PP <b>3.5–3.8k</b> tok/s &nbsp;·&nbsp; RAM <b>62</b> GiB &nbsp;·&nbsp; max context <b>262k</b></div>
-        <div class="k">XTX</div><div class="track"><div class="ext" style="width: 26.4%"></div><div class="fill" style="width: 23.9%"></div></div><div class="v">67–74<small> tok/s</small></div><div class="sub">PP <b>2.4–2.7k</b> tok/s &nbsp;·&nbsp; RAM <b>53</b> GiB &nbsp;·&nbsp; max context <b>131k</b></div>
-        <div class="k">XT</div><div class="track"><div class="ext" style="width: 20.7%"></div><div class="fill" style="width: 18.6%"></div></div><div class="v">52–58<small> tok/s</small></div><div class="sub">PP <b>2.1–2.4k</b> tok/s &nbsp;·&nbsp; RAM <b>53</b> GiB &nbsp;·&nbsp; max context <b>131k</b></div>
+        <div class="k">XTX+XT</div><div class="track"><div class="ext" style="width: 57.3%"></div><div class="fill" style="width: 45.0%"></div></div><div class="v">135–172<small> tok/s</small></div><div class="sub">PP <b>3.5–3.8k</b> tok/s &nbsp;·&nbsp; RAM <b>63</b> GiB &nbsp;·&nbsp; max context <b>262k</b></div>
+        <div class="k">XTX</div><div class="track"><div class="ext" style="width: 25.0%"></div><div class="fill" style="width: 22.7%"></div></div><div class="v">68–75<small> tok/s</small></div><div class="sub">PP <b>2.4–2.7k</b> tok/s &nbsp;·&nbsp; RAM <b>53</b> GiB &nbsp;·&nbsp; max context <b>131k</b></div>
+        <div class="k">XT</div><div class="track"><div class="ext" style="width: 20.0%"></div><div class="fill" style="width: 18.0%"></div></div><div class="v">54–60<small> tok/s</small></div><div class="sub">PP <b>2.2–2.4k</b> tok/s &nbsp;·&nbsp; RAM <b>53</b> GiB &nbsp;·&nbsp; max context <b>131k</b></div>
       </div>
       <div class="ref mono">turboderp/Qwen3.8-Flash-Next-exl3</div>
     </div>
@@ -97,9 +97,9 @@
       <div class="fmt">NVFP4</div>
       <div class="size">4-bit experts &nbsp;·&nbsp; 47 GB</div>
       <div class="rows mono">
-        <div class="k">XTX+XT</div><div class="track"><div class="ext" style="width: 96.1%"></div><div class="fill" style="width: 77.9%"></div></div><div class="v">218–269<small> tok/s</small></div><div class="sub">PP <b>6.1–7.0k</b> tok/s &nbsp;·&nbsp; RAM <b>32</b> GiB &nbsp;·&nbsp; max context <b>262k</b></div>
-        <div class="k">XTX</div><div class="track"><div class="ext" style="width: 64.3%"></div><div class="fill" style="width: 56.8%"></div></div><div class="v">159–180<small> tok/s</small></div><div class="sub">PP <b>4.8–5.3k</b> tok/s &nbsp;·&nbsp; RAM <b>26</b> GiB &nbsp;·&nbsp; max context <b>131k</b></div>
-        <div class="k">XT</div><div class="track"><div class="ext" style="width: 56.1%"></div><div class="fill" style="width: 49.3%"></div></div><div class="v">138–157<small> tok/s</small></div><div class="sub">PP <b>4.3–4.8k</b> tok/s &nbsp;·&nbsp; RAM <b>26</b> GiB &nbsp;·&nbsp; max context <b>131k</b></div>
+        <div class="k">XTX+XT</div><div class="track"><div class="ext" style="width: 93.7%"></div><div class="fill" style="width: 60.3%"></div></div><div class="v">181–281<small> tok/s</small></div><div class="sub">PP <b>6.0–7.0k</b> tok/s &nbsp;·&nbsp; RAM <b>32</b> GiB &nbsp;·&nbsp; max context <b>262k</b></div>
+        <div class="k">XTX</div><div class="track"><div class="ext" style="width: 59.7%"></div><div class="fill" style="width: 52.0%"></div></div><div class="v">156–179<small> tok/s</small></div><div class="sub">PP <b>4.8–5.2k</b> tok/s &nbsp;·&nbsp; RAM <b>26</b> GiB &nbsp;·&nbsp; max context <b>131k</b></div>
+        <div class="k">XT</div><div class="track"><div class="ext" style="width: 52.3%"></div><div class="fill" style="width: 46.0%"></div></div><div class="v">138–157<small> tok/s</small></div><div class="sub">PP <b>4.4–4.7k</b> tok/s &nbsp;·&nbsp; RAM <b>26</b> GiB &nbsp;·&nbsp; max context <b>131k</b></div>
       </div>
       <div class="ref mono">RadixArk/Qwen4-35B-A3B-NVFP4</div>
     </div>

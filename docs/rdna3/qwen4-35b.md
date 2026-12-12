@@ -192,21 +192,23 @@ decode over 256 tokens, PP the speed of reading the new block, the turn the time
 
 | Depth | `xtx-xt` TG | PP new | turn | `xtx` TG | PP new | turn | `xt` TG | PP new | turn |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 8.8k | 226.6 | 7027 | 0.20 s | 159.0 | 4962 | 0.26 s | 137.9 | 4448 | 0.30 s |
-| 16.0k | 231.9 | 6734 | 0.20 s | 164.8 | 5300 | 0.25 s | 143.1 | 4741 | 0.30 s |
-| 25.0k | 244.3 | 6948 | 0.21 s | 173.1 | 5326 | 0.26 s | 151.2 | 4794 | 0.31 s |
-| 40.0k | 217.6 | 7001 | 0.21 s | 159.4 | 5104 | 0.27 s | 138.8 | 4578 | 0.32 s |
-| 59.9k | 226.9 | 6687 | 0.21 s | 179.8 | 4987 | 0.27 s | 157.2 | 4476 | 0.33 s |
-| 86.9k | 238.1 | 6601 | 0.22 s | 179.2 | 4908 | 0.28 s | 156.6 | 4387 | 0.34 s |
-| 122.9k / 123.9k | 269.4 | 6667 | 0.22 s | 179.5 | 4828 | 0.28 s | 157.2 | 4336 | 0.33 s |
-| 164.8k | 265.9 | 6353 | 0.23 s | | | | | | |
-| 206.8k | 257.9 | 6179 | 0.24 s | | | | | | |
-| 259.8k | 267.4 | 6061 | 0.24 s | | | | | | |
+| 8.8k | 222.4 | 6772 | 0.20 s | 156.3 | 4843 | 0.26 s | 137.7 | 4376 | 0.31 s |
+| 16.0k | 237.2 | 6475 | 0.20 s | 162.7 | 5132 | 0.26 s | 143.3 | 4627 | 0.31 s |
+| 25.0k | 246.8 | 6676 | 0.21 s | 168.4 | 5202 | 0.27 s | 151.3 | 4735 | 0.31 s |
+| 40.0k | 180.7 | 6998 | 0.21 s | 158.1 | 5098 | 0.27 s | 138.8 | 4595 | 0.33 s |
+| 59.9k | 236.7 | 6680 | 0.22 s | 179.3 | 4978 | 0.27 s | 157.4 | 4510 | 0.33 s |
+| 86.9k | 218.2 | 6529 | 0.22 s | 178.5 | 4887 | 0.28 s | 156.2 | 4419 | 0.34 s |
+| 122.9k / 123.9k | 270.9 | 6638 | 0.22 s | 179.3 | 4804 | 0.28 s | 157.0 | 4358 | 0.34 s |
+| 164.8k | 269.1 | 6301 | 0.23 s | | | | | | |
+| 206.8k | 267.8 | 6129 | 0.24 s | | | | | | |
+| 259.8k | 280.9 | 5990 | 0.24 s | | | | | | |
 
-TG and PP in tok/s. Decode does not slow down with depth on any of the three. On the same servers,
+TG and PP in tok/s. Decode does not slow down with depth on any of the three; on two cards it follows how many of
+the head's drafts each step's text lets it keep (181 tok/s on the 40k step, 281 on the last). On the same servers,
 `rdna3/bench/quick_bench.py` (three runs each: 512 tokens on a short prompt, a cold 8.35k-token read, an agent turn)
-gave 164-167 tok/s, 1.20-1.24 s and 0.21-0.22 s on `xtx-xt`; 130-138 tok/s, 1.69-1.71 s and 0.26-0.27 s on `xtx`;
-118-120 tok/s, 1.88-1.90 s and 0.32 s on `xt`. No error in the servers' logs.
+gave 155-172 tok/s, 1.28-1.58 s and 0.21-0.22 s on `xtx-xt`; 128-134 tok/s, 1.76-1.80 s (and one read
+of 3.89 s, not seen again in eight more runs: 1.69-1.82 s) and 0.27-0.30 s on `xtx`; 115-117 tok/s, 1.92-1.95 s
+and 0.32-0.33 s on `xt`. No error in the servers' logs.
 
 ## Memory
 

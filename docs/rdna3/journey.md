@@ -3484,6 +3484,19 @@ two or three with several sub-agents on six conversations at once, not seen with
 - **Left for Qwen4:** each rank still reads every expert whole to keep its slice. Gate and up are cut on rows, which
   are contiguous bytes of each tensor (two thirds of the expert bytes); down is cut on its packed columns.
 
+- **Measured again for the release, on the image built from this tree** (a first server per row to compile the
+  kernels, a second for three `quick_bench.py` runs and the two-pass depth sweep): the nine rows of the banner and
+  the three `--no-mtp` rows of benchmarks.md. Qwen3.8-Flash-Next NVFP4 `xtx-xt` 115-142 tok/s (107-133 in the docs
+  before), EXL3 3.05 bpw 135-172 (134-168); Qwen4-35B-A3B `xtx-xt` 181-281 (218-269): its 40k step gives 180.7
+  tok/s where the docs had 217.6, and the image before this work gives 179.8 on the same step the same morning, so
+  the step moved with an earlier commit, not with this one. The banner's full track went from 280 to 300 tok/s; its
+  RAM figures for Flash-Next on two cards, 83 and 62 GiB, were behind the docs' 85 and 63 (85.1 and 63.4 measured).
+  One cold 8.35k read of Qwen4 on `xtx` took 3.89 s against 1.76-1.80 s; ten more runs, two of them with 500 MiB
+  taken on the card beside the server, gave 1.69-1.82 s.
+- **A buffer freed under the reader, found on rereading:** the consumer's `trim` could close a buffer the reader had
+  just taken and held no view of yet, when no later shard was of its size. The pool now keeps the last buffer it
+  handed out; a test takes one, trims, and writes to it.
+
 ## 60. A non-streamed request read to the end for a client that had left (2026-12-12)
 
 - **Seen** while testing section 57: a client that gave up on a non-streamed request left the server reading its
