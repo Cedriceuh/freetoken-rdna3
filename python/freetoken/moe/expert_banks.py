@@ -96,7 +96,7 @@ def build_expert_banks(
     ``layers`` fills only those bank layers (the ones ``method`` serves, for experts of several
     formats): pieces of other layers are skipped and the other layers' sources are None.
     """
-    from freetoken.moe.host_banks import LayerCompletionTracker, PinPipeline, pin_banks
+    from freetoken.moe.host_banks import LayerCompletionTracker, PinPipeline, Prefault, pin_banks
     from freetoken.moe.legacy_format import legacy_format_for
 
     kernel = method.kernel
@@ -134,6 +134,9 @@ def build_expert_banks(
             kind=method.kind, kernel=kernel.name, layout=layout,
         )
 
+    prefault = None
+    position = {l: i for i, l in enumerate(ids)}
+
     def _fill(sink) -> None:
         tracker = LayerCompletionTracker(E, hb, sink) if sink is not None else None
         # a reader that skips a layer or mislabels a piece must fail here, not serve uninitialized rows
@@ -147,6 +150,8 @@ def build_expert_banks(
             if written[layer_id, e0:e1].any():
                 raise ValueError(f"expert rows written more than once: layer {layer_id}, experts {e0}:{e1}")
             written[layer_id, e0:e1] = 1
+            if prefault is not None:
+                prefault.reach(position.get(layer_id, 0))
             out = {role: banks[role][layer_id][e0:e1] for role in specs}
             got = method.pack(piece, out)
             for role, values in got.items():
@@ -160,12 +165,19 @@ def build_expert_banks(
             raise ValueError(f"expert banks were not filled: {len(missing)} (layer, expert) rows missing (first {missing[:4]})")
 
     if layer_sink is not None:
-        _fill(layer_sink)
-    elif torch.cuda.is_available() and not resident:
-        with PinPipeline() as pins:
-            _fill(pins)
+        _fill(layer_sink)  # the converter writes each layer out and releases it: its pages come and go with the fill
     else:
-        _fill(None)
+        # every bank gets filled: its pages are faulted in a few layers ahead of the fill
+        prefault = Prefault([[hb[role][l] for role in specs] for l in ids]) if hb is not None else None
+        try:
+            if torch.cuda.is_available() and not resident:
+                with PinPipeline() as pins:
+                    _fill(pins)
+            else:
+                _fill(None)
+        finally:
+            if prefault is not None:
+                prefault.close()
 
     return ExpertBanks(
         legacy_format_for(method.kind, kernel.name), _sources(),

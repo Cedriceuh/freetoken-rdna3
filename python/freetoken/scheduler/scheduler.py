@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, List, NamedTuple, NoReturn, Set, Tuple, TypeAl
 
 import torch
 from freetoken.core import Batch, Req
+from freetoken.engine.vram_guard import PrefillVramGuard
 from freetoken.env import ENV
 from freetoken.gpu_select import gpu_identity
 from freetoken.message import (
@@ -48,6 +49,7 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 _DECODE_INTERLEAVE = int(os.environ.get("FREETOKEN_DECODE_INTERLEAVE", "0"))
+_VRAM_STARVED_PASSES = 600
 # FREETOKEN_DECODE_INTERLEAVE_LONG=1: the credit follows only a chunk that leaves prompt to read (a long read), so a
 # turn read in one chunk (an agent's tool output) never waits behind other requests' decode steps
 _INTERLEAVE_LONG = os.environ.get("FREETOKEN_DECODE_INTERLEAVE_LONG", "0") == "1"
@@ -169,6 +171,17 @@ class Scheduler(SchedulerIOMixin):
 
         # Initialize the I/O mixin
         super().__init__(config, self.engine.tp_cpu_group)
+        # FREETOKEN_PREFILL_VRAM_GUARD (default 1; needs the allocator's cap, FREETOKEN_VRAM_MARGIN_MIB): a prefill chunk
+        # is sized by the VRAM left on the fuller card when it is scheduled, instead of running a rank out of memory
+        self._vram_guard: PrefillVramGuard | None = None
+        self._vram_budget: int | None = None  # the guard's last answer, asked again after a prefill or 32 passes
+        self._vram_budget_age = 0
+        self._vram_pass = 0
+        self._vram_starved = 0  # passes in a row without the VRAM for any prefill chunk
+        cap = getattr(self.engine, "vram_cap", None)
+        if cap is not None and os.environ.get("FREETOKEN_PREFILL_VRAM_GUARD", "1") != "0":
+            tp = config.tp_info
+            self._vram_guard = PrefillVramGuard(cap, self.engine.tp_cpu_group, tp.rank, tp.size, logger.info)
 
     def _moe_stats_line(self) -> str | None:
         # on the engine stream, so the read and the zeroing fall between decode replays
@@ -1088,11 +1101,17 @@ class Scheduler(SchedulerIOMixin):
         # the requests already decoding get up to N decode steps before the next chunk, so a long read by one agent
         # (a 16k chunk takes seconds) no longer freezes the others for its whole duration.
         batch = None
+        guard = getattr(self, "_vram_guard", None)  # stub schedulers in tests have none
+        if guard is not None:
+            # the allocator's cap follows the card while requests run (a rank's own allocator: no collective)
+            self._vram_pass = (self._vram_pass + 1) & 127
+            if self._vram_pass == 0:
+                guard.cap.refresh()
         if _DECODE_INTERLEAVE and self._decode_credit > 0:
             batch = self.decode_manager.schedule_next_batch()
             self._decode_credit = self._decode_credit - 1 if batch is not None else 0
         if batch is None:
-            batch = self.prefill_manager.schedule_next_batch(self.prefill_budget)
+            batch = self.prefill_manager.schedule_next_batch(self._prefill_budget_now())
             if batch is not None and _DECODE_INTERLEAVE and (
                     not _INTERLEAVE_LONG or any(isinstance(r, ChunkedReq) for r in batch.reqs)):
                 self._decode_credit = _DECODE_INTERLEAVE
@@ -1103,6 +1122,47 @@ class Scheduler(SchedulerIOMixin):
         forward_input = self._prepare_batch(batch)
         self._report_prompt_admissions(batch)
         return forward_input
+
+    def _prefill_budget_now(self) -> int:
+        """The prefill chunk for this pass: the configured one, or what the VRAM guard lets through. Every rank asks at
+        the same passes (the pending list and the pass count are the same on all of them): the guard's answer is a
+        collective."""
+        guard = getattr(self, "_vram_guard", None)
+        if guard is None:
+            return self.prefill_budget
+        if not self.prefill_manager.pending_list:
+            self._vram_budget = None  # asked again for the next prompt: the cards moved meanwhile
+            return self.prefill_budget
+        self._vram_budget_age += 1
+        if self._vram_budget is None or self._vram_budget_age >= 32:
+            self._vram_budget = guard.budget(self.prefill_budget)
+            self._vram_budget_age = 0
+        if self._vram_budget == 0:
+            self._vram_starved += 1
+            self._refuse_prefills(guard.starved_reason(), give_up=self._vram_starved >= _VRAM_STARVED_PASSES)
+            self._vram_budget = None  # a refusal is never kept: the next pass, or the next prompt, asks the cards again
+            return 0
+        self._vram_starved = 0
+        return min(self._vram_budget, self.prefill_budget)
+
+    def _refuse_prefills(self, reason: str, give_up: bool) -> None:
+        """No card has the VRAM for a prefill chunk: the prompts not started get an error now (a forward that runs out of
+        memory would end the rank and every request with it); one already read in part waits for the VRAM to come back,
+        _VRAM_STARVED_PASSES scheduling passes at most (~30 s on an otherwise idle server), then gets the error too."""
+        pending = self.prefill_manager.pending_list
+        refused = [p.uid for p in pending if p.chunked_req is None or give_up]
+        if give_up:
+            for p in [p for p in pending if p.chunked_req is not None]:
+                # as a client's abort: the chunks already read give their pages and slots back
+                self._process_one_msg(AbortBackendMsg(uid=p.uid))
+                self._pending_abort_acks.discard(p.uid)
+            self._vram_starved = 0
+        self.prefill_manager.pending_list = [p for p in self.prefill_manager.pending_list if p.uid not in refused]
+        if refused:
+            logger.warning_rank0(f"{len(refused)} request(s) refused: {reason}")
+            self.send_result([ErrorReplyMsg(uid=uid, error=reason, code="insufficient_vram") for uid in refused])
+        if self.prefill_manager.pending_list and not self.decode_manager.runnable:
+            time.sleep(0.05)  # nothing else to run: do not spin on the wait
 
     def _report_prompt_admissions(self, batch: Batch) -> None:
         """Publish first-prefill accounting only after batch preparation succeeded.
@@ -1142,7 +1202,13 @@ class Scheduler(SchedulerIOMixin):
             self.cache_manager.snapshot_toolcall_anchor(batch.reqs)
         if batch.phase == "verify":
             return self.spec.verify_step(batch, sample_args)
+        guard = getattr(self, "_vram_guard", None) if batch.is_prefill else None
+        if guard is not None:
+            guard.begin()
         forward_output = self.engine.forward_batch(batch, sample_args)
+        if guard is not None:
+            guard.end(batch.log_new_tokens, len(batch.reqs))
+            self._vram_budget = None  # the peak may have moved the estimate, and the cards' state moved
         if forward_output.n_acc_gpu is not None:
             # spec_decode verify step: the target's tokens after each row land at L+1..L+m (rows past n_acc are
             # overwritten later), then the draft right after the last kept one, at L+1+n_acc

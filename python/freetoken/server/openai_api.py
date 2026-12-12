@@ -25,6 +25,8 @@ from .function_call_parser import ToolCallItem
 from .request_logger import log_request
 from .generation import (
     BACKEND_FAILED,
+    INSUFFICIENT_VRAM,
+    ClientGone,
     DEFAULT_MAX_OUTPUT_TOKENS,
     ContentDelta,
     GenDone,
@@ -37,6 +39,7 @@ from .generation import (
     ToolCallStart,
     generate_events,
     generate_full,
+    until_client_gone,
     prerender_error,
     render_messages,
     resolve_sampling,
@@ -227,7 +230,9 @@ async def handle_chat_completion(
         return StreamingResponse(chunks, media_type="text/event-stream")
 
     try:
-        result = await generate_full(uid, spec, state, source="/v1/chat/completions")
+        result = await until_client_gone(generate_full(uid, spec, state, source="/v1/chat/completions"), state, request, uid)
+    except ClientGone:
+        return JSONResponse({}, status_code=499)  # nobody reads it
     except GenerationError as exc:
         return _reply_error_response(str(exc), exc.code)
     message: dict[str, Any] = {"role": "assistant", "content": result.content}
@@ -592,12 +597,13 @@ async def stream_completion_chunks(uid: int, req: CompletionRequest, state: Any)
 
 
 def _reply_error_type(code: str | None) -> str:
-    return "server_error" if code == BACKEND_FAILED else "invalid_request_error"
+    return "server_error" if code in (BACKEND_FAILED, INSUFFICIENT_VRAM) else "invalid_request_error"
 
 
 def _reply_error_response(message: str, code: str | None) -> JSONResponse:
-    """A failed generation reply: a dead backend is a server fault (500), anything else a bad request."""
-    status = 500 if code == BACKEND_FAILED else 400
+    """A failed generation reply: a dead backend is a server fault (500), a card without the VRAM to read the prompt a
+    passing one (503: the same request can pass later), anything else a bad request."""
+    status = 500 if code == BACKEND_FAILED else 503 if code == INSUFFICIENT_VRAM else 400
     return create_error_response(message, status_code=status, err_type=_reply_error_type(code), code=code)
 
 

@@ -36,9 +36,10 @@ from freetoken.moe.pool_policy import group_layers, make_pools, pool_of_layer, r
 from freetoken.utils import align_ceil, init_logger, is_sm100_family, is_sm90_family, mem_GB, release_cached_vram, torch_dtype
 
 from .config import EngineConfig
-from .graph import GraphRunner, _determine_cuda_graph_bs, get_free_memory
+from .graph import GraphRunner, _determine_cuda_graph_bs
 from .sample import BatchSamplingArgs, Sampler
 from .spec_protocol import SpecRuntime
+from .vram_guard import VramCap, free_vram, vram_used_by_driver
 from freetoken.kvcache import create_kv_pool, resolve_pool_class
 from freetoken.kvcache.format import FP8_DS_MLA, NONE, NVFP4_DS_MLA, KVFormat
 from freetoken.kvcache.base import CacheRebuildRejected
@@ -587,22 +588,10 @@ class ForwardOutput(NamedTuple):
     n_acc_cpu: torch.Tensor | None = None
 
 
-def _vram_used_by_driver(device: torch.device) -> int | None:
-    """VRAM in use on the card as the driver counts it (every process, the desktop's buffers included), from sysfs;
-    None where it cannot be read. On ROCm the free memory HIP reports leaves out the graphics stack's buffers: 0.66 to
-    1.8 GiB of a desktop on the 7900 XTX that drives the display, the same day."""
-    try:
-        props = torch.cuda.get_device_properties(device)
-        bdf = f"{props.pci_domain_id:04x}:{props.pci_bus_id:02x}:{props.pci_device_id:02x}.0"
-        with open(f"/sys/bus/pci/devices/{bdf}/mem_info_vram_used") as f:
-            return int(f.read())
-    except (OSError, AttributeError, ValueError):
-        return None
-
-
-def _cap_torch_vram(device: torch.device) -> None:
+def _cap_torch_vram(device: torch.device) -> VramCap | None:
     """FREETOKEN_VRAM_MARGIN_MIB (default 512 on ROCm, 0 = off): cap the torch allocator so the card keeps that much
-    free. Set once the engine is built: what lives outside torch then (the HIP runtime, RCCL, the loaded kernel
+    free. Set once the engine is built, then kept in step with the card by the scheduler's prefill guard (the returned
+    VramCap, engine/vram_guard.py): what lives outside torch (the HIP runtime, RCCL, the loaded kernel
     modules -- 2 MiB each on ROCm --, the kernels' scratch, a desktop's buffers) is measured as the card's used VRAM
     minus torch's reserved and left out, and the allocator gets the rest minus the margin. A prefill whose temporaries
     reach the cap makes the allocator release its cached blocks and retry (or raise a plain out-of-memory error) before
@@ -611,17 +600,21 @@ def _cap_torch_vram(device: torch.device) -> None:
     margin = int(os.environ.get("FREETOKEN_VRAM_MARGIN_MIB", "512" if torch.version.hip is not None else "0")) << 20
     free, total = torch.cuda.mem_get_info(device)
     reserved = torch.cuda.memory_reserved(device)
-    used = max(total - free, _vram_used_by_driver(device) or 0)
+    used = max(total - free, vram_used_by_driver(device) or 0)
     outside = used - reserved
     logger.info(
         f"VRAM at start (rank {get_tp_info().rank}): total {total >> 20} MiB, used {used >> 20} (HIP's free "
         f"{free >> 20}), torch reserved {reserved >> 20} (allocated {torch.cuda.memory_allocated(device) >> 20}), "
         f"outside torch {outside >> 20}"
     )
-    if margin > 0:
-        cap = total - outside - margin
-        torch.cuda.set_per_process_memory_fraction(cap / total, device)
-        logger.info(f"torch allocator capped at {cap >> 20} MiB (FREETOKEN_VRAM_MARGIN_MIB={margin >> 20})")
+    if margin <= 0:
+        return None
+    cap = VramCap(device, margin)
+    cap.measure_held()
+    cap.refresh(min_move=0)
+    logger.info(f"torch allocator capped at {cap.cap >> 20} MiB (FREETOKEN_VRAM_MARGIN_MIB={margin >> 20}); "
+                f"{cap.held >> 20} MiB of it held by the CUDA graphs' pools, {cap.headroom() >> 20} MiB left for a prefill")
+    return cap
 
 
 class Engine:
@@ -818,7 +811,7 @@ class Engine:
             self._warmup_prefill()
         self._warm_sparse_sampling(config)
         _lock_memory()
-        _cap_torch_vram(self.device)
+        self.vram_cap = _cap_torch_vram(self.device)
 
     def _init_communication(self, config: EngineConfig) -> torch.distributed.ProcessGroup:
         use_pynccl = config.use_pynccl
@@ -1471,7 +1464,7 @@ class Engine:
         torch.cuda.synchronize(self.device)
         release_cached_vram()
         torch.cuda.reset_peak_memory_stats(self.device)
-        free_memory = get_free_memory(self.device)
+        free_memory = free_vram(self.device)  # the driver's count: a desktop's buffers are not in HIP's
         self._local_free = free_memory
         free_mem_tensor = torch.tensor([free_memory, -free_memory], device="cpu", dtype=torch.int64)
         torch.distributed.all_reduce(

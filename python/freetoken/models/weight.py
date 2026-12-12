@@ -34,32 +34,152 @@ _ST_DTYPE = {
     "F8_E4M3": torch.float8_e4m3fn, "F8_E5M2": torch.float8_e5m2, "F8_E8M0": torch.float8_e8m0fnu,
 }
 _ODIRECT_BLK = 4096
+# FREETOKEN_SHARD_READ_EXTENTS (default 1): the parallel expert reader reads, of each shard, the byte ranges of the
+# expert tensors only; 0 reads every shard whole
+_READ_EXTENTS = os.environ.get("FREETOKEN_SHARD_READ_EXTENTS", "1") != "0"
 
 
-def _read_shard_odirect_parallel(path: str, workers: int, chunk: int) -> mmap.mmap:
-    """Read a whole shard into a page-aligned mmap via CHUNKED multi-threaded O_DIRECT.
+def _idle(buf: mmap.mmap) -> bool:
+    """Whether nothing reads from ``buf`` any more: CPython refuses to resize a map with a buffer exported, and
+    a tensor made over a memoryview of it holds one for as long as its storage lives. Same size: nothing moves."""
+    try:
+        buf.resize(len(buf))
+    except BufferError:
+        return False
+    return True
+
+
+def _idle_probe_works() -> bool:
+    probe = mmap.mmap(-1, mmap.PAGESIZE)
+    try:
+        held = torch.frombuffer(memoryview(probe)[:8], dtype=torch.uint8).view(2, 4)
+        busy = not _idle(probe)
+        del held
+        return busy and _idle(probe)
+    except Exception:
+        return False
+
+
+class _ShardBuffers:
+    """Read buffers of the parallel expert reader, handed out again once no tensor reads from them.
+
+    A buffer mapped anew for every shard has each of its pages faulted in and zeroed by the kernel under the
+    O_DIRECT read, which costs as much as the read itself (one reader over 68 GB of shards on an NVMe that gives
+    3.3 GB/s: 1.74 GB/s with fresh buffers, 3.26 GB/s with these). A buffer serves again only a shard of about its
+    size (up to a quarter smaller), and an idle one that fits no shard still to come is freed at once, as a buffer
+    of its own was: kept, the pages of a 32.6 GB shard (EXL3 3.05 bpw) stayed in RAM to the end of the load.
+    FREETOKEN_SHARD_BUF_REUSE=0 maps one per shard."""
+
+    def __init__(self):
+        self._lent: list[mmap.mmap] = []
+        self._coming: list[int] | None = None  # sizes still to be asked for, when the reader said (expect)
+        self._reading: mmap.mmap | None = None  # the last one handed out: the reader may not hold a view of it yet
+        self._lock = threading.Lock()  # take: the reader's thread; trim: the consumer's
+        self.mapped = 0  # buffers mapped so far
+        self.read_bytes = 0  # bytes asked from the disk so far
+        self.reuse = os.environ.get("FREETOKEN_SHARD_BUF_REUSE", "1") != "0" and _idle_probe_works()
+
+    @staticmethod
+    def _fits(buf: mmap.mmap, nbytes: int) -> bool:
+        return nbytes <= len(buf) <= nbytes + nbytes // 4
+
+    def expect(self, sizes: list[int]) -> None:
+        """The sizes ``take`` will be called with, in order."""
+        self._coming = list(sizes)
+
+    def _free_idle_misfits(self, also_fit: int | None = None) -> None:
+        kept = []
+        for buf in self._lent:
+            wanted = buf is self._reading or any(self._fits(buf, n) for n in self._coming or ())
+            if wanted or (also_fit is not None and self._fits(buf, also_fit)) or not _idle(buf):
+                kept.append(buf)
+            else:
+                buf.close()
+        self._lent = kept
+
+    def trim(self) -> None:
+        """Frees the idle buffers no shard still to come can use; called when the consumer is done with a shard."""
+        if self.reuse and self._coming is not None:
+            with self._lock:
+                self._free_idle_misfits()
+
+    def take(self, nbytes: int) -> mmap.mmap:
+        """A buffer of at least ``nbytes``; called by the one reader thread."""
+        if not self.reuse:
+            self.mapped += 1
+            return mmap.mmap(-1, nbytes)
+        with self._lock:
+            if self._coming is not None and nbytes in self._coming:
+                self._coming.remove(nbytes)
+            self._reading = None  # the one before is in the queue, a view of it with it
+            self._free_idle_misfits(also_fit=nbytes)  # with no list of what comes, every idle buffer of another size
+            for buf in self._lent:
+                if self._fits(buf, nbytes) and _idle(buf):
+                    self._reading = buf
+                    return buf
+            # an eighth more than asked: shards of one layout differ by a header's length
+            buf = mmap.mmap(-1, (nbytes + nbytes // 8 + _ODIRECT_BLK - 1) // _ODIRECT_BLK * _ODIRECT_BLK)
+            self._lent.append(buf)
+            self.mapped += 1
+            self._reading = buf
+            return buf
+
+    def close(self) -> None:
+        with self._lock:
+            lent, self._lent = self._lent, []
+        for buf in lent:
+            if _idle(buf):
+                buf.close()  # one still read from goes with its last tensor
+
+
+_EXTENT_GAP = 1 << 20  # a hole between two wanted ranges smaller than this is read through
+
+
+def _extents(ranges: list[tuple[int, int]], limit: int) -> list[tuple[int, int]]:
+    """The byte ranges ``[b, e)`` of a file as O_DIRECT extents: sorted, widened to whole blocks (inside
+    ``limit``, itself a whole number of blocks), merged where they touch or leave a small hole."""
+    out: list[tuple[int, int]] = []
+    for b, e in sorted(ranges):
+        if e <= b:
+            continue
+        lo = b // _ODIRECT_BLK * _ODIRECT_BLK
+        hi = min(limit, (e + _ODIRECT_BLK - 1) // _ODIRECT_BLK * _ODIRECT_BLK)
+        if out and lo - out[-1][1] < _EXTENT_GAP:
+            out[-1] = (out[-1][0], max(out[-1][1], hi))
+        else:
+            out.append((lo, hi))
+    return out
+
+
+def _read_shard_odirect_parallel(path: str, workers: int, chunk: int, pool: _ShardBuffers | None = None,
+                                 ranges: list[tuple[int, int]] | None = None) -> mmap.mmap:
+    """Read a shard into a page-aligned mmap via CHUNKED multi-threaded O_DIRECT.
     Multi-threading one fd scales even for single-shard checkpoints (measured ~7x at 8
     threads): the kernel issues the parallel preads at high queue depth. DMA bypasses the
-    page cache, so there's nothing to drop afterwards."""
+    page cache, so there's nothing to drop afterwards. With ``pool`` the buffer comes from it
+    (and may be longer than the shard). With ``ranges`` (byte ranges of the file) only those
+    are read, at their own offsets: the rest of the buffer holds whatever it held."""
     size = os.path.getsize(path)
     asize = ((size + _ODIRECT_BLK - 1) // _ODIRECT_BLK) * _ODIRECT_BLK
-    buf = mmap.mmap(-1, asize)
+    buf = mmap.mmap(-1, asize) if pool is None else pool.take(asize)
     mv = memoryview(buf)
     fd = os.open(path, os.O_RDONLY | os.O_DIRECT)
-    offs = list(range(0, size, chunk))
+    spans = [(0, asize)] if ranges is None else _extents(ranges, asize)
+    jobs = [(o, min(chunk, hi - o)) for lo, hi in spans for o in range(lo, hi, chunk)]
+    if pool is not None:
+        pool.read_bytes += sum(want for _, want in jobs)
 
-    def rd(o):
-        want = min(chunk, asize - o)
-        want = min(want, ((size - o + _ODIRECT_BLK - 1) // _ODIRECT_BLK) * _ODIRECT_BLK)
+    def rd(job):
+        o, want = job
         os.preadv(fd, [mv[o:o + want]], o)
 
     try:
-        if len(offs) <= 1:
-            for o in offs:
-                rd(o)
+        if len(jobs) <= 1:
+            for job in jobs:
+                rd(job)
         else:
             with ThreadPoolExecutor(workers) as ex:
-                list(ex.map(rd, offs))
+                list(ex.map(rd, jobs))
     finally:
         os.close(fd)
     return buf
@@ -99,12 +219,18 @@ def iter_expert_tensors_parallel(
     shard_list = sorted(shards)
 
     q: queue.Queue = queue.Queue(maxsize=max(1, prefetch))
+    pool = _ShardBuffers()
+    pool.expect([(os.path.getsize(os.path.join(model_path, s)) + _ODIRECT_BLK - 1) // _ODIRECT_BLK * _ODIRECT_BLK
+                 for s in shard_list])
     _DONE = object()
+    stop = threading.Event()
     err: list[BaseException] = []
 
     def _reader():
         try:
             for shard in shard_list:
+                if stop.is_set():
+                    break
                 path = os.path.join(model_path, shard)
                 if drop_cache:
                     try:
@@ -113,10 +239,24 @@ def iter_expert_tensors_parallel(
                         os.close(fd)
                     except OSError:
                         pass
-                buf = _read_shard_odirect_parallel(path, workers, chunk)  # overlaps placement
-                n = struct.unpack("<Q", bytes(buf[:8]))[0]
-                hdr = json.loads(bytes(buf[8:8 + n]))
-                q.put((buf, hdr, 8 + n, shards[shard], os.path.getsize(path)))
+                ranges = None
+                if _READ_EXTENTS:
+                    # the header first, then only the bytes of the tensors asked for: a shard may hold others (in
+                    # Qwen4-35B-A3B NVFP4 the expert tensors are 18.1 GB of the 24.8 GB of their five shards)
+                    with open(path, "rb") as fh:
+                        n = struct.unpack("<Q", fh.read(8))[0]
+                        hdr = json.loads(fh.read(n))
+                    ranges = [(8 + n + hdr[name]["data_offsets"][0], 8 + n + hdr[name]["data_offsets"][1])
+                              for name in shards[shard]]
+                buf = _read_shard_odirect_parallel(path, workers, chunk, pool, ranges)  # overlaps placement
+                # held from here to the consumer's last tensor: a shard waiting in the queue is read from too
+                mv = memoryview(buf)
+                del buf
+                if ranges is None:
+                    n = struct.unpack("<Q", bytes(mv[:8]))[0]
+                    hdr = json.loads(bytes(mv[8:8 + n]))
+                q.put((mv, hdr, 8 + n, shards[shard], os.path.getsize(path)))
+                del mv
         except BaseException as e:  # surface reader errors to the consumer
             err.append(e)
         finally:
@@ -133,18 +273,32 @@ def iter_expert_tensors_parallel(
             item = q.get()
             if item is _DONE:
                 break
-            buf, hdr, base, names, shard_sz = item
-            mv = memoryview(buf)
+            mv, hdr, base, names, shard_sz = item
+            del item
             for name in names:
                 meta = hdr[name]
                 b, e = meta["data_offsets"]
+                # over a memoryview slice: it is what marks the buffer as read from (see _idle)
                 t = torch.frombuffer(mv[base + b: base + e], dtype=_ST_DTYPE[meta["dtype"]])
                 yield name, (t.view(*meta["shape"]) if meta["shape"] else t)
+                del t
             bar.update(shard_sz)
-            del mv, buf  # freed once the consumer drops the last yielded tensor of this shard
+            del mv  # idle, and read into again, once the consumer drops the last yielded tensor of this shard
+            pool.trim()
     finally:
         bar.close()
+        stop.set()
+        item = mv = None
+        while th.is_alive():  # the consumer stopped early: the reader may be waiting on a full queue
+            try:
+                q.get(timeout=0.05)
+            except queue.Empty:
+                pass
         th.join()
+        while not q.empty():
+            q.get_nowait()
+        # unmapping the buffers (gigabytes each) took 1.5 s of the load: nothing waits for it
+        threading.Thread(target=pool.close, name="shard-buffers-close", daemon=True).start()
     if err:
         raise err[0]
 

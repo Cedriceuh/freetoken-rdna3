@@ -25,7 +25,7 @@ from freetoken.utils import init_logger
 
 from ..registry import LayerKind, register_method
 from ..scheme import NVFP4_GROUP as GROUP, QuantKind
-from .base import BankSpec, ExpertView, fused_global, fused_piece, gated_epilogue_reason, global_rows, limit_or_inf, MoEConfig, MoEKernel, MoEMethod
+from .base import BankSpec, ExpertView, copy_fused, fused_global, fused_piece, gated_epilogue_reason, global_rows, limit_or_inf, MoEConfig, MoEKernel, MoEMethod
 
 logger = init_logger(__name__)
 
@@ -137,8 +137,8 @@ class TritonNvfp4MoEKernel(MoEKernel):
 
     def pack(self, pieces, cfg: MoEConfig, out):
         pieces = _tp_slice_pieces(pieces, cfg)
-        out["gate_up"].copy_(fused_piece(pieces, "gate_up"))
-        out["gate_up_scale"].copy_(fused_piece(pieces, "gate_up_scale"))
+        copy_fused(out["gate_up"], pieces, "gate_up")
+        copy_fused(out["gate_up_scale"], pieces, "gate_up_scale")
         out["gate_up_global"].copy_(fused_global(pieces, cfg.local_intermediate))
         out["down"].copy_(pieces["down"])
         out["down_scale"].copy_(pieces["down_scale"])

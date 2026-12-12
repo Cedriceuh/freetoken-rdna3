@@ -53,6 +53,8 @@ logger = init_logger(__name__, "FrontendAPI")
 
 #: ``UserReply.error_code`` of the replies that end in-flight requests after a backend worker death.
 BACKEND_FAILED = "backend_failed"
+# a prompt refused because a card lacks the VRAM to read it (scheduler, FREETOKEN_PREFILL_VRAM_GUARD): the server lives on
+INSUFFICIENT_VRAM = "insufficient_vram"
 
 
 class GenerationError(ValueError):
@@ -779,6 +781,50 @@ async def generate_events(
             prompt_tokens=prompt_tokens, completion_tokens=completion_tokens, error=error,
             first_token_at=first_token_at,
         )
+
+
+class ClientGone(Exception):
+    """The client of a non-streamed request closed its connection before the reply."""
+
+
+async def until_client_gone(coro, state: Any, request: Any, uid: int):
+    """Awaits a non-streamed generation and watches its connection meanwhile. A streamed reply notices a client
+    that left at its next chunk; a non-streamed one writes nothing until the end, and the engine went on reading
+    the prompt and writing the answer for nobody (a 150k-token prompt read to the end after the client had closed).
+    Here the generation is cancelled, the request aborted in the engine, and ``ClientGone`` raised.
+
+    The connection is watched by waiting for its next message, which after the body can only be the disconnect:
+    ``request.is_disconnected()`` never sees one behind an ``@app.middleware("http")`` (its zero-time receive is
+    cancelled inside the middleware's own wait)."""
+    if request is None or not hasattr(state, "abort_user"):
+        return await coro
+    task = asyncio.ensure_future(coro)
+    watch = asyncio.ensure_future(request.receive())
+    try:
+        await asyncio.wait({task, watch}, return_when=asyncio.FIRST_COMPLETED)
+        gone = False
+        if not task.done():
+            try:
+                gone = watch.result().get("type") == "http.disconnect"
+            except Exception:  # noqa: BLE001 -- a connection that cannot be watched is one that is not
+                gone = False
+        if not gone:
+            return await task
+    except asyncio.CancelledError:
+        task.cancel()
+        asyncio.create_task(state.abort_user(uid))
+        raise
+    finally:
+        if not watch.done():
+            watch.cancel()
+    logger.info("Client disconnected for user %s (non-streamed)", uid)
+    task.cancel()
+    try:
+        await task
+    except (asyncio.CancelledError, Exception):  # noqa: BLE001 -- the reply has no reader left
+        pass
+    asyncio.create_task(state.abort_user(uid))
+    raise ClientGone(uid)
 
 
 async def generate_full(

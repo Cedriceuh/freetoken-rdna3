@@ -6,10 +6,18 @@ below, and prints the fix for each.
 
 ## The server takes minutes to start
 
-Normal: ~2.5 minutes on the reference machine to read ~68 GB of experts into RAM and build the plan. The first start
+Normal: ~1.5 minutes on the reference machine to read ~68 GB of experts into RAM and build the plan. The first start
 of a new image also compiles and autotunes GPU kernels (a few more minutes); results are cached in the
 `freetoken-rdna3-kcache-<image id>` Docker volume, so it happens once per image. `/health` answers `"loading"` until
 the weights are in.
+
+A start that takes twice as long with nothing new to compile: look for `host-mapped memory: N MiB took S s to allocate`
+in the log and at the driver's `evicted_ms` ([below](#long-pauses-in-the-middle-of-a-run)). The host was short of free
+memory, the kernel compacted during the load and the driver stopped the GPU queues meanwhile; the two host settings
+below and `FREETOKEN_MLOCK_EARLY` (on by default) keep it to seconds. The expert files are read from the disk at each
+start, by each rank (Qwen3.8-Flash-Next NVFP4: 2 x 63 GB, 46-55 s on the reference machine's PCIe 3 drive, whose
+ceiling measured with `dd` is 3.0-3.3 GB/s); the log line `expert banks: ... page-locked for the GPU in` gives the
+time the driver took to map them.
 
 ## Slow decode right after starting a new image
 
@@ -51,9 +59,17 @@ warning, report the machine: kernel version, cards, the lines from the log.
   and decode fell to 1.9 tok/s (the allocator thrashes).
 - Lower the context (`--ctx 131072` on two cards, `--ctx 65536` on one), then the memory ratio
   (`-- --memory-ratio 0.75`).
+- **`prefill chunks of N tokens instead of 16384` in the log, or HTTP 503 `insufficient_vram`** (an `error` event of
+  that code on a streamed request): a card had less
+  VRAM left than a whole prefill chunk takes (1.2 GiB for 16,384 tokens), usually because a program started beside the
+  server took some on the card that drives the display. The server reads the prompt in smaller chunks (slower: 38k
+  tokens in 14 s instead of 10.6 with 1.3 GiB taken, ~400 tok/s in chunks of 256 with 2.1 GiB taken) and refuses it
+  under 288 MiB instead of running out of memory; full chunks come back when the VRAM does. The line names what is left
+  and what is held outside the server ([options-internals.md](options-internals.md#vram-a-prompt-may-take)). If it
+  shows from the first prompt on with nothing else running, lower `--memory-ratio`.
 - On ROCm the torch allocator is capped 512 MiB short of the card (`FREETOKEN_VRAM_MARGIN_MIB`; the log's `VRAM at
   start` and `torch allocator capped at` lines give the numbers), so a peak over it ends in `torch.OutOfMemoryError`
-  with a traceback that says where. Without a cap, a peak above the card's VRAM does not always fail an allocation: the
+  with a traceback that says where (with `FREETOKEN_PREFILL_VRAM_GUARD=0`, or a chunk that takes more than its plan). Without a cap, a peak above the card's VRAM does not always fail an allocation: the
   driver evicts memory and stops the process's GPU queues for seconds, and a rank has died on an illegal memory access
   that way. `/sys/class/drm/card*/device/mem_info_vram_used`
   sampled during the first long prompt shows how close the peak comes; the card driving the display also holds the
@@ -82,9 +98,10 @@ gives the commands):
 
   With it, on `xtx-xt`: the compaction daemon still ran (39 times) but moved none of the engine's pages, and a forced
   compaction during decoding moved 45k other pages with no stopped queue (longest gap between two tokens 75 ms). Until
-  it is set, the server logs a warning at start. The lock comes once the model is loaded: heavy memory use on the host
-  during the load (another big process starting) can still stop the GPUs for seconds then, which only delays the
-  start. The driver's own count is `evicted_ms` in `/sys/class/kfd/kfd/proc/<pid>/stats_<gpu id>/`.
+  it is set, the server logs a warning at start. During the load, the banks and the device-mapped blocks are locked one
+  by one as they are filled (`FREETOKEN_MLOCK_EARLY`), the rest of the process once the model is loaded: heavy memory
+  use on the host during the load can still stop the GPUs for seconds inside one large allocation, which only delays
+  the start. The driver's own count is `evicted_ms` in `/sys/class/kfd/kfd/proc/<pid>/stats_<gpu id>/`.
 - **The VRAM clock after a pause.** With the default power profile the memory clock stays at 96 MHz for ~10 s after
   the GPU wakes up: the first request after 15 s or more of idle waited 9-13 s for its first token. The `COMPUTE` power
   profile raises it at once (1.4-1.6 s after each of 16 pauses of 20-90 s) and still lets it drop when idle (13-27 W per

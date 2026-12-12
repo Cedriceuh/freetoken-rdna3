@@ -114,6 +114,23 @@ def fused_piece(pieces: dict[str, torch.Tensor], role: str) -> torch.Tensor:
     return torch.cat([pieces["gate" + suffix], pieces["up" + suffix]], dim=1)
 
 
+def copy_fused(dst: torch.Tensor, pieces: dict[str, torch.Tensor], role: str) -> None:
+    """``dst.copy_(fused_piece(pieces, role))`` without the concatenated copy in between: separate gate and up
+    pieces go straight to their rows of the bank (a load packs one expert at a time, and the temporary was a fresh
+    1.5 MB allocation for each: 5.4 s of a 23 s expert load of Qwen4-35B-A3B NVFP4)."""
+    if role in pieces:
+        dst.copy_(pieces[role])
+        return
+    suffix = role[len("gate_up"):]
+    gate, up = pieces["gate" + suffix], pieces["up" + suffix]
+    half = gate.shape[1]
+    if dst.shape[1] != half + up.shape[1] or dst.shape[2:] != gate.shape[2:] or gate.shape[2:] != up.shape[2:]:
+        dst.copy_(fused_piece(pieces, role))  # shapes that only broadcast: as before
+        return
+    dst[:, :half].copy_(gate)
+    dst[:, half:].copy_(up)
+
+
 def global_rows(piece: torch.Tensor, rows: int) -> torch.Tensor:
     """Per-expert global scale as one fp32 value per output row (a scalar per expert is broadcast)."""
     flat = piece.reshape(piece.shape[0], -1).to(torch.float32)

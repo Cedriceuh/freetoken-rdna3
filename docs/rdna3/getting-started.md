@@ -122,7 +122,7 @@ prints them all. The script picks the cards by itself (for two cards the larger 
 `--gpus 1,0` forces a choice (`rdna3/serve.sh --list-gpus` shows the numbers), `--dry-run` prints the full
 `docker run` command instead of running it.
 
-Loading takes about 2.5 minutes on the reference machine (it reads ~68 GB of experts into RAM). The very first start of
+Loading takes about 1.5 minutes on the reference machine (it reads ~68 GB of experts into RAM). The very first start of
 a new image also compiles and autotunes GPU kernels for a few more minutes; the results are kept in a Docker volume
 (`freetoken-rdna3-kcache-<image id>`), so later starts are fast. The server is ready when the log prints
 `API server is ready to serve on 127.0.0.1:1919`, or:

@@ -107,7 +107,7 @@ rdna3/serve.sh xtx-xt --model ~/models/Qwen4-35B-A3B-NVFP4      # use the profil
 ```
 
 For Qwen3.8-Flash-Next: `rdna3/download.sh nvfp4` or `rdna3/download.sh exl3-3.05`, then `--model` with the directory
-the download prints (its NVFP4 checkpoint loads in ~2.5 minutes on the reference machine). The first start of a new
+the download prints (its NVFP4 checkpoint loads in ~1.5 minutes on the reference machine). The first start of a new
 image also compiles GPU kernels for a few minutes. The server is ready when `curl -s http://127.0.0.1:1919/health` answers `"ok"`. Then, from another terminal:
 
 ```bash

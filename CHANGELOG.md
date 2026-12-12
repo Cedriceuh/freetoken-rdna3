@@ -8,6 +8,19 @@ What each change measured, and how it was found: [docs/rdna3/journey.md](docs/rd
 
 ### New
 
+- A start no longer takes twice as long on a host short of free memory (`FREETOKEN_MLOCK_EARLY`, on): the expert
+  banks and the device-mapped host blocks are locked as they are filled instead of once the model is loaded, so the
+  kernel's compaction no longer moves pages the driver has mapped while the rest loads. Qwen3.8-Flash-Next NVFP4 with a
+  full page cache: 116-129 s instead of 214-298 s (three starts of five)
+  ([troubleshooting.md](docs/rdna3/troubleshooting.md#the-server-takes-minutes-to-start)).
+- A prompt no longer ends the server when a card is short of VRAM (`FREETOKEN_PREFILL_VRAM_GUARD`, on): the
+  allocator's cap follows what other programs hold on the card, prefill chunks shrink to what fits (16,384 tokens down
+  to 256), and with nothing left the request gets HTTP 503 `insufficient_vram` (a streamed one: an `error` event of that code) while the server lives
+  on. The cache
+  plan counts a desktop's graphics buffers (`FREETOKEN_VRAM_PLAN_DRIVER`, on), which HIP's free memory leaves out: on
+  the card that drives the display they were given to expert slots and missed by the first long prompt. With room, the
+  same answers and speeds
+  ([options-internals.md](docs/rdna3/options-internals.md#vram-a-prompt-may-take)).
 - `FREETOKEN_THINK_LOOP=N` (off by default; `chat_template_kwargs.thinking_loop` for one request), Qwen4-35B-A3B: a
   thought that writes the same line N times is cut and the model goes on to its answer or tool call in the same
   response. A turn whose thought looped in 5 of 12 replays: none of 12 with 6
@@ -62,6 +75,16 @@ What each change measured, and how it was found: [docs/rdna3/journey.md](docs/rd
 
 ### Faster, the same bits
 
+- Qwen3.8-Flash-Next NVFP4 starts in 92-99 s instead of 115-116 s (`xtx-xt-4x262k`): the expert banks' pages are
+  asked from the kernel ahead of the load by four threads (`FREETOKEN_BANK_PREFAULT`) and the reader's buffers are
+  used again from shard to shard (`FREETOKEN_SHARD_BUF_REUSE`). The load was waiting on first writes to fresh pages,
+  not on the disk. Same bytes in the banks, same answers
+  ([journey.md](docs/rdna3/journey.md#59-the-expert-load-waited-on-fresh-pages-not-on-the-disk-2026-12-12)).
+- Qwen4-35B-A3B starts in 62-63 s instead of 69-71 s with four 262k contexts, 67 s instead of 71 s with six: of the
+  shards that hold experts only the experts' bytes are read (`FREETOKEN_SHARD_READ_EXTENTS`: 18.1 GB instead of
+  24.8 GB a rank), and each expert's gate and up halves are packed straight into the banks instead of through a
+  joined copy. The EXL3 3.05 bpw profile with four contexts starts in 88-89 s instead of 97-118 s, the NVFP4 one
+  with two in 96 s instead of 124 s. Same tensors, same answers, the same RAM during the load.
 - The MTP head's drafts score the Latin-script tokens only (`FREETOKEN_DRAFT_VOCAB=latin`, in the two-card
   profiles): 143,589 of 248,320, 99.998-100 % of the tokens of the measured English, code and French answers; the
   verify step keeps the whole head. `xtx-xt-4x262k`, one request: EXL3 3.05 bpw +1.7 % greedy, +1.3 % at T 0.6,
@@ -173,6 +196,10 @@ What each change measured, and how it was found: [docs/rdna3/journey.md](docs/rd
 
 ### Fixed
 
+- A non-streamed request whose client closed the connection was read and answered to the end (a 150k-token prompt:
+  a minute of both cards for nobody). The generation is now cancelled and the request aborted in the engine, as for a
+  streamed one; `request.is_disconnected()` could not see it behind the server's HTTP middleware.
+- The parallel expert reader waited for ever on its queue when the loader stopped on an error, which hid the error.
 - The fp32 sampler's `softmax` on more than 2^22 rows was refused by HIP when its first call was that large (`invalid
   argument`; `tests/spec/test_rejection.py` on the 7900 XT). Such a batch now runs in slices of 2^22 rows.
 - The server's line for a thought cut by `FREETOKEN_THINK_BUDGET` or `FREETOKEN_THINK_LOOP` (`Thinking budget: request

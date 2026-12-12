@@ -25,6 +25,7 @@ import os
 import queue
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from enum import Enum
 
@@ -110,6 +111,104 @@ def born_pinned_default() -> bool:
     return False
 
 
+def lock_for_gpu(addr: int, nbytes: int) -> None:
+    """mlock host memory the GPU driver maps, as soon as it is filled (ROCm, FREETOKEN_MLOCK_EARLY, on by default).
+
+    The driver maps registered host memory without pinning it; a page of it that the kernel's compaction moves stops
+    every GPU queue of the process while the driver revalidates. ``_lock_memory`` locks the whole process once the
+    model is loaded; until then a host short of free memory compacts while the banks are read, and each move of a page
+    of a bank already registered stops the load (measured: queues stopped 200 s of a 298 s start). With
+    vm.compact_unevictable_allowed=0 a locked range stays where it is. Needs an unlimited RLIMIT_MEMLOCK, like the
+    final lock; a failure is left to that one to report."""
+    if torch.version.hip is None or nbytes <= 0:
+        return
+    if os.environ.get("FREETOKEN_MLOCK", "1") == "0" or os.environ.get("FREETOKEN_MLOCK_EARLY", "1") == "0":
+        return
+    import resource
+
+    if resource.getrlimit(resource.RLIMIT_MEMLOCK)[0] != resource.RLIM_INFINITY:
+        return
+    ctypes.CDLL(None, use_errno=True).mlock(ctypes.c_void_p(addr), ctypes.c_size_t(nbytes))
+
+
+_MADV_POPULATE_WRITE = 23  # Linux 5.14
+
+
+class Prefault:
+    """Faults in the pages of banks about to be filled, in background threads (FREETOKEN_BANK_PREFAULT, default 4;
+    0 leaves the pages to the fill).
+
+    A bank is a lazy anonymous map: the first write to each page traps into the kernel, which hands out a zeroed
+    page. Left to the thread that packs the experts, that was most of a load (one NVFP4 expert of Qwen3.8-Flash-Next
+    packed in 0.24 ms into touched pages, 1.24 ms into fresh ones). MADV_POPULATE_WRITE does the same work without
+    the traps and from several threads (1.5 GiB/s a thread); a kernel without it leaves the pages to the fill.
+    Called through ctypes: ``mmap.madvise`` keeps the interpreter lock for the whole call.
+
+    ``groups``: the banks in the order the fill takes them, a list a layer. The threads stay ``_AHEAD`` groups in
+    front of the one the fill has reached (``reach``) and no further: all the banks asked for at once sat in RAM
+    beside the reader's buffers from the first second, and a checkpoint with large shards (EXL3 3.05 bpw: up to
+    32.6 GB) then peaked 12 to 16 GiB over what the same load took before."""
+
+    _STEP = 64 << 20
+    _AHEAD = 2
+
+    def __init__(self, groups: list[list["HostBank"]]):
+        try:
+            threads = max(0, int(os.environ.get("FREETOKEN_BANK_PREFAULT", "4")))
+        except ValueError:
+            threads = 4
+        self._stop = threading.Event()
+        self._threads: list[threading.Thread] = []
+        self._cond = threading.Condition()
+        self._limit = self._AHEAD  # groups up to this one may be asked for
+        self._next = 0
+        self._work: list[tuple[int, int, int]] = []
+        for g, banks in enumerate(groups):
+            for b in banks:
+                if isinstance(b._buf, mmap.mmap) and not b._pinned:
+                    nbytes = len(b._buf)
+                    self._work.extend((g, b.addr + off, min(self._STEP, nbytes - off)) for off in range(0, nbytes, self._STEP))
+        if not threads or not self._work or not sys.platform.startswith("linux"):
+            return
+        self._libc = ctypes.CDLL(None, use_errno=True)
+        self._libc.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+        for i in range(threads):
+            t = threading.Thread(target=self._run, name=f"bank-prefault-{i}", daemon=True)
+            t.start()
+            self._threads.append(t)
+
+    def reach(self, group: int) -> None:
+        """The fill is at ``group``: its banks and the next ``_AHEAD`` groups' may be asked for."""
+        if self._threads and group + self._AHEAD > self._limit:
+            with self._cond:
+                self._limit = max(self._limit, group + self._AHEAD)
+                self._cond.notify_all()
+
+    def _run(self) -> None:
+        while True:
+            with self._cond:
+                while not self._stop.is_set() and self._next < len(self._work) and self._work[self._next][0] > self._limit:
+                    self._cond.wait()
+                if self._stop.is_set() or self._next >= len(self._work):
+                    return
+                _, addr, nbytes = self._work[self._next]
+                self._next += 1
+            if self._libc.madvise(addr, nbytes, _MADV_POPULATE_WRITE):
+                # no such advice on this kernel, or no memory: the fill faults the rest in, or fails where it did before
+                self._stop.set()
+                with self._cond:
+                    self._cond.notify_all()
+                return
+
+    def close(self) -> None:
+        """Stops at the next 64 MiB; what is not faulted in yet is left to the fill."""
+        self._stop.set()
+        with self._cond:
+            self._cond.notify_all()
+        for t in self._threads:
+            t.join()
+
+
 def _hip_register_coarse(addr: int, nbytes: int) -> None:
     """hipHostRegister portable + mapped + coarse-grained (the extension's cudaHostRegister has no such flag)."""
     from freetoken.kernel.host_mapped import _hip
@@ -184,6 +283,8 @@ class HostBank:
         from freetoken.kernel.pinned import host_register
 
         charge_pin(len(self._buf))
+        if isinstance(self._buf, mmap.mmap):
+            lock_for_gpu(self.addr, len(self._buf))
         try:
             if _BANK_COARSE and torch.version.hip is not None:
                 _hip_register_coarse(self.addr, len(self._buf))
@@ -405,6 +506,8 @@ class PinPipeline:
         self._exc: BaseException | None = None
         # the current device is thread-local: a fresh thread sits on device 0 and cudaHostRegister would build its context there -- carry the creator's (bound) device into the worker
         self._device = torch.cuda.current_device() if torch.cuda.is_available() else None
+        self._seconds = self._slowest = 0.0  # time inside the driver's registrations, and the longest one
+        self._nbytes = self._count = 0
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
@@ -422,7 +525,13 @@ class PinPipeline:
                 plan.deferred.setdefault(layer_id, []).append(bank)
                 continue
             try:
+                t0 = time.perf_counter()
                 _settle(bank, residency)
+                dt = time.perf_counter() - t0
+                self._seconds += dt
+                self._slowest = max(self._slowest, dt)
+                self._nbytes += bank.nbytes
+                self._count += 1
                 if plan is not None and residency == HostResidency.LOCKED.value:
                     plan.record(layer_id, bank.residency.value)
             except BaseException as exc:  # surfaced by wait()/__exit__
@@ -446,9 +555,16 @@ class PinPipeline:
         self._thread.join()
 
     def wait(self) -> None:
+        t0 = time.perf_counter()
         self._join()
         if self._exc is not None:
             raise self._exc
+        if self._count:
+            # the reads overlap the registrations: what a start waits for is the time left once the last bank is read
+            logger.info(
+                f"expert banks: {self._nbytes / 2**30:.1f} GiB in {self._count} banks page-locked for the GPU in "
+                f"{self._seconds:.1f} s (longest {self._slowest:.2f} s), {time.perf_counter() - t0:.1f} s of it after the last read"
+            )
 
     def __enter__(self) -> "PinPipeline":
         return self

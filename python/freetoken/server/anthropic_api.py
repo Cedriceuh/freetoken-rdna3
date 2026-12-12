@@ -38,6 +38,8 @@ from .generation import (
     ContentDelta,
     GenDone,
     GenerationError,
+    INSUFFICIENT_VRAM,
+    ClientGone,
     GenResult,
     GenSpec,
     ReasoningDelta,
@@ -47,6 +49,7 @@ from .generation import (
     count_prompt_tokens,
     generate_events,
     generate_full,
+    until_client_gone,
     render_messages,
     resolve_sampling,
     split_tool_lists,
@@ -137,8 +140,12 @@ async def handle_anthropic_messages(
         return StreamingResponse(events, media_type="text/event-stream")
 
     try:
-        result = await generate_full(uid, spec, state, source="/v1/messages")
+        result = await until_client_gone(generate_full(uid, spec, state, source="/v1/messages"), state, request, uid)
+    except ClientGone:
+        return JSONResponse({}, status_code=499)  # nobody reads it
     except GenerationError as exc:
+        if exc.code == INSUFFICIENT_VRAM:  # the same request can pass later: Anthropic's overloaded error
+            return _anthropic_error_response(529, "overloaded_error", str(exc))
         if exc.server_fault:
             return _anthropic_error_response(500, "api_error", str(exc))
         return _anthropic_error_response(400, "invalid_request_error", str(exc))
@@ -598,7 +605,8 @@ async def anthropic_event_stream(
         if block_open:
             for f in _stop_block():
                 yield f
-        err_type = "api_error" if exc.server_fault else "invalid_request_error"
+        err_type = ("overloaded_error" if exc.code == INSUFFICIENT_VRAM
+                    else "api_error" if exc.server_fault else "invalid_request_error")
         yield _event(AnthropicStreamEvent(type="error", error=AnthropicError(type=err_type, message=str(exc))))
     except Exception as exc:  # noqa: BLE001 — surface as an Anthropic error event
         if block_open:

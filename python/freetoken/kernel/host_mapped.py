@@ -16,10 +16,14 @@ from __future__ import annotations
 import ctypes
 import functools
 import math
+import time
 
 import torch
 
 from freetoken.kernel.pinned import alloc_pinned_tensor, device_ptr
+from freetoken.utils import init_logger
+
+logger = init_logger(__name__)
 
 
 class _DLDevice(ctypes.Structure):
@@ -63,9 +67,19 @@ class _HostBlock:
     def __init__(self, nbytes: int) -> None:
         self.ptr = ctypes.c_void_p()
         self._free = _hip().hipHostFree  # bound now: module globals may be gone when the last tensor dies at exit
+        t0 = time.perf_counter()
         err = _hip().hipHostMalloc(ctypes.byref(self.ptr), nbytes, _HIP_HOST_MALLOC_FLAGS)
         if err:
             raise RuntimeError(f"hipHostMalloc({nbytes} B, non-coherent) failed with HIP error {err}")
+        from freetoken.moe.host_banks import lock_for_gpu
+
+        lock_for_gpu(self.ptr.value, nbytes)
+        dt = time.perf_counter() - t0
+        if nbytes >= 1 << 30:
+            logger.info(f"host-mapped memory: {nbytes / 2**30:.1f} GiB allocated in {dt:.1f} s")
+        if dt > 2.0 and dt > nbytes / (256 << 20):
+            # the driver takes these pages from the kernel itself (about 1 GiB/s); a host short of free memory makes it wait
+            logger.warning(f"host-mapped memory: {nbytes / 2**20:.0f} MiB took {dt:.1f} s to allocate")
 
     def __del__(self) -> None:
         if self.ptr.value:

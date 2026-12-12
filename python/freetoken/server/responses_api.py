@@ -63,6 +63,8 @@ from .generation import (
     ContentDelta,
     GenDone,
     GenerationError,
+    INSUFFICIENT_VRAM,
+    ClientGone,
     GenResult,
     GenSpec,
     GenUsage,
@@ -72,6 +74,7 @@ from .generation import (
     ToolCallStart,
     generate_events,
     generate_full,
+    until_client_gone,
     render_messages,
     resolve_sampling,
     split_tool_lists,
@@ -189,7 +192,9 @@ async def handle_responses(
         return StreamingResponse(events, media_type="text/event-stream")
 
     try:
-        result = await generate_full(uid, spec, state, source="/v1/responses")
+        result = await until_client_gone(generate_full(uid, spec, state, source="/v1/responses"), state, request, uid)
+    except ClientGone:
+        return JSONResponse({}, status_code=499)  # nobody reads it
     except GenerationError as exc:
         return _error_response(400, str(exc), exc.code)
     response = build_responses_response(
@@ -813,6 +818,8 @@ def _sse(event) -> str:
 
 
 def _error_response(status_code: int, message: str, code: str | None = None) -> JSONResponse:
+    if code == INSUFFICIENT_VRAM:  # no card can read the prompt now: the same request can pass later
+        return JSONResponse(status_code=503, content={"error": {"message": message, "type": "server_error", "code": code}})
     return JSONResponse(
         status_code=status_code,
         content={"error": {"message": message, "type": "invalid_request_error", "code": code}},

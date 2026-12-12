@@ -117,7 +117,7 @@ rdna3/serve.sh xtx-xt --model ~/models/Qwen4-35B-A3B-NVFP4      # use the profil
 ```
 
 For Qwen3.8-Flash-Next: `rdna3/download.sh nvfp4` or `rdna3/download.sh exl3-3.05`, then `--model` with the directory
-the download prints (its NVFP4 checkpoint loads in ~2.5 minutes on the reference machine). The first start of a new
+the download prints (its NVFP4 checkpoint loads in ~1.5 minutes on the reference machine). The first start of a new
 image also compiles GPU kernels for a few minutes. The server is ready when `curl -s http://127.0.0.1:1919/health` answers `"ok"`. Then, from another terminal:
 
 ```bash
@@ -425,7 +425,7 @@ prints them all. The script picks the cards by itself (for two cards the larger 
 `--gpus 1,0` forces a choice (`rdna3/serve.sh --list-gpus` shows the numbers), `--dry-run` prints the full
 `docker run` command instead of running it.
 
-Loading takes about 2.5 minutes on the reference machine (it reads ~68 GB of experts into RAM). The very first start of
+Loading takes about 1.5 minutes on the reference machine (it reads ~68 GB of experts into RAM). The very first start of
 a new image also compiles and autotunes GPU kernels for a few more minutes; the results are kept in a Docker volume
 (`freetoken-rdna3-kcache-<image id>`), so later starts are fast. The server is ready when the log prints
 `API server is ready to serve on 127.0.0.1:1919`, or:
@@ -1045,11 +1045,15 @@ Beyond the GPU pool + the RAM tier, the least recently used conversations are dr
 |---|---|---|
 | `FREETOKEN_DECODE_INTERLEAVE` | `0`; `8` for Qwen4-35B-A3B on `xtx-xt-4x262k` | `N`: after each prefill chunk, the requests already decoding get up to N decode steps before the next chunk. Keeps other agents moving during a long read, but measured to hurt the short prefills of agent turns: alone, keep `0`; see `FREETOKEN_DECODE_INTERLEAVE_LONG`. |
 | `FREETOKEN_DECODE_INTERLEAVE_LONG` | `0`; `1` for Qwen4-35B-A3B on `xtx-xt-4x262k` (three requests writing beside a cold 105k-token read: silent 15.4 s without, 2.7 s at most with `N=8`, the read 15.7 -> 16.6 s; six tool agents' turns the same) | `1`, with `FREETOKEN_DECODE_INTERLEAVE=N`: the N decode steps follow only a chunk that leaves prompt to read (a long read), never a turn read in one chunk, so agent turns are as without it. Prefill first otherwise (upstream's policy): a request decoding while another reads a long prompt waits for the whole read. EXL3 3.05 bpw `xtx-xt-4x262k`, one request decoding while a 130k-token prompt is read cold (one run each): the read 37.7 s and the decoding request stopped for 37.6 s without it; with it its stops last at most one chunk (4.9 s) at any `N`, and the read takes `N=2` 38.2 s (+1.1 %), `N=4` 38.4 s (+1.7 %), `N=8` 38.8 s (+2.7 %), `N=16` 39.8 s (+5.5 %; `N=32` +10.8 % on an earlier build), the stream chunks reaching the decoding request during the read 58 / 81 / 126 / 212 against 34. Both answers are the same at every `N`, and the decoding request's total time too (78.2-78.6 s against 78.4). |
-| `FREETOKEN_VRAM_MARGIN_MIB` | `512` on ROCm, `0` elsewhere | Once the engine is built, cap the torch allocator at the card's VRAM minus what lives outside torch then (HIP runtime, RCCL, loaded kernel modules, scratch, a desktop's buffers: the card's used VRAM is read from sysfs, since the free memory HIP reports leaves the graphics stack out) minus this margin. A prefill that reaches the cap makes the allocator release its cached blocks, or fail with a plain out-of-memory error, before the card is full: within tens of MiB of full the driver's evictions ended in GPU page faults and a hung collective ([troubleshooting.md](troubleshooting.md#a-gpu-fault-or-a-hung-collective-with-a-full-card)). The cap and the VRAM outside torch are logged at start. `0`: no cap. |
+| `FREETOKEN_VRAM_MARGIN_MIB` | `512` on ROCm, `0` elsewhere | Once the engine is built, cap the torch allocator at the card's VRAM minus what lives outside torch then (HIP runtime, RCCL, loaded kernel modules, scratch, a desktop's buffers: the card's used VRAM is read from sysfs, since the free memory HIP reports leaves the graphics stack out) minus this margin. A prefill that reaches the cap makes the allocator release its cached blocks, or fail with a plain out-of-memory error, before the card is full: within tens of MiB of full the driver's evictions ended in GPU page faults and a hung collective ([troubleshooting.md](troubleshooting.md#a-gpu-fault-or-a-hung-collective-with-a-full-card)). The cap and the VRAM outside torch are logged at start, and the cap follows the card afterwards: read again before each prompt and every 128 scheduling passes while requests run, it moves when what lives outside torch moved by 64 MiB or more, and prefill chunks shrink with it (`FREETOKEN_PREFILL_VRAM_GUARD`, [options-internals.md](options-internals.md#vram-a-prompt-may-take)). `0`: no cap, no guard. |
 | `FREETOKEN_TOKENIZE_PREFIX_CACHE` | `32` | The tokenizer keeps the last N prompts it encoded (a few MiB each at most; agents with sub-agents hold more conversations than the server runs at once, and one more than N encodes every prompt whole again). A prompt that shares a prefix with one of them takes that prompt's tokens up to the last turn start (`<\|im_start\|>`) inside the shared part and encodes only the rest: the same tokens (a fast tokenizer encodes the text between two added tokens on its own; the split is checked on probe strings at start, else off; `tests/tokenizer/test_prefix_cache.py`). An agent turn's encode at 173k of context ~0.4 s -> 2 ms: a short turn's first token 0.93-1.03 -> 0.53-0.58 s (EXL3 `xtx-xt-4x262k`), the same answers. `0` = off. |
 | `FREETOKEN_TOKENIZE_PREFIX_CHECK` | `0` | `1`: also encode every prompt whole, log a mismatch and keep the whole encoding (validation). |
 | `FREETOKEN_TRITON_FAST_LAUNCH` | `1` | A Triton launch skips Triton's per-launch Python (the binder specializing every argument, the cache key, the launch metadata and two empty launch hooks): the kernel compiled for a launch is kept under a key computed from what that specialization reads (each tensor's dtype, 16-byte alignment and storage under 2 GiB; each integer's 1 / multiple of 16 / width; the constexprs and options), and later launches with the same key call its launcher directly. The same compiled kernel with the same arguments: **bit-exact** by construction (`tests/kernels/test_triton_fast_launch.py`). A launch took ~18 us of host time in isolation (~10 us this way) and ~50 us in the server, and a short agent turn launches ~1,550: EXL3 one-word turns 0.235 -> 0.214 s on `xtx-xt-4x262k`, NVFP4 (PCIe-bound) 0.260 -> 0.255 s. A launch hook (a profiler), a pre-run hook, an argument type the key does not cover, or a Triton other than 3.8.0 takes Triton's path (no `Triton launches: fast path` line in the log then). `check`: also runs Triton's binder at every launch and raises if it would pick another kernel (validation). `0`: Triton's path. |
 | `FREETOKEN_MLOCK` | `1` | Lock the process's memory once the model is loaded (`mlockall`, current and future pages, on fault), so that with `vm.compact_unevictable_allowed=0` the kernel's memory compaction leaves the pages the GPU driver maps alone; each move stopped the GPU queues for seconds ([troubleshooting.md](troubleshooting.md#long-pauses-in-the-middle-of-a-run)). Skipped, with a log line, under a finite `RLIMIT_MEMLOCK`. `0`: off. |
+| `FREETOKEN_MLOCK_EARLY` | `1` (with `FREETOKEN_MLOCK`, on ROCm) | During the load, each expert bank is locked (`mlock`) when it is filled, before the driver maps it, and each block of device-mapped host memory (the K/V in RAM, the GatedDeltaNet snapshots, the input embedding) as soon as it is allocated, instead of waiting for the lock of the whole process at the end. On a host short of free memory (a full page cache), the kernel compacts while the banks are read and moved pages of the banks already mapped, the driver stopping the GPU queues each time: starts of Qwen3.8-Flash-Next NVFP4 took 214-298 s with the queues stopped 97-207 s (`evicted_ms`), three of five; with the early lock, in the same conditions, 116-129 s with the queues stopped 1-16 s (what is left is inside one 6.7 GiB allocation of the runtime). Changes no computation. `0`: the lock at the end only. |
+| `FREETOKEN_BANK_PREFAULT` | `4` | Threads that ask the kernel for the pages of the expert banks two layers ahead of the fill (`MADV_POPULATE_WRITE`, Linux 5.14; an older kernel leaves them to the load). A bank is a lazy map: left alone, each page is taken at its first write, by the one thread that fills the banks, which was most of the expert load. With `FREETOKEN_SHARD_BUF_REUSE`, Qwen3.8-Flash-Next NVFP4 on `xtx-xt-4x262k` starts in 92-99 s instead of 115-116 s. The banks hold the same bytes, and the RAM during the load stays what it was. `0`: off. |
+| `FREETOKEN_SHARD_READ_EXTENTS` | `1` | The parallel expert reader reads, of each shard, the byte ranges of the expert tensors only (the header first; a hole under 1 MiB is read through) instead of the whole file. Qwen4-35B-A3B NVFP4: 18.1 GB instead of 24.8 GB a rank, the reader alone 10 s instead of 12 s; with the experts packed straight into the banks, a start in 62-63 s instead of 69-71 s with four contexts. No change where the expert shards hold nothing else (Qwen3.8-Flash-Next). Same tensors, checked by CRC on both. `0`: whole shards. |
+| `FREETOKEN_SHARD_BUF_REUSE` | `1` | The parallel expert reader reads each shard into a buffer it used before, once no tensor reads from that buffer any more, instead of mapping a new one a shard (the reader alone: 3.26 GB/s instead of 1.74 GB/s on a drive that gives 3.3). A buffer serves again only a shard of about its size (up to a quarter smaller); an idle one that fits no shard still to come is freed at once. Same bytes read. `0`: a new buffer a shard. |
 | `FREETOKEN_STOP_GRACE_S` | `5` | A stopping server (SIGTERM, `docker stop`, a service stop) lets its open streams run this many seconds, then cancels them and stops. `0`: no limit (uvicorn's own default), a stop then waits for every answer in progress: a SIGTERM 10 s into a 6,000-token streamed answer stopped the container 53.9 s later, past systemd's 30 s here (which then kills the `docker run` client, leaves the container stopping and fails the next start on its name); with 5 s, 16.5 s (EXL3, a 300k-token pool) and 19.1 s (the launcher's pool), the stream cut. |
 
 ## Diagnostics (off by default)
@@ -1168,6 +1172,16 @@ on by default because it is bit-exact or validated; the labels (**bit-exact**, *
 | `FREETOKEN_HYBRID_SKIP_CPU_ROUTES` | `1` | With `--moe-strategy hybrid`, NVFP4 and EXL3: the GPU decode kernels write zeros for the routes the CPU computes (slot -1) instead of computing them on slot 0 at weight 0. Bit-identical; +1-3 % decode ([cpu-experts.md](cpu-experts.md)). |
 | `FREETOKEN_CPU_MOE_EXL3_COLS` | `1` | EXL3 on the CPU: adjacent tile columns per task, the first prefetching their contiguous row segments. 7-8 % less CPU time on 31 threads alone, within the noise in serving. |
 | `FREETOKEN_PREFILL_CACHED_MAX` | for Qwen3.8-Flash-Next `2400` with NVFP4 experts, `1280` with EXL3 ones; `0` otherwise | A prefill chunk of at most this many tokens (an agent's tool result) reads its routed experts through the slot cache: only the ones it lacks cross PCIe, those the next layer is predicted to need copied while this one computes (`FREETOKEN_PREFILL_PREDICT`), instead of streaming every expert the cache lacks through the full-layer buffers; `0` = off. Decided once per forward, so every layer takes the same path; off when a layer is a CPU or unpinned one, or when the expert cache is several slot pools or holds fewer slots than two layers of experts. The same bits; the experts it brings in are the next to be evicted, so the decode after the turn keeps its cache. EXL3 3.05 `xtx-xt-4x262k`, 25k of context, measured with a top-14 prediction (`FREETOKEN_PREFILL_PREDICT_EXTRA=4`; the default top-10 is faster still: see `FREETOKEN_PREFILL_PREDICT`): 132-339-token turns 0.76-0.79 -> 0.50-0.56 s to their first token, ~1k-token turns 0.84-0.88 -> 0.76-0.82 s, unchanged above the threshold ([journey.md](journey.md#27-agent-turns-short-prefills-through-the-expert-cache-2026-10-14)). `2400` on the same profile (EXL3 3.05, cold reads of one request, three pairs, the same answers): 1.4-1.5k tokens 14-22 % shorter, 1.6-2k 3-13 % (depending on the text), 2.2-2.4k 0.4-2 %, from 2.8k unchanged; in a 56k-token conversation whose tool outputs (1.5-2.5k tokens) are answered with up to 128 tokens, the turns' prefills 4.3 % longer in all (the first after the long read 0.86 -> 1.21 s, the others -2 to +0.5 %), each answer's decode 0-5 % faster; NVFP4 (one pair) cold reads of 1.4-2.4k tokens 16-30 % shorter, the answered conversation's turns 12 % shorter in all (13-19 % each below the threshold, the first after the long read included), the decode -0.5 to +4 %; three conversations at once read their turns together above the threshold, unchanged; NVFP4 `4096` against `2400`: 2.4-3.3k-token reads 3-12 % shorter, 3.4-3.8k the same, one 4.2k read 16 % longer; EXL3 `3200` against `2400`: 2.8-3.2k 2 % shorter ([journey.md](journey.md#42-a-drafter-from-another-engine-copy-drafts-and-what-a-verify-row-costs-2026-10-27-and-28)). Under `--hybrid` the answers then move, as any change of the cache's contents moves them there ([cpu-experts.md](cpu-experts.md)). |
+
+## VRAM a prompt may take
+
+| Variable | Default | Effect |
+|---|---|---|
+| `FREETOKEN_VRAM_PLAN_DRIVER` | `1` | The cache plan counts a card's free VRAM as the driver does (`mem_info_vram_used` in sysfs) instead of HIP's figure, which leaves out the graphics stack: a desktop's buffers on the card that drives the display (0.9-1.6 GiB measured) are no longer given to expert slots and then missed by the first long prompt. Changes the slot count only when that card limits the plan (Qwen3.8-Flash-Next NVFP4 on `xtx-xt-4x262k` with a 0.9 GiB desktop: 10,411 slots instead of 10,458; Qwen4-35B-A3B: every expert cached either way); the same greedy answers, read and decode speeds (14 answers a model). `0`: HIP's figure. |
+| `FREETOKEN_PREFILL_VRAM_GUARD` | `1` (needs the allocator's cap, `FREETOKEN_VRAM_MARGIN_MIB`) | A prefill chunk is sized by the VRAM left when it is scheduled. Each rank reads again what lives outside torch on its card, moves its allocator's cap with it (a cap lowered under what the allocator holds releases its cached blocks), and answers how many tokens fit under it, the room being the cap less what torch has allocated and less what the CUDA graphs' private pools hold (reserved, counted by the cap, absent from `memory_allocated`: 0.5-0.6 GiB a card for Qwen4-35B-A3B with six requests, under 0.1 for Qwen3.8-Flash-Next with two; the start log gives both figures): a chunk is planned at 768 MiB + 40 KiB a token (measured peaks, the same on both ranks: Qwen3.8-Flash-Next NVFP4 400 MiB at 1k tokens, 760 at 4k, 890 at 9.6k, 1,225 at 16,384; Qwen4-35B-A3B 310, 455, 710 and 1,030), raised for good when a chunk comes within 160 MiB of it. The ranks take the smallest answer, so they cut the same chunks. With the room for a whole chunk nothing changes (**bit-exact**: the same 14 greedy answers, read and decode speeds as without it, both models). With less, the chunk shrinks by 1,024 tokens down to 1,024, then to 256 under 560 MiB; under 288 MiB a prompt not started is refused with HTTP 503 (`insufficient_vram`; a streamed request gets an `error` event of that code, the Anthropic route 529 `overloaded_error`) and the server lives on, and a prompt already read in part waits for the VRAM (about 30 s on an idle server) before it gets the same error. Measured on `xtx-xt-4x262k`, Qwen3.8-Flash-Next NVFP4 with two contexts: with 1.0 GiB left to the allocator a 14.6k-token prompt ended the server before; a second program taking 1.3 GiB on the 7900 XTX after the start: 38k tokens read in 13.6-14.9 s instead of 10.6, in chunks of 6,144-7,168; taking 2.1 GiB: 9.4k tokens in 23.7 s in chunks of 256; taking 2.5 GiB: the 503, and the next prompt passes one second after the program left. `0`: off (a chunk over the cap ends the rank with `torch.OutOfMemoryError`); `measure`: never shrinks. |
+| `FREETOKEN_PREFILL_VRAM_FIXED_MIB`, `FREETOKEN_PREFILL_VRAM_PER_TOKEN_KIB` | `768`, `40` | The guard's plan for a chunk. |
+| `FREETOKEN_PREFILL_VRAM_MIN_MIB` | `288` | Under this much left on a card, no prompt is read. |
+| `FREETOKEN_PREFILL_VRAM_LOG` | `0` | `1`: a line per rank and prefill chunk with its tokens, its peak, its plan and the room it had. |
 
 ## Qwen4-35B-A3B specifics
 
@@ -5423,7 +5437,143 @@ two or three with several sub-agents on six conversations at once, not seen with
   decoding at 107k tokens; GPU reset, the desktop session lost); both ranks raised and the server exited within 20 s.
   Not out of memory (the card had ~4.6 GiB free in steady state); not seen again in the servers after it.
 
-## 57. Still open
+## 57. A prompt that ended the server: the desktop's VRAM, prefill chunks sized by what is left (2026-12-11)
+
+- **Seen:** a served Qwen3.8-Flash-Next NVFP4 (two contexts of 262,144) died on the first long prompt of a session,
+  twelve times over two days, each a `torch.OutOfMemoryError` on the 7900 XTX in a prefill chunk of 5.5-9k tokens; the
+  client sent the prompt again after each restart.
+- **Cause:** the cache plan read the card's free VRAM from HIP, which leaves the graphics stack out (1.6 GiB of desktop
+  buffers that day); the allocator's cap (`FREETOKEN_VRAM_MARGIN_MIB`) does count them. The plan gave that VRAM to
+  expert slots, the cap took it back from the prefill's share: about 1.1 GiB left for a chunk that peaks at 1.2 GiB
+  for 16,384 tokens, and an out-of-memory error in the scheduler's loop ends the rank.
+- **Reproduced** on the image with the allocator's margin raised until 1.0 GiB was left: an 8k-token prompt passes, a
+  14.6k-token one ends the server (HTTP 500).
+- **The plan** now counts free VRAM as the driver does (`FREETOKEN_VRAM_PLAN_DRIVER`).
+- **The guard** (`FREETOKEN_PREFILL_VRAM_GUARD`): the cap follows what lives outside torch, and each prefill chunk is
+  sized by the room under it, the ranks taking the smallest answer. Peaks measured first (the same on both ranks, the
+  same for one or four prompts in the chunk): 400 MiB at 1k tokens, 1,225 at 16,384 (1,306 for a start's first chunk);
+  Qwen4-35B-A3B 310 and 1,030. A first estimate learned from the first chunk (400 KiB a token) cut every chunk to 4,096
+  with gigabytes free; the plan is 768 MiB + 40 KiB a token. Same margin as the reproduction: the 14.6k-token prompt, a
+  72k-token one and four at once pass.
+- **A program started beside the server** (a second process holding VRAM on the XTX): 1.3 GiB, 38k tokens read in
+  13.6-14.9 s instead of 10.6; 2.1 GiB, chunks of 256 tokens, 9.4k tokens in 23.7 s; 2.5 GiB, HTTP 503 at once and the
+  server lives; the program gone, full chunks from the next prompt. Two faults found on the way: the allocator kept its
+  cached blocks above a lowered cap (the card stayed 15 MiB from full; they are released now), and a refusal was kept
+  for the next prompt after the VRAM came back.
+- **Under six tool agents** (Qwen4-35B-A3B, `--agents 6`, a program taking 6 GiB on the XTX in the middle of the run)
+  the first version died on its first shrunk chunk: it counted as free the 544 MiB that the CUDA graphs' private pools
+  hold, which `memory_allocated` leaves out and the allocator's cap counts (988 MiB "left", 444 in fact). The room is
+  now the cap less the allocated bytes less what stays reserved once the cached blocks are released (584 and 480 MiB
+  a card there, 81 and 63 on Qwen3.8-Flash-Next with two requests). The same run after: six prompts refused while the
+  program held the VRAM, the requests already writing went on, and once it left a whole run of the six agents (195
+  turns, conversations of 38k-111k tokens) with no error: first token after 0.53 s (median; 1.27 s one turn in ten),
+  65 tok/s each on turns of 200 tokens or more.
+- **With room, nothing moves:** 14 greedy answers a model (six 2-3k-token prompts twice, a 116k- and a 69k-token read)
+  identical to the image's; Qwen3.8-Flash-Next NVFP4 reads 4,148 and 4,239 tok/s (image 4,147 and 4,192), Qwen4-35B-A3B
+  6,773 and 6,983 (6,732 and 6,976), decode within 1 % on every answer but one.
+- Not done: giving expert slots back at run time when VRAM stays short (the cache cannot be rebuilt on two ranks).
+
+## 58. Starts that took twice as long: the GPU queues stopped while the banks load (2026-12-12)
+
+- **Seen:** the same server started in 121 s or in 4-7 min (the restarts of section 57: 3 min 52 to 6 min 56; a first
+  start of an evening: 14 min 12).
+- **Where a normal start goes** (Qwen3.8-Flash-Next NVFP4, two contexts, 121 s): 86 s in the expert banks, 75 s of it
+  while each rank reads the 63.3 GB of expert files with O_DIRECT, 135 GB in all at 1.8 GB/s (the drive's ceiling,
+  eight to thirty-two `dd` at once: 3.0-3.3 GB/s on its PCIe 3 x4 link). Read here as the disk's time; section 59
+  shows it was not. Qwen4-35B-A3B: 68 s, 28 s of banks.
+- **Not the page cache as such:** 60 GB of clean page cache before a start: 129 s.
+- **Reproduced three times in five** with the page cache full: 284, 298 and 214 s (125 and 128 s the other two). The
+  reads and the registration of the banks take what they always take (the last bank is mapped 0.5 s after the last
+  read); the time goes after them: the 6.7 GiB of K/V in host RAM allocated in 102-112 s a rank instead of 4, a 4 MiB
+  block in 10 s. The kernel reclaims and compacts little meanwhile (140k pages moved in 165 s), but the driver's
+  `evicted_ms` reads 198-207 s for each rank and card: every moved page of a bank already mapped stops the queues
+  while the driver revalidates, and the process's memory was locked only once the model was loaded.
+- **Fix** (`FREETOKEN_MLOCK_EARLY`): a bank is locked when filled, before it is registered; a device-mapped block as
+  soon as allocated. Same conditions, alternated: with it 119, 116 and 129 s (`evicted_ms` 1.2-3.5 s twice, 16 s once,
+  inside the K/V block's own allocation); without it 214 and 125 s (105 and 7 s). Qwen4-35B-A3B: 70 s, 0.8 s. The same
+  greedy answers.
+- Two log lines stay: the time the driver took to map the banks, and a device-mapped allocation slower than
+  0.25 GiB/s (6.7 GiB take 5-6 s on a normal start).
+
+## 59. The expert load waited on fresh pages, not on the disk (2026-12-12)
+
+- **The disk was the suspect** (section 58): two ranks, 63.3 GB each, 74 s. With every expert file in the page cache
+  and read from there, the same phase took 68 s: no disk in it at all.
+- **Timed in the fill** (a rank: 25,088 experts, 68-73 s): 55-57 s inside the pack of the pieces into the banks,
+  12-15 s waiting for the reader. The pack is two concatenations and four copies; alone, one expert takes 0.24 ms into
+  pages already touched and 1.24 ms into fresh ones (2.2 ms in the server). A bank is a lazy anonymous map: each first
+  write to a page traps into the kernel for a zeroed page, up to 36 GiB a rank, from the one thread that packs.
+- **The reader had the same cost:** a buffer mapped anew for each shard. One reader over the shards:
+  1.74 GB/s with fresh buffers, 3.26 GB/s with buffers used again (the drive's ceiling).
+- **Two changes, both on by default, neither touches a computed value:**
+  - `FREETOKEN_SHARD_BUF_REUSE`: the reader's buffers are used again once no tensor reads from them. A first version
+    handed a buffer out again while its shard still waited in the queue: the model answered `!!!!`. The test now makes
+    the reader run ahead of its consumer and failed on that version; the 294,914 expert tensors of the checkpoint have
+    the same CRC with and without reuse, each checked 300 tensors after it was read.
+  - `FREETOKEN_BANK_PREFAULT` (4 threads): the banks' pages are asked from the kernel ahead of the fill
+    (`MADV_POPULATE_WRITE`: 1.5 GiB/s a thread, 5.2 GiB/s with four, no trap), through ctypes: `mmap.madvise` keeps
+    the interpreter lock for the whole call and four threads of it went no faster than one. All at once in this
+    first version; two layers ahead of the fill since (below).
+- **Measured** (Qwen3.8-Flash-Next NVFP4, `xtx-xt-4x262k`, two contexts, from `docker run` to ready): 115-116 s
+  before; 108-110 s with the buffers; 92, 93 and 99 s with both (the expert phase 74 s to 46-55 s, the driver's
+  mapping of the banks 26-31 s to 15 s a rank). The same greedy answers, seven of seven, the 115k-token read included.
+  Qwen4-35B-A3B, whose banks are a third of the size: 66 and 72 s against 71 s, the same answers.
+- **Tried and dropped:** packing on two to four threads (97 s without the prefault; 92 against 93 s with it); reading
+  through the page cache so that the ranks share one read (38.5 s for both ranks against 41.3 s with O_DIRECT, the
+  reader alone).
+- **Left:** the expert phase is now the disk's: both ranks read all 63.3 GB to keep a 55 % and a 45 % slice of it,
+  127 GB at the drive's 3.2 GB/s. One read shared by the ranks would take half of that.
+- **The next items of a Qwen4 start** (four contexts, 69-71 s to ready through the launcher's command line):
+  - **Shards that hold more than experts:** the reader read every shard with an expert tensor whole. In
+    Qwen4-35B-A3B NVFP4 the experts are 18.1 GB of the 24.8 GB of their five shards, in two or three runs a shard;
+    in Qwen3.8-Flash-Next the expert shards hold nothing else. `FREETOKEN_SHARD_READ_EXTENTS` (on by default): the
+    header first, then only the byte ranges of the tensors asked for, at their own offsets in the buffer (a hole
+    under 1 MiB is read through). The 122,882 tensors of Qwen4 and the 294,914 of Flash-Next have the same CRC as
+    from whole shards; the reader alone 10 s against 12 s.
+  - **The pack copied each expert twice:** profiled, a rank's fill of 23 s held 5.4 s of `torch.cat` (gate and up
+    joined in a fresh 1.5 MB tensor for each expert) and 5.0 s of copies into the banks. The two halves now go
+    straight to their rows of the bank (`copy_fused`); unmapping the reader's buffers, 1.5 s, moved to a thread.
+  - **Measured, the same night, the same prompts, through the launcher's command lines:** Qwen4-35B-A3B four
+    contexts 62, 62 and 63 s against 69, 70 and 71 s for the image before; six contexts 67 s (71 s before these two
+    changes). Qwen3.8-Flash-Next NVFP4 two contexts 96 s against 124 s, three contexts 98 s against 126-163 s; EXL3
+    3.05 bpw four contexts 88 and 89 s against 97, 98 and 118 s, on the XTX alone 74 and 76 s against 90 s. The same
+    greedy answers on each, seven of seven, the long read included. The GGUF Q8_0 of Qwen4, whose banks come another
+    way: 78 s against 77 s; its greedy answers differ from one start of the same image to the next, so they compare
+    nothing.
+- **What the first version of the two changes above cost in RAM, found on EXL3:** its expert shards are 8.2 GB
+  each, not 0.35 GB. With every bank's pages asked for in the first seconds, and buffers kept for the next shard
+  whatever its size, the load of the one-card profile peaked at 72.5 to 78.7 GiB of anonymous and shared memory
+  against 60.0 GiB for the image (56.2 GiB at ready for both). Now the prefault threads stay two layers in front of
+  the fill, a buffer serves again only a shard of about its size, and an idle buffer that fits no shard still to
+  come is freed at once. Peak against the image's, in GiB: Qwen4 49.7 / 49.6, Flash-Next NVFP4 two contexts
+  92.0 / 91.8, three 98.4 / 98.6, EXL3 four contexts 83.2 / 83.1 (each the figure at ready); EXL3 on the XTX
+  alone 66.2-67.0 / 60.0, where two 8.2 GB buffers still stand beside banks that fill faster than they did.
+- **Tried and removed, the host K/V allocated during the expert load:** one `hipHostMalloc` of 11.0 GiB a rank
+  with four contexts of Qwen4 (16.5 GiB with six) takes 8.9 to 14.0 s after the weights, and its size follows from
+  the reserve. A thread making the same call while the experts load gave 62 s against 65 s to ready: only part of
+  the call overlaps, since while the driver allocates, the threads of the process that map memory wait (the
+  checkpoint's index parsed in 5.8 s instead of 0.27 s). And it brings the block forward into the moment the reader's
+  buffers and the banks peak: the EXL3 3.05 bpw profile with four contexts, 83 GiB at ready, reached its
+  container's 104 GiB during the load and was killed there, three starts out of three. Removed; the allocation's
+  time is now logged.
+  Mapping the block ourselves (pages asked ahead, locked, then registered) took 9.8 s against 15.4 s for 16.5 GiB,
+  but it is another kind of mapping than the one the decode attention was measured on: not done.
+- **Left for Qwen4:** each rank still reads every expert whole to keep its slice. Gate and up are cut on rows, which
+  are contiguous bytes of each tensor (two thirds of the expert bytes); down is cut on its packed columns.
+
+## 60. A non-streamed request read to the end for a client that had left (2026-12-12)
+
+- **Seen** while testing section 57: a client that gave up on a non-streamed request left the server reading its
+  prompt in 256-token chunks for minutes.
+- **Measured** (Qwen4-35B-A3B, a 150k-token prompt, the socket closed after 3 s): streamed, the request is aborted
+  after its first 16,384-token chunk; non-streamed, the engine read every chunk to the end of the prompt.
+- **Cause:** only the streamed path watched the connection. The usual check, `request.is_disconnected()`, sees
+  nothing here: its zero-time receive is cancelled inside the wait of the server's `@app.middleware("http")`.
+- **Fix:** the three non-streamed routes (`/v1/chat/completions`, `/v1/messages`, `/v1/responses`) wait for the
+  connection's next message beside the generation; after the body it can only be the disconnect, which cancels the
+  generation and aborts the request in the engine. Same test: aborted at the second the socket closes, one chunk read.
+
+## 61. Still open
 
 - Qwen4-35B-A3B: two numerically different runs route 30-40 % of a layer's positions to another set of experts
   (section 56: a flat router, bf16 logits tied between the eighth and the ninth expert), which is where the floor of
@@ -5856,10 +6006,18 @@ below, and prints the fix for each.
 
 ## The server takes minutes to start
 
-Normal: ~2.5 minutes on the reference machine to read ~68 GB of experts into RAM and build the plan. The first start
+Normal: ~1.5 minutes on the reference machine to read ~68 GB of experts into RAM and build the plan. The first start
 of a new image also compiles and autotunes GPU kernels (a few more minutes); results are cached in the
 `freetoken-rdna3-kcache-<image id>` Docker volume, so it happens once per image. `/health` answers `"loading"` until
 the weights are in.
+
+A start that takes twice as long with nothing new to compile: look for `host-mapped memory: N MiB took S s to allocate`
+in the log and at the driver's `evicted_ms` ([below](#long-pauses-in-the-middle-of-a-run)). The host was short of free
+memory, the kernel compacted during the load and the driver stopped the GPU queues meanwhile; the two host settings
+below and `FREETOKEN_MLOCK_EARLY` (on by default) keep it to seconds. The expert files are read from the disk at each
+start, by each rank (Qwen3.8-Flash-Next NVFP4: 2 x 63 GB, 46-55 s on the reference machine's PCIe 3 drive, whose
+ceiling measured with `dd` is 3.0-3.3 GB/s); the log line `expert banks: ... page-locked for the GPU in` gives the
+time the driver took to map them.
 
 ## Slow decode right after starting a new image
 
@@ -5901,9 +6059,17 @@ warning, report the machine: kernel version, cards, the lines from the log.
   and decode fell to 1.9 tok/s (the allocator thrashes).
 - Lower the context (`--ctx 131072` on two cards, `--ctx 65536` on one), then the memory ratio
   (`-- --memory-ratio 0.75`).
+- **`prefill chunks of N tokens instead of 16384` in the log, or HTTP 503 `insufficient_vram`** (an `error` event of
+  that code on a streamed request): a card had less
+  VRAM left than a whole prefill chunk takes (1.2 GiB for 16,384 tokens), usually because a program started beside the
+  server took some on the card that drives the display. The server reads the prompt in smaller chunks (slower: 38k
+  tokens in 14 s instead of 10.6 with 1.3 GiB taken, ~400 tok/s in chunks of 256 with 2.1 GiB taken) and refuses it
+  under 288 MiB instead of running out of memory; full chunks come back when the VRAM does. The line names what is left
+  and what is held outside the server ([options-internals.md](options-internals.md#vram-a-prompt-may-take)). If it
+  shows from the first prompt on with nothing else running, lower `--memory-ratio`.
 - On ROCm the torch allocator is capped 512 MiB short of the card (`FREETOKEN_VRAM_MARGIN_MIB`; the log's `VRAM at
   start` and `torch allocator capped at` lines give the numbers), so a peak over it ends in `torch.OutOfMemoryError`
-  with a traceback that says where. Without a cap, a peak above the card's VRAM does not always fail an allocation: the
+  with a traceback that says where (with `FREETOKEN_PREFILL_VRAM_GUARD=0`, or a chunk that takes more than its plan). Without a cap, a peak above the card's VRAM does not always fail an allocation: the
   driver evicts memory and stops the process's GPU queues for seconds, and a rank has died on an illegal memory access
   that way. `/sys/class/drm/card*/device/mem_info_vram_used`
   sampled during the first long prompt shows how close the peak comes; the card driving the display also holds the
@@ -5932,9 +6098,10 @@ gives the commands):
 
   With it, on `xtx-xt`: the compaction daemon still ran (39 times) but moved none of the engine's pages, and a forced
   compaction during decoding moved 45k other pages with no stopped queue (longest gap between two tokens 75 ms). Until
-  it is set, the server logs a warning at start. The lock comes once the model is loaded: heavy memory use on the host
-  during the load (another big process starting) can still stop the GPUs for seconds then, which only delays the
-  start. The driver's own count is `evicted_ms` in `/sys/class/kfd/kfd/proc/<pid>/stats_<gpu id>/`.
+  it is set, the server logs a warning at start. During the load, the banks and the device-mapped blocks are locked one
+  by one as they are filled (`FREETOKEN_MLOCK_EARLY`), the rest of the process once the model is loaded: heavy memory
+  use on the host during the load can still stop the GPUs for seconds inside one large allocation, which only delays
+  the start. The driver's own count is `evicted_ms` in `/sys/class/kfd/kfd/proc/<pid>/stats_<gpu id>/`.
 - **The VRAM clock after a pause.** With the default power profile the memory clock stays at 96 MHz for ~10 s after
   the GPU wakes up: the first request after 15 s or more of idle waited 9-13 s for its first token. The `COMPUTE` power
   profile raises it at once (1.4-1.6 s after each of 16 pauses of 20-90 s) and still lets it drop when idle (13-27 W per
@@ -6875,6 +7042,12 @@ Line counts here are on top of the lines listed in the sections above.
 | `python/freetoken/models/gguf/tokenizer.py`, `tests/models/test_gguf_qwen4_tokenizer.py` | 9/2, new | a GGUF whose pre-tokenizer is `qwen4` takes the release's split pattern and whole vocabulary words as they are, instead of the GPT-2 split an unknown name falls back to (17 % more tokens on a Python file); the same ids as `tokenizer-compat/` |
 | `python/freetoken/engine/engine.py`, `tests/engine/test_spec_sample.py` | 25/6, 21/0 | a verify step under a presence or frequency penalty counts the drafts its rows have seen in one indexed add (no draft id read on the host) and keeps the candidates path, each rank penalizing its shard (`FREETOKEN_SPARSE_PENALTIES`); the same answers |
 | `python/freetoken/server/generation.py`, `tests/server/test_think_budget.py` | 58/20, 39/1 | `FREETOKEN_THINK_LOOP` / `chat_template_kwargs.thinking_loop` (off by default): a thought that writes one line that many times is cut and resumed as the thinking budget does, with a note of its own |
+| `python/freetoken/engine/vram_guard.py`, `engine/engine.py`, `scheduler/scheduler.py`, `server/generation.py`, `server/openai_api.py`, `server/anthropic_api.py`, `server/responses_api.py`, `tests/engine/test_vram_guard.py`, `tests/scheduler/test_prefill_vram_refuse.py`, `tests/server/test_insufficient_vram_reply.py` | new, 16/23, 67/1, 2/0, 5/3, 5/1, 3/0, new, new, new | `FREETOKEN_PREFILL_VRAM_GUARD`: the allocator's cap follows what lives outside torch on the card, a prefill chunk is sized by the room under it less what the CUDA graphs' pools hold (the ranks take the smallest answer on the CPU group), a prompt is refused with `insufficient_vram` when no card can read 256 tokens (HTTP 503 on the OpenAI routes, 529 `overloaded_error` on the Anthropic one); `FREETOKEN_VRAM_PLAN_DRIVER`: the cache plan reads free VRAM as the driver counts it |
+| `python/freetoken/moe/host_banks.py`, `kernel/host_mapped.py`, `tests/moe/test_bank_early_lock.py` | (with the row below), 14/0, new | `FREETOKEN_MLOCK_EARLY`: a bank locked before it is registered, a device-mapped block once allocated; the time the driver took to map the banks and a slow device-mapped allocation logged |
+| `python/freetoken/moe/host_banks.py`, `moe/expert_banks.py`, `models/weight.py`, `tests/moe/test_bank_prefault.py`, `tests/models/test_shard_buffer_reuse.py` | 116/0 (with the row above), 18/6, 173/19 (with the row below), new, new | `FREETOKEN_BANK_PREFAULT`: the expert banks' pages asked from the kernel two layers ahead of the fill by background threads; `FREETOKEN_SHARD_BUF_REUSE`: the parallel expert reader's buffers used again, for shards of about their size, once no tensor reads from them; a consumer that stops early no longer leaves the reader waiting on its queue |
+| `python/freetoken/server/generation.py`, `server/openai_api.py`, `server/anthropic_api.py`, `server/responses_api.py`, `tests/server/test_nonstream_disconnect.py` | 46/0, 10/4, 10/2, 8/1 (each with the `insufficient_vram` row above), new | a non-streamed request whose client closed the connection is cancelled and aborted in the engine (`until_client_gone`: waits for the connection's next message beside the generation) |
+| `python/freetoken/layers/quantization/moe/base.py`, `layers/quantization/moe/nvfp4.py`, `tests/layers/test_copy_fused.py` | 17/0, 3/3, new | `copy_fused`: separate gate / up pieces of an expert written straight to their rows of the bank by the Triton NVFP4 pack, instead of a concatenated copy first |
+| `python/freetoken/models/weight.py`, `tests/models/test_shard_read_extents.py` | (with the buffers' row above), new | `FREETOKEN_SHARD_READ_EXTENTS`: the parallel expert reader reads each shard's header, then only the byte ranges of the expert tensors; its buffers unmapped by a thread |
 
 Measurements: [qwen4-35b.md](qwen4-35b.md).
 
