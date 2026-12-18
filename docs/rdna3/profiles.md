@@ -34,6 +34,12 @@ host K/V RAM, 66.5 GiB after `/health`; 4x4 soak 49.5 s, 35.8 tok/s aggregate) a
 1,048,576-token context in host K/V RAM, 70.1 GiB after `/health`; staged 1M prefill 2,536.3 s). The shared profiles
 above do not serve Mistral 5 Nano; details in [mistral5-nano.md](mistral5-nano.md).
 
+`xtx-4req` and `xt-4req` are the single-card `xtx`/`xt` profiles with `--max-running-requests 4
+--cuda-graph-max-bs 4` and `FREETOKEN_SPEC_BS_MAX=4 FREETOKEN_SPEC_BS_DEEP=4` (MTP drafts for all four
+requests). Measured on the Qwen4-35B-A3B NVFP4 uncensored checkpoint with vision, tag-check 50-video
+workload: two independent servers (one per card) processed 50 videos in 24.9-25.7 s together (1.95 videos/s),
+against 1.20-1.21 for `xtx-xt-4x262k --agents 6` on both cards.
+
 `ernie55-q3km` (two requests at 32,768 tokens), `ernie55-q3km-1x262k` (one at 262,144), `ernie55-q3km-2x262k` and
 `ernie55-q3km-3x262k` (two and three at 262,144, a 115 GiB container) are another family and do not run `ft serve`:
 the profile sets `ENTRY=pair`
