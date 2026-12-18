@@ -202,6 +202,57 @@ def test_a_pinned_order_still_yields_to_gpus(machine):
     assert "HIP_VISIBLE_DEVICES=1,0" in out and "pinned by the profile" not in out, out
 
 
+def test_mistral_consolidated_checkpoint_is_recognized(machine, tmp_path):
+    """Mistral 5 Nano ships params.json + consolidated index (no config.json): --check recognizes it and
+    the mistral5-nano profile is listed for the two cards."""
+    model = tmp_path / "mistral"
+    model.mkdir()
+    (model / "params.json").write_text('{"hybrid_layer_pattern": "M-M", "layer_naming_convention": "megatron"}')
+    (model / "consolidated.safetensors.index.json").write_text(
+        '{"weight_map": {"tok_embeddings.weight": "consolidated-00001-of-00001.safetensors"}}')
+    (model / "consolidated-00001-of-00001.safetensors").write_bytes(b"")
+    lst = machine(["--list"])
+    assert re.search(r"^mistral5-nano-xtx-xt\s+2\s+262144\s+262144\s+untested ", lst, re.M), lst
+    assert re.search(r"^mistral5-nano-xtx-xt-1m\s+2\s+1048576\s+1048576\s+untested ", lst, re.M), lst
+    assert re.search(r"^mistral5-nano-xtx-xt-4x262k\s+2\s+262144\s+1050000\s+untested ", lst, re.M), lst
+    out = machine(["--check", "--model", str(model), "mistral5-nano-xtx-xt"], image_id=IMG)
+    assert "Mistral 5 Nano checkpoint (consolidated params.json)" in out, out
+    assert "RAM use is not known" not in out, out
+    assert "Mistral 5 Nano, mistral5-nano-xtx-xt (K/V in VRAM): locks ~51 GiB" in out, out
+    assert "K/V in RAM: one conversation of 1,048,576 tokens, ~70 GiB: mistral5-nano-xtx-xt-1m" in out, out
+    assert "K/V in RAM: 4 conversations of 262k at once, ~71 GiB: mistral5-nano-xtx-xt-4x262k" in out, out
+    assert "Next: rdna3/serve.sh mistral5-nano-xtx-xt --model" in out, out
+    out = machine(["--check", "--model", str(model)], image_id=IMG)
+    assert "Next: rdna3/serve.sh mistral5-nano-xtx-xt --model" in out, out
+    out = machine(["--check", "--model", str(model), "mistral5-nano-xtx-xt-1m"], image_id=IMG)
+    assert "mistral5-nano-xtx-xt-1m with Mistral 5 Nano" not in out, out
+    assert "Next: rdna3/serve.sh mistral5-nano-xtx-xt-1m --model" in out, out
+    # Mistral reads its native 1M positions: --agents allows contexts past 262k with its host-K/V profile
+    out = machine(["--check", "--model", str(model), "mistral5-nano-xtx-xt-1m", "--agents", "2", "--ctx", "524288"],
+                  image_id=IMG)
+    assert "reads 262,144 positions as trained" not in out, out
+    assert "Next: rdna3/serve.sh mistral5-nano-xtx-xt-1m --model" in out and "--agents 2 --ctx 524288" in out, out
+    (model / "consolidated-00001-of-00001.safetensors").unlink()
+    out = machine(["--check", "--model", str(model)], image_id=IMG)
+    assert "Mistral 5 Nano checkpoint" in out and "download not finished (1 weight files missing)" in out, out
+    out = machine(["mistral5-nano-xtx-xt", "--model", str(model), "--dry-run"], image_id=IMG)
+    assert "--served-model-name mistral5-nano " in out and "--cuda-graph-max-bs 4 " in out, out
+    assert "FREETOKEN_TP_SPLIT=0.55" in out and "FREETOKEN_HOST_ALLREDUCE=1" in out, out
+    assert "FREETOKEN_HOST_KV=0" in out and "--expert-load serial" in out, out
+    out = machine(["mistral5-nano-xtx-xt-1m", "--model", str(model), "--dry-run"], image_id=IMG)
+    assert "--max-seq-len-override 1048576 --kv-reserve-tokens 1048576" in out, out
+    assert "FREETOKEN_SDSA_KV_HOST=1" in out and "--served-model-name mistral5-nano " in out, out
+    (model / "consolidated-00001-of-00001.safetensors").write_bytes(b"")
+    out = machine(["--check", "--model", str(model), "mistral5-nano-xtx-xt-4x262k"], image_id=IMG)
+    assert "Next: rdna3/serve.sh mistral5-nano-xtx-xt-4x262k --model" in out, out
+    out = machine(["mistral5-nano-xtx-xt-4x262k", "--model", str(model), "--dry-run"], image_id=IMG)
+    assert "--max-seq-len-override 262144 --kv-reserve-tokens 1050000" in out, out
+    assert "FREETOKEN_SDSA_KV_HOST=1" in out and "--max-running-requests 4 " in out, out
+    out = machine(["mistral5-nano-xtx-xt-4x262k", "--model", str(model), "--agents", "4", "--ctx", "262144",
+                   "--dry-run"], image_id=IMG)
+    assert "--kv-reserve-tokens 1050000" in out, out
+
+
 def _exl3(tmp_path, bits):
     d = tmp_path / f"exl3-{bits}"
     d.mkdir(exist_ok=True)

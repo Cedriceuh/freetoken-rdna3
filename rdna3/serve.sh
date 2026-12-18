@@ -113,10 +113,13 @@ pair_fits() {  # $1 = an ENTRY=pair profile: true if the machine's cards meet it
   done
 }
 
-ckpt_kind() {  # $1 = checkpoint directory: nvfp4, nvfp4-35b (Qwen4-35B-A3B), exl3-<bits> or unknown, from its
-  # config.json (nothing without one)
+ckpt_kind() {  # $1 = checkpoint directory: nvfp4, nvfp4-35b (Qwen4-35B-A3B), exl3-<bits>, mistral5-nano
+  # (Mistral consolidated params.json) or unknown, from its config.json (or params.json)
   local c b
-  [ -f "$1/config.json" ] || return 0
+  if [ ! -f "$1/config.json" ]; then
+    if [ -f "$1/params.json" ] && [ -f "$1/consolidated.safetensors.index.json" ]; then echo mistral5-nano; fi
+    return 0
+  fi
   c="$(tr -d ' \t\n' < "$1/config.json")"
   if [[ "$c" == *'"quant_method":"exl3"'* ]]; then
     b="$(grep -o '"bits":[0-9.]*' <<< "$c" | head -1 | cut -d: -f2)"; echo "exl3-${b:-?}"
@@ -125,7 +128,7 @@ ckpt_kind() {  # $1 = checkpoint directory: nvfp4, nvfp4-35b (Qwen4-35B-A3B), ex
   else echo unknown; fi
 }
 
-ckpt_label() { case "$1" in nvfp4) echo NVFP4 ;; nvfp4-35b) echo "Qwen4-35B-A3B NVFP4" ;; exl3-*) echo "EXL3 ${1#exl3-} bpw" ;; *) echo "this checkpoint" ;; esac; }
+ckpt_label() { case "$1" in nvfp4) echo NVFP4 ;; nvfp4-35b) echo "Qwen4-35B-A3B NVFP4" ;; exl3-*) echo "EXL3 ${1#exl3-} bpw" ;; mistral5-nano) echo "Mistral 5 Nano" ;; *) echo "this checkpoint" ;; esac; }
 
 # What a server locks in host RAM (all of it is locked), in GiB, right after its start: the experts and the processes
 # (the measured totals of docs/rdna3/limits.md minus the RAM tier, plus 1.2 for what this build keeps in RAM beyond
@@ -144,14 +147,16 @@ ckpt_label() { case "$1" in nvfp4) echo NVFP4 ;; nvfp4-35b) echo "Qwen4-35B-A3B 
 # three layouts.
 RAM_GDN_HOST=2.2
 RAM_GDN_HOST_ONE=0.8
-ram_kv_bytes() { case "$1" in nvfp4-35b) echo 11267 ;; *) echo 14144 ;; esac; }  # K/V in RAM: bytes per token and card
+ram_kv_bytes() { case "$1" in nvfp4-35b) echo 11267 ;; mistral5-nano) echo 8192 ;; *) echo 14144 ;; esac; }  # K/V in RAM: bytes per token and card
+ram_kv_extra() { case "$1" in mistral5-nano) echo 3.5 ;; *) echo 0 ;; esac; }      # measured host-mapped lock charge beyond bytes (1M: 70.1 GiB locked)
 ram_tier_two() { case "$1" in nvfp4-35b) echo 7.3 ;; *) echo 9.5 ;; esac; }      # the RAM tier on two cards, GiB
-ram_gdn_two() { case "$1" in nvfp4-35b) echo 1.2 ;; *) echo "$RAM_GDN_HOST" ;; esac; }
+ram_gdn_two() { case "$1" in nvfp4-35b) echo 1.2 ;; mistral5-nano) echo 0 ;; *) echo "$RAM_GDN_HOST" ;; esac; }
 ram_core() {
   case "$1:$2" in
     2:nvfp4-35b) echo 23.8 ;; 1:nvfp4-35b) echo 19.8 ;;
     2:nvfp4) echo 73.7 ;; 2:exl3-3.05) echo 51.7 ;;
     1:nvfp4) echo 69.2 ;; 1:exl3-3.05) echo 47.2 ;;
+    2:mistral5-nano) echo 51 ;;  # measured 50.5 GiB locked after /health (ram-locked.sh), 2 cards
   esac
 }
 ram_locked() {  # $1 GPUs, $2 checkpoint, $3 K/V pool in host RAM in tokens (0: K/V in VRAM), $4 the RAM tier's
@@ -161,11 +166,11 @@ ram_locked() {  # $1 GPUs, $2 checkpoint, $3 K/V pool in host RAM in tokens (0: 
   c="$(ram_core "$1" "$2")"
   [ -n "$c" ] || return 0
   LC_ALL=C awk -v c="$c" -v g="$1" -v p="$3" -v h="${4:-262144}" -v s="$(ram_gdn_two "$2")" -v s1="$RAM_GDN_HOST_ONE" \
-    -v b="$(ram_kv_bytes "$2")" -v t2="$(ram_tier_two "$2")" 'BEGIN {
+    -v b="$(ram_kv_bytes "$2")" -v t2="$(ram_tier_two "$2")" -v x="$(ram_kv_extra "$2")" 'BEGIN {
     t = (h == 0 ? 0 : (g == 2 ? t2 : 5 * h / 131072))
     if (g != 2) s = s1
     if (p == 0 && h == 0) s = 0   # --low-ram: the states stay in VRAM
-    printf "%.3f", c + s + (p > 0 ? p * b * g / 1073741824 : t) }'
+    printf "%.3f", c + s + (p > 0 ? p * b * g / 1073741824 + x : t) }'
 }
 gib() { LC_ALL=C awk -v x="$1" 'BEGIN { printf "%.0f", x }'; }  # a ram_locked value as the messages show it
 # What the machine needs beside the server, measured on the 126 GiB reference machine (journey.md, sections 22 and
@@ -192,7 +197,7 @@ ram_pool_max() {  # $1 GPUs, $2 checkpoint, $3 GiB to leave beside the server: t
   c="$(ram_core "$1" "$2")"
   [ -n "$c" ] || return 0
   LC_ALL=C awk -v c="$c" -v g="$1" -v t="$(ram_total)" -v gr="$RAM_GROWTH" -v k="$3" -v s="$(ram_gdn_two "$2")" \
-    -v b="$(ram_kv_bytes "$2")" 'BEGIN { p = (t - gr - k - c - s) * 1073741824 / (b * g); printf "%d", (p > 0 ? p : 0) }'
+    -v b="$(ram_kv_bytes "$2")" -v x="$(ram_kv_extra "$2")" 'BEGIN { p = (t - gr - k - c - s - x) * 1073741824 / (b * g); printf "%d", (p > 0 ? p : 0) }'
 }
 
 extra_pool() {  # the --kv-reserve-tokens passed after -- (the last one, as ft serve's parser keeps), if any
@@ -223,7 +228,7 @@ next_command() {  # the command --check suggests: the arguments given, without -
     case "$a" in
       --check) ;;
       --) after=1 ;;
-      --model|--port|--host|--ctx|--gpus|--image|--name|--served-name|--memory) pre+=("$a"); skip=1 ;;
+      --model|--port|--host|--ctx|--gpus|--image|--name|--served-name|--memory|--agents) pre+=("$a"); skip=1 ;;
       -*) pre+=("$a") ;;
       *) prof="$a" ;;
     esac
@@ -323,6 +328,11 @@ check_machine() {  # --check: what this machine has, what is missing, which prof
     fail "no profile fits these GPUs (rdna3/serve.sh --list; docs/rdna3/profiles.md#adapting-a-profile-to-other-cards-untested)"
   else
     best="${profile:-${fit[0]}}"
+    # a family whose profiles are still untested is still its own profile, not the Qwen one fit[0] picks
+    if [ -z "$profile" ] && [ "$(ckpt_kind "$model")" = mistral5-nano ] &&
+       profile_fits "$HERE/profiles/mistral5-nano-xtx-xt.env"; then
+      best=mistral5-nano-xtx-xt
+    fi
     ok "profiles for these GPUs: $(for n in "${fit[@]}"; do
          [ "$(pval "$HERE/profiles/$n.env" TESTED 1)" = 0 ] && printf '%s (untested)\n' "$n" || printf '%s\n' "$n"; done |
          paste -sd, | sed 's/,/, /g')"
@@ -349,9 +359,12 @@ check_machine() {  # --check: what this machine has, what is missing, which prof
   if [ -z "$profile" ] && [ -n "$kind" ] && [ -n "$(ram_core 2 "$kind")" ] && [ "${#fit[@]}" -gt 0 ]; then
     for n in "${fit[@]}"; do
       case "$n" in *-4x262k|*-1m) continue ;; esac
+      [ "$kind" != mistral5-nano ] || [ "$n" = mistral5-nano-xtx-xt ] || continue
       [ "$n" = "$best" ] || [ "$(pval "$HERE/profiles/$n.env" TESTED 1)" = 1 ] || continue
+      hkn="$(pval "$HERE/profiles/$n.env" FREETOKEN_HOST_KV_TOKENS 262144)"
+      [ "$(pval "$HERE/profiles/$n.env" FREETOKEN_HOST_KV 1)" = 0 ] && hkn=0
       locked="$(ram_locked "$(pval "$HERE/profiles/$n.env" GPUS 1)" "$kind" 0 \
-                "$( [ -n "$low_ram" ] && echo 0 || pval "$HERE/profiles/$n.env" FREETOKEN_HOST_KV_TOKENS 262144)")"
+                "$( [ -n "$low_ram" ] && echo 0 || echo "$hkn")")"
       if [ "$(ram_verdict "$locked")" != over ] || { [ -n "$low_ram" ] && ram_low_fits "$locked"; }; then
         [ "$n" = "$best" ] || printf '        for this RAM with %s: %s\n' "$(ckpt_label "$kind")" "$n"
         best="$n"; break
@@ -365,32 +378,55 @@ check_machine() {  # --check: what this machine has, what is missing, which prof
   profile_fits "$HERE/profiles/xtx-xt-4x262k.env" && kvhost=1
   pool="$(extra_pool)"
   [ -z "$agents" ] || pool=$((agents * (${ctx:-262144} + 356)))
-  for v in nvfp4 exl3-3.05 nvfp4-35b; do
-    if [ -z "$kind" ]; then [ "$v" != nvfp4-35b ] || continue; else [ "$kind" = "$v" ] || continue; fi
+  for v in nvfp4 exl3-3.05 nvfp4-35b mistral5-nano; do
+    if [ -z "$kind" ]; then
+      case "$v" in nvfp4-35b|mistral5-nano) continue ;; esac
+    else [ "$kind" = "$v" ] || continue; fi
     [ -n "$(ram_core "$g" "$v")" ] || continue
-    locked="$(ram_locked "$g" "$v" 0 "$hk")" n=""
-    [ "$(pval "$HERE/profiles/$base.env" TESTED 1)" = 1 ] || n=" (estimated)"
+    hkv="$hk" rowbase="$base"
+    if [ "$v" = mistral5-nano ]; then hkv=0; rowbase="mistral5-nano-xtx-xt"; fi
+    locked="$(ram_locked "$g" "$v" 0 "$hkv")" n=""
+    [ "$(pval "$HERE/profiles/${rowbase}.env" TESTED 1)" = 1 ] || n=" (estimated)"
     low="$(ram_locked "$g" "$v" 0 0)"  # --low-ram: without the RAM tier
     [ -z "$low_ram" ] || locked="$low"
     case "$(ram_verdict "$locked")" in
-      ok) ok "$(ckpt_label "$v"), $base (K/V in VRAM${low_ram:+, --low-ram}): locks ~$(gib "$locked") GiB$n"; fits=1 ;;
-      tight) warn "$(ckpt_label "$v"), $base (K/V in VRAM${low_ram:+, --low-ram}): locks ~$(gib "$locked") GiB$n: fits with little else running"; fits=1 ;;
+      ok) ok "$(ckpt_label "$v"), $rowbase (K/V in VRAM${low_ram:+, --low-ram}): locks ~$(gib "$locked") GiB$n"; fits=1 ;;
+      tight) warn "$(ckpt_label "$v"), $rowbase (K/V in VRAM${low_ram:+, --low-ram}): locks ~$(gib "$locked") GiB$n: fits with little else running"; fits=1 ;;
       *) if ram_low_fits "$low"; then
            # a machine kept for the server holds it without the RAM tier: said, and suggested when it is the way left
            if [ -n "$low_ram" ]; then
-             warn "$(ckpt_label "$v"), $base --low-ram: locks ~$(gib "$low") GiB$n: fits a machine that runs little else (not measured on a real one)"
+             warn "$(ckpt_label "$v"), $rowbase --low-ram: locks ~$(gib "$low") GiB$n: fits a machine that runs little else (not measured on a real one)"
            else
-             warn "$(ckpt_label "$v"), $base (K/V in VRAM): locks ~$(gib "$locked") GiB$n, more than this machine can hold"
+             warn "$(ckpt_label "$v"), $rowbase (K/V in VRAM): locks ~$(gib "$locked") GiB$n, more than this machine can hold"
              printf '        with --low-ram (no RAM tier, the experts loaded one file at a time): ~%s GiB, fits a machine that runs little else\n' "$(gib "$low")"
              [ "$best" != "$base" ] || [ -z "$kind" ] || next_low=1
            fi
            fits=1
          elif [ "$best" = "$base" ] && [ -n "$kind" ]; then
-           fail "$(ckpt_label "$v"), $base: locks ~$(gib "$locked") GiB$n, more than this machine can hold"
+           fail "$(ckpt_label "$v"), $rowbase: locks ~$(gib "$locked") GiB$n, more than this machine can hold"
            [ "$v" = exl3-3.05 ] || ! ram_low_fits "$(ram_locked "$g" exl3-3.05 0 0)" ||
              printf '        an EXL3 3.05 bpw checkpoint fits this machine with --low-ram (~%s GiB locked)\n' "$(gib "$(ram_locked "$g" exl3-3.05 0 0)")"
-         else warn "$(ckpt_label "$v"), $base (K/V in VRAM): locks ~$(gib "$locked") GiB$n, more than this machine can hold"; fi ;;
+         else warn "$(ckpt_label "$v"), $rowbase (K/V in VRAM): locks ~$(gib "$locked") GiB$n, more than this machine can hold"; fi ;;
     esac
+    if [ "$v" = mistral5-nano ]; then
+      if profile_fits "$HERE/profiles/mistral5-nano-xtx-xt-1m.env"; then
+        locked1m="$(ram_locked 2 "$v" 1048576 0)"
+        case "$(ram_verdict "$locked1m")" in
+          ok) printf '        K/V in RAM: one conversation of 1,048,576 tokens, ~%s GiB: mistral5-nano-xtx-xt-1m\n' "$(gib "$locked1m")" ;;
+          tight) printf '        K/V in RAM: one conversation of 1,048,576 tokens, ~%s GiB: fits with little else running: mistral5-nano-xtx-xt-1m\n' "$(gib "$locked1m")" ;;
+          *) printf '        K/V in RAM: one conversation of 1,048,576 tokens, ~%s GiB, more than this machine can hold\n' "$(gib "$locked1m")" ;;
+        esac
+      fi
+      if profile_fits "$HERE/profiles/mistral5-nano-xtx-xt-4x262k.env"; then
+        locked4="$(ram_locked 2 "$v" 1050000 0)"
+        case "$(ram_verdict "$locked4")" in
+          ok) printf '        K/V in RAM: 4 conversations of 262k at once, ~%s GiB: mistral5-nano-xtx-xt-4x262k\n' "$(gib "$locked4")" ;;
+          tight) printf '        K/V in RAM: 4 conversations of 262k at once, ~%s GiB: fits with little else running: mistral5-nano-xtx-xt-4x262k\n' "$(gib "$locked4")" ;;
+          *) printf '        K/V in RAM: 4 conversations of 262k at once, ~%s GiB, more than this machine can hold\n' "$(gib "$locked4")" ;;
+        esac
+      fi
+      continue
+    fi
     [ -n "$kvhost" ] && [ "$g" = 2 ] || continue
     # the K/V in host RAM: as many 262k conversations (262,500 tokens of pool each, at most 4) as leave RAM_KEEP GiB,
     # one more if it still leaves RAM_KEEP_MIN; or the longest single conversation (at most 1M)
@@ -501,7 +537,7 @@ check_machine() {  # --check: what this machine has, what is missing, which prof
         ok "Qwen4-35B-A3B GGUF checkpoint, ${count:-1} file(s) (experimental: no RAM estimate for this one)"
       else warn "GGUF checkpoint: only Qwen4-35B-A3B's is served this way"
       fi
-    elif [ ! -f "$model/config.json" ]; then
+    elif [ ! -f "$model/config.json" ] && [ ! -f "$model/params.json" ]; then
       fail "no config.json: not a checkpoint directory, or the download has not started"
     else
       case "$kind" in
@@ -509,17 +545,23 @@ check_machine() {  # --check: what this machine has, what is missing, which prof
         nvfp4-35b) ok "Qwen4-35B-A3B NVFP4 checkpoint" ;;
         exl3-3.05) ok "Qwen3.8-Flash-Next EXL3 checkpoint, 3.05 bits per weight" ;;
         exl3-*) warn "EXL3 checkpoint, ${kind#exl3-} bits per weight: only 3.05 bpw is measured here, no RAM estimate for this one" ;;
-        *) warn "not one of the checkpoints the profiles are tuned for (NVFP4, EXL3)" ;;
+        mistral5-nano) ok "Mistral 5 Nano checkpoint (consolidated params.json)" ;;
+        *) warn "not one of the checkpoints the profiles are tuned for (NVFP4, EXL3, Mistral 5 Nano)" ;;
       esac
-      grep -q -e '"qwen4_exp"' -e '"qwen4_moe"' "$model/config.json" ||
-        warn "model_type is neither qwen4_exp (Qwen3.8-Flash-Next) nor qwen4_moe (Qwen4-35B-A3B): untested here"
+      if [ -f "$model/config.json" ]; then
+        grep -q -e '"qwen4_exp"' -e '"qwen4_moe"' "$model/config.json" ||
+          warn "model_type is neither qwen4_exp (Qwen3.8-Flash-Next) nor qwen4_moe (Qwen4-35B-A3B): untested here"
+        idx="model.safetensors.index.json"
+      else
+        idx="consolidated.safetensors.index.json"
+      fi
       # every weight file the checkpoint's index names must be there, none half-written
       n=0
-      [ ! -f "$model/model.safetensors.index.json" ] ||
-        n="$( { grep -o '"[^"]*\.safetensors"' "$model/model.safetensors.index.json" || true; } | tr -d '"' | sort -u |
+      [ ! -f "$model/$idx" ] ||
+        n="$( { grep -o '"[^"]*\.safetensors"' "$model/$idx" || true; } | tr -d '"' | sort -u |
              while read -r f; do [ -f "$model/$f" ] || echo "$f"; done | wc -l)"
-      if [ ! -f "$model/model.safetensors.index.json" ]; then
-        fail "no model.safetensors.index.json: the download is not finished, run it again"
+      if [ ! -f "$model/$idx" ]; then
+        fail "no $idx: the download is not finished, run it again"
       elif [ "$n" != 0 ] || [ -n "$(find "$model/.cache/huggingface/download" -name '*.incomplete' 2>/dev/null | head -1)" ]; then
         fail "download not finished ($n weight files missing): run the download again"
       fi
@@ -624,7 +666,7 @@ if [ -n "$agents" ]; then
   # N conversations of the context at once: each takes its context plus the decode's spare page in the pool the
   # requests share (262,500 tokens for 262,144), and past the profile's four requests the server is told to run N
   [ -n "$p_kv" ] && [ "$p_entry" = engine ] || { echo "--agents needs a profile with the K/V in host RAM (xtx-xt-4x262k): profile $profile has its own layout" >&2; exit 2; }
-  if [ "$ctx" -gt 262144 ] && [ "$(ckpt_kind "$model")" != nvfp4-35b ]; then
+  if [ "$ctx" -gt 262144 ] && [ "$(ckpt_kind "$model")" != nvfp4-35b ] && [ "$(ckpt_kind "$model")" != mistral5-nano ]; then
     echo "--agents with --ctx $ctx: this checkpoint reads 262,144 positions as trained; one longer conversation is profile xtx-xt-1m (docs/rdna3/long-context.md)" >&2; exit 2
   fi
   [ "$ctx" -le 1048576 ] || { echo "--agents with --ctx $ctx: the model reads 1,048,576 positions at most" >&2; exit 2; }
@@ -741,7 +783,7 @@ fi
 kind="$(ckpt_kind "$model")" kvpool=0 tier_tokens=262144
 for e in "${envs[@]}"; do
   case "$e" in
-    FREETOKEN_QSA_KV_HOST=1) kvpool="$(extra_pool)"; kvpool="${kvpool:-$kv}" ;;
+    FREETOKEN_QSA_KV_HOST=1|FREETOKEN_SDSA_KV_HOST=1) kvpool="$(extra_pool)"; kvpool="${kvpool:-$kv}" ;;
     FREETOKEN_HOST_KV=0) tier_tokens=0 ;;
     FREETOKEN_HOST_KV_TOKENS=*) [ "$tier_tokens" = 0 ] || tier_tokens="${e#*=}" ;;
   esac

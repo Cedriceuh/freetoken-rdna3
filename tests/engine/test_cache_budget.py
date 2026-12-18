@@ -289,7 +289,7 @@ def test_mha_kv_cost_simple_full_attention():
     assert fixed == 0
 
 
-def test_engine_resolve_auto_moe_cache_size_maps_kwargs():
+def test_engine_resolve_auto_moe_cache_size_maps_kwargs(monkeypatch):
     import torch
 
     from freetoken.engine.engine import Engine
@@ -372,6 +372,15 @@ def test_engine_resolve_auto_moe_cache_size_maps_kwargs():
     config.max_extend_tokens = 2000
     _, pages_ws, _ = engine._resolve_auto_moe_cache_size(config, StubBanks(), WorkspaceMethod())
     assert (pages - pages_ws) * cache_per_page >= 2_000_000 - cache_per_page
+
+    # FREETOKEN_SDSA_KV_HOST clamps the K/V pool to the reserve like FREETOKEN_QSA_KV_HOST
+    config = StubConfig()
+    config.kv_reserve_tokens = 64  # 4 pages of 16 tokens
+    size_vram, pages_vram, _ = engine._resolve_auto_moe_cache_size(config, StubBanks())
+    assert pages_vram > 4
+    monkeypatch.setattr("freetoken.kvcache.sdsa_pool.sdsa_kv_host_enabled", lambda: True)
+    size_host, pages_host, _ = engine._resolve_auto_moe_cache_size(config, StubBanks())
+    assert pages_host == 4 and size_host >= size_vram
 
 
 # ---------------------------------------------------------------------------

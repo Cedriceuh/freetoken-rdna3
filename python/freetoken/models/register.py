@@ -23,6 +23,9 @@ class ModelSpec:
     model_cls: str
     parse_config: str = "parse_config"
     iter_weights: str = "iter_weights"
+    # optional factory name (in the family module) building the checkpoint's QuantConfig when
+    # the raw checkpoint carries no HF quantization_config (Mistral 5 Nano's params.json)
+    quant_config: str | None = None
     # attribute-path root -> checkpoint root, for quantization_config lookups
     checkpoint_roots: tuple[tuple[str, str], ...] = ()
     # inner attribute path -> checkpoint path (feed_forward.shared_mlp -> mlp)
@@ -560,6 +563,16 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         "Glm5NextForCausalLM",
         packed_modules_mapping=_GLM5_NEXT_PACKED,
     ),
+    # Mistral 5 Nano / NemoChonk (model_type mistral_large5, Mistral consolidated params.json):
+    # 40 blocks = 32 GDP linear-attention + 8 SDSA sparse MQA; 28 interleaved MoE (512 MXFP4
+    # experts top-10, latent 768) + 4 dense FFN; 3-stream wide residual; MTP depth 3.
+    # Scaffolded: config/parse and registration exist; reader/forward land in P0/P2.
+    "MistralLarge5ForCausalLM": ModelSpec(
+        "freetoken.models.mistral5_nano",
+        "MistralLarge5ForCausalLM",
+        quant_config="make_quant_config",
+        spec_drafts=(("mtp", "freetoken.models.mistral5_nano.mtp:Mistral5MTPDraft"),),
+    ),
     "Inkling2LoopForConditionalGeneration": ModelSpec(
         "freetoken.models.inkling2",
         "Inkling2LoopForConditionalGeneration",
@@ -622,7 +635,12 @@ def checkpoint_quant_config(
     from freetoken.layers.quantization import GGUFConfig, NameMap, QuantConfig, QuantKind
 
     name_map = NameMap(roots=spec.checkpoint_roots, segments=spec.checkpoint_segments, packed=spec.packed_modules_mapping)
-    if spec.parse_config == "parse_gguf_config":
+    if spec.quant_config is not None:
+        factory = _load_attr(spec.module, spec.quant_config)
+        quant = factory(
+            hf_config, name_map=name_map, unquantized=spec.unquantized_modules, model_path=model_path
+        )
+    elif spec.parse_config == "parse_gguf_config":
         to_gguf = _load_attr(spec.module, "to_gguf")
         from freetoken.models.gguf.reader import gguf_tensor_index
 

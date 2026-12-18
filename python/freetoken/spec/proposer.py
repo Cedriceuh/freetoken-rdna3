@@ -51,9 +51,14 @@ class Proposer:
     radix_lookahead: ClassVar[bool] = False
 
     @classmethod
+    def supports_tp(cls, config) -> bool:
+        """Whether this proposer agrees its drafts (and verify rows) across tensor-parallel ranks."""
+        return False
+
+    @classmethod
     def adjust_config(cls, config, override) -> None:
-        """Raise if this proposer cannot serve the config; the base rejects TP > 1."""
-        if config.tp_info.size > 1:
+        """Raise if this proposer cannot serve the config; the base rejects TP > 1 unless the proposer agrees."""
+        if config.tp_info.size > 1 and not cls.supports_tp(config):
             raise ValueError(
                 "speculative decoding needs --tp 1 for now: without a cross-rank agreement on the drafts, "
                 "near-tied draft argmaxes can differ between ranks and the ranks diverge"

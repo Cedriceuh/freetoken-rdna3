@@ -76,8 +76,17 @@ INT8_PER_TOKEN_HEAD = KVFormat(
     scale_store_dtype=torch.float32,
 )
 
-# DeepSeek-V4 / V4.1 layouts, encoded by their own pools (per-tier formats in kvcache/dsv4/row_format.py); names follow vLLM
-FP8_DS_MLA = KVFormat("fp8_ds_mla", elem_dtype=None, elem_store_dtype=None)
+# DeepSeek-V4 / V4.1 layouts use their own packed pools (per-tier formats in kvcache/dsv4/row_format.py);
+# the names follow vLLM. FP8_DS_MLA also describes Mistral 5 Nano's 528-byte SDSA row (K/V E4M3 with two
+# 128-group fp32 pow2 scales per slab -> 2 * (256 + 2 * 4) bytes a token a layer) so the MHA KV pool can store it.
+FP8_DS_MLA = KVFormat(
+    "fp8_ds_mla",
+    elem_dtype=torch.float8_e4m3fn,
+    elem_store_dtype=torch.uint8,
+    scale_dtype=torch.float32,
+    scale_store_dtype=torch.float32,
+    scale_group=128,
+)
 NVFP4_DS_MLA = KVFormat("nvfp4_ds_mla", elem_dtype=None, elem_store_dtype=None)
 
 KV_FORMATS: dict[str, KVFormat] = {

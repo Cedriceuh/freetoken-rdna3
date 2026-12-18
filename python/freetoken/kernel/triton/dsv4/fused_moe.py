@@ -41,6 +41,27 @@ def _e2m1_lut(device_index: int) -> torch.Tensor:
 
 
 @triton.jit
+def _miss_row(ev_ptr, src_ptr, num_ptr, slot, MP: tl.constexpr):
+    """The host bank row of ``slot`` if the expert cache fills it this step (its copy plan: ``ev`` the slots filled,
+    ``src`` their rows, ``num`` how many, at most MP), else -1."""
+    mo = tl.arange(0, MP)
+    mmask = mo < tl.load(num_ptr).to(tl.int32)
+    hit = mmask & (tl.load(ev_ptr + mo, mask=mmask, other=-2).to(tl.int64) == slot) & (slot >= 0)
+    first = tl.min(tl.where(hit, mo, MP), axis=0)  # the plan's first entry for this slot
+    row = tl.load(src_ptr + first, mask=first < MP, other=-1).to(tl.int64)
+    return tl.where(first < MP, row, -1)
+
+
+@triton.jit
+def _fill_rows(src, dst, n, CHUNK: tl.constexpr = 1024):
+    """``n`` contiguous elements from ``src`` (host memory) to ``dst`` (the slot), a program's whole rows at once."""
+    o = tl.arange(0, CHUNK)
+    for off in range(0, n, CHUNK):
+        m = off + o < n
+        tl.store(dst + off + o, tl.load(src + off + o, mask=m), mask=m)
+
+
+@triton.jit
 def _decode_dsfp4_moe_kernel(
     a_ptr,             # [M, K] activations (compute dtype)
     packed_ptr,        # [S, N, K // 2] uint8
@@ -64,6 +85,9 @@ def _decode_dsfp4_moe_kernel(
     A_ROW_IS_ROUTE: tl.constexpr,
     MUL_ROUTED_WEIGHT: tl.constexpr,
     compute_type: tl.constexpr,
+    MISS: tl.constexpr = False,  # FREETOKEN_MOE_MISS_READS: the cache's copy plan (see _miss_row)
+    ev_ptr=None, src_ptr=None, num_ptr=None, hostp_ptr=None,
+    BANK_P: tl.constexpr = 0, BANK_S: tl.constexpr = 0, MP: tl.constexpr = 1,
 ):
     route_id = tl.program_id(0)
     n_block_id = tl.program_id(1)
@@ -91,6 +115,18 @@ def _decode_dsfp4_moe_kernel(
 
     packed_slot = packed_ptr + slot * stride_pe
     scale_slot = scale_ptr + slot * stride_se
+    if MISS:
+        row = _miss_row(ev_ptr, src_ptr, num_ptr, slot, MP)
+        if row >= 0:
+            # the slot is being filled this step: copy this program's rows from the host bank into the slot first,
+            # then read the slot exactly as on a hit (same values, so the same bits)
+            n0 = n_block_id * BLOCK_SIZE_N
+            nr = tl.minimum(BLOCK_SIZE_N, N - n0)
+            hp = tl.load(hostp_ptr + BANK_P).to(packed_ptr.dtype) + row * stride_pe + n0 * stride_pn
+            hs = tl.load(hostp_ptr + BANK_S).to(scale_ptr.dtype) + row * stride_se + n0 * stride_sn
+            _fill_rows(hp, packed_slot + n0 * stride_pn, nr * stride_pn)
+            _fill_rows(hs, scale_slot + n0 * stride_sn, nr * stride_sn)
+            tl.debug_barrier()
     # Tile is [BLOCK_N, BLOCK_KB] with the contiguous K (byte) axis last so the
     # weight reads coalesce; reduce over K. (The transposed layout starved HBM.)
     # K_BYTES is a multiple of BLOCK_SIZE_KB for every DSV4 decode shape, so no

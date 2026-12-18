@@ -248,6 +248,8 @@ def _resolve_auto_attention_backend(required: frozenset[AttnType], kv_format: KV
         candidates.append(("m3_sparse", True))
     if AttnType.QSA in required:
         candidates.append(("qsa_sparse", True))
+    if AttnType.SDSA in required:
+        candidates.append(("sdsa_sparse", True))
     if AttnType.SWA in required:
         candidates.append(("triton", True))
     if AttnType.FULL in required:
@@ -321,9 +323,11 @@ def _validate_kv_format(config, model_config) -> None:
     pool_cls = resolve_pool_class(model_config)
     if kv_format.name not in pool_cls.kv_formats:
         raise ValueError(f"--kv-cache-dtype {kv_format.name}: {pool_cls.__name__} only stores {sorted(pool_cls.kv_formats)}")
-    if config.dtype != torch.bfloat16:
-        raise ValueError(f"--kv-cache-dtype {kv_format.name} needs --dtype bfloat16, got {config.dtype}")
-    if config.tp_info.size != 1:
+    dtype = getattr(config, "dtype", None)  # duck-typed test configs omit it
+    if dtype is not None and dtype != torch.bfloat16:
+        raise ValueError(f"--kv-cache-dtype {kv_format.name} needs --dtype bfloat16, got {dtype}")
+    tp_info = getattr(config, "tp_info", None)
+    if tp_info is not None and tp_info.size != 1 and not getattr(pool_cls, "supports_quantized_kv_tp", False):
         raise ValueError(f"--kv-cache-dtype {kv_format.name} does not support tensor parallelism yet")
 
 
@@ -351,7 +355,7 @@ def _validate_attention_backend_choice(config, override, required: frozenset[Att
                 name
                 for name in (
                     "fa", "fi", "trtllm", "triton", "dsa", "dsv4_sparse", "m3_sparse",
-                    "qsa_sparse",
+                    "qsa_sparse", "sdsa_sparse",
                 )
                 if required <= attention_backend_info(name).supported_types
             ]
@@ -1027,6 +1031,7 @@ class Engine:
         """
         from freetoken.engine.cache_budget import expert_bytes_per_slot, resolve_moe_cache_auto
         from freetoken.kvcache.qsa_pool import kv_host_enabled
+        from freetoken.kvcache.sdsa_pool import sdsa_kv_host_enabled
         from freetoken.utils import div_ceil
 
         cache_per_page, fixed_cache_size, page_tokens, min_reserve = self._pool_cls.kv_cost(config)
@@ -1064,9 +1069,9 @@ class Engine:
             page_size=page_tokens,
             max_slots=max_slots if max_slots is not None or method is None else method.slot_limit(),
         )
-        if kv_host_enabled():
-            # FREETOKEN_QSA_KV_HOST: a page past the reserve costs ~0.1 MB of VRAM but ~0.9 MB of pinned host RAM, so the
-            # pool stays at the reserve when the experts leave VRAM over
+        if kv_host_enabled() or sdsa_kv_host_enabled():
+            # FREETOKEN_QSA_KV_HOST / FREETOKEN_SDSA_KV_HOST: a page past the reserve costs host RAM (and little VRAM),
+            # so the pool stays at the reserve when the experts leave VRAM over
             pages = min(pages, div_ceil(max(config.kv_reserve_tokens, min_reserve), page_tokens))
         if uneven:
             plan = torch.tensor([size, pages, int(overlap)], dtype=torch.int64)
@@ -1263,7 +1268,7 @@ class Engine:
             max_slots=max_slots,
             pool_of_layer=pool_of_layer(pools, config.model_config.num_moe_layers),
             pool_sizes=pool_sizes,
-            layer_order=config.model_config.moe_layer_order or None,
+            layer_order=config.model_config.moe_bank_order() or None,
         )
         # before set_bank_sources: the residency validation and the copy plan's skip of non-pinned layers key on the CPU-layer set
         cache.cpu_layer_ids = cpu_layer_ids

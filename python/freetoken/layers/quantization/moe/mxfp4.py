@@ -22,6 +22,8 @@ class TritonMxfp4MoEKernel(MoEKernel):
     def unusable_reason(self, cfg: MoEConfig) -> str | None:
         if cfg.interleaved:
             return "standard MXFP4 kernel reads the concatenated gate|up row order"
+        if cfg.activation not in ("swiglu_clamp", "silu"):
+            return f"standard MXFP4 kernel is gated SwiGLU only, got {cfg.activation!r}"
         if (cfg.alpha, cfg.beta) != (1.0, 0.0):
             return "standard MXFP4 kernel has no alpha / beta in its swiglu"
         if cfg.act_block is None:
@@ -111,6 +113,73 @@ class TritonGptossMxfp4MoEKernel(MoEKernel):
         )
 
 
+class TritonMistralMxfp4MoEKernel(MoEKernel):
+    """Mistral 5 Nano routed MXFP4 experts: non-gated clamped_relu2, latent 768,
+    packed ``w1``/``w2`` with e8m0 scales, W4A8 at block 32, TP intermediate slice."""
+
+    name = "triton_mistral"
+    cpu_format = "mistral_fp4"
+    supports_inactive_slots = True
+    supports_prefill_slot_map = True
+    decode_reads_misses = ("w1", "w1_scale", "w2", "w2_scale")
+
+    def unusable_reason(self, cfg: MoEConfig) -> str | None:
+        if cfg.activation != "clamped_relu2":
+            return f"Mistral MXFP4 kernel serves clamped_relu2 experts, got {cfg.activation!r}"
+        if cfg.has_bias:
+            return "Mistral MXFP4 experts have no bias"
+        if cfg.interleaved:
+            return "Mistral MXFP4 experts are non-gated single w1/w2 projections"
+        if cfg.decode_target != "gpu":
+            return "Mistral MXFP4 kernel has no CPU executor format; decode must run on the GPU"
+        lo, n = cfg.local_intermediate_range
+        if lo % 32 or n % 32:
+            return f"TP intermediate slice [{lo}, {lo + n}) is not 32-aligned (e8m0 block)"
+        if cfg.hidden % 32:
+            return f"expert input width {cfg.hidden} is not a multiple of 32"
+        return None
+
+    def layout(self, cfg: MoEConfig) -> dict[str, BankSpec]:
+        i, h = cfg.local_intermediate, cfg.hidden
+        return {
+            "w1": BankSpec((i, h // 2), torch.uint8),
+            "w1_scale": BankSpec((i, h // GROUP), torch.uint8),
+            "w2": BankSpec((h, i // 2), torch.uint8),
+            "w2_scale": BankSpec((h, i // GROUP), torch.uint8),
+        }
+
+    def pack(self, pieces, cfg: MoEConfig, out):
+        lo, n = cfg.local_intermediate_range
+        w1 = pieces["w1"][:, lo:lo + n, :]
+        w1_scale = pieces["w1_scale"][:, lo:lo + n, :]
+        w2 = pieces["w2"][:, :, lo // 2:(lo + n) // 2]
+        w2_scale = pieces["w2_scale"][:, :, lo // GROUP:(lo + n) // GROUP]
+        out["w1"].copy_(w1)
+        out["w1_scale"].copy_(w1_scale)
+        out["w2"].copy_(w2)
+        out["w2_scale"].copy_(w2_scale)
+        return {}
+
+    def apply(self, layer, x, topk_weights, topk_ids, view: ExpertView, *, is_prefill: bool):
+        from freetoken.moe.fused_mistral_fp4 import (
+            routed_experts_mistral_fp4,
+            routed_experts_mistral_fp4_prefill,
+        )
+
+        t = view.tensors
+        banks = (t["w1"], t["w1_scale"], t["w2"], t["w2_scale"])
+        clamp = 16.0 if layer.limit is None else float(layer.limit)
+        slots = topk_ids.to(torch.int32).contiguous()
+        weights = topk_weights.float().contiguous()
+        if is_prefill and view.n is not None:
+            return routed_experts_mistral_fp4_prefill(
+                x, slots, weights, *banks, clamp_scale=clamp, num_rows=view.n, slot_map=view.slot_map
+            )
+        return routed_experts_mistral_fp4(
+            x, slots, weights, *banks, clamp_scale=clamp, misses=None if is_prefill else view.misses
+        )
+
+
 @register_method(QuantKind.MXFP4, LayerKind.MOE)
 class Mxfp4MoEMethod(MoEMethod):
-    candidates = (TritonMxfp4MoEKernel, TritonGptossMxfp4MoEKernel)
+    candidates = (TritonMxfp4MoEKernel, TritonMistralMxfp4MoEKernel, TritonGptossMxfp4MoEKernel)

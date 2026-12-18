@@ -170,6 +170,23 @@ def create_qsa_sparse_backend(config: ModelConfig):
     return QSASparseAttnBackend(config)
 
 
+@SUPPORTED_ATTENTION_BACKENDS.register(
+    "sdsa_sparse",
+    BackendInfo(
+        supported_types=frozenset({AttnType.SDSA}),
+        # Mistral 5 Nano SDSA: MQA 16 q heads x 256 / 1 KV head replicated at TP=2, NoPE,
+        # per-layer DSA indexer, 64-token pages; BF16 K/V + 132-byte fp8 index key rows.
+        page_sizes=(64,),
+        kv_formats=frozenset({"none", "fp8_ds_mla"}),
+        uniform_extend_graph="device",
+    ),
+)
+def create_sdsa_sparse_backend(config: ModelConfig):
+    from .sdsa_sparse import SDSASparseAttnBackend
+
+    return SDSASparseAttnBackend(config)
+
+
 def attention_backend_info(name: str) -> BackendInfo:
     return SUPPORTED_ATTENTION_BACKENDS.info(name)
 

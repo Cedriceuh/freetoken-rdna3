@@ -128,6 +128,10 @@ class MTPProposer(Proposer):
         return 3, 8
 
     @classmethod
+    def supports_tp(cls, config) -> bool:
+        return bool(getattr(cls._draft_class(config), "drafts_agree_across_ranks", False))
+
+    @classmethod
     def adjust_config(cls, config, override) -> None:
         from freetoken.checkpoint.ftw import is_ftw_checkpoint
 
@@ -313,10 +317,20 @@ class MTPProposer(Proposer):
         if self.k > 1 and ChainGraphs.supports(self.chain_backend):
             self.chain_graphs = ChainGraphs(self, bs_list, self.extend_graphs.graph_pool)
 
+    def _agree(self, drafts: torch.Tensor) -> torch.Tensor:
+        """Rank 0's drafts into every TP rank: near-tied draft argmaxes can differ between ranks."""
+        if self.config.tp_info.size > 1:
+            from freetoken.distributed import DistributedCommunicator
+
+            if not drafts.is_contiguous():
+                drafts = drafts.contiguous()
+            DistributedCommunicator().broadcast(drafts)
+        return drafts
+
     def propose(self, reqs: List[Req], rows: torch.Tensor, pending: torch.Tensor) -> SpecProposal:
         cs = [r.cached_len for r in reqs]
         if self.chain_graphs is not None and (drafts := self.chain_graphs.replay(reqs, cs)) is not None:
-            return SpecProposal(drafts)
+            return SpecProposal(self._agree(drafts))
         token = self.relay.d1[rows]
         hidden = self.relay.hidden[rows]
         drafts = [token]
@@ -327,7 +341,7 @@ class MTPProposer(Proposer):
             hidden = self._forward(batch, self.chain_backend, self.draft.embed_tokens.forward(token), hidden)
             token = self._draft_token(hidden)
             drafts.append(token)
-        return SpecProposal(torch.stack(drafts, dim=1))
+        return SpecProposal(self._agree(torch.stack(drafts, dim=1)))
 
     def feature_sink(self, batch: Batch) -> _PrefillSink | _VerifySink:
         if batch.phase == "verify":

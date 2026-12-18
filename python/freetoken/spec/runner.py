@@ -115,6 +115,8 @@ class SpecRunner:
         drafts = batch.input_ids[: bs * width].view(bs, width)[:, 1:].to(torch.int64)
         batch.features = self.feature_sink(batch)
         logits = engine.forward_logits(batch)[: bs * width]
+        if getattr(engine, "_logits_local", False):
+            logits = engine.model.lm_head.gather_full(logits)
         proposal, self._proposal = self._proposal, None
         if proposal.draft_support_probs is not None:
             out, emitted = reject_with_draft_probs(
@@ -122,6 +124,15 @@ class SpecRunner:
             )
         else:
             out, emitted = reject(logits, drafts, sample_args, engine.sampler)
+        if self.config.tp_info.size > 1:
+            # rank 0's accepted rows: sampled draws can differ in order or value across the two cards
+            from freetoken.distributed import DistributedCommunicator
+
+            comm = DistributedCommunicator()
+            out = out.contiguous()
+            emitted = emitted.contiguous()
+            comm.broadcast(out)
+            comm.broadcast(emitted)
         host = self._host[:bs]
         host.copy_(torch.cat([out, emitted.unsqueeze(1)], dim=1), non_blocking=True)
         copy_done = torch.cuda.Event()

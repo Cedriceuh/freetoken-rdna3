@@ -72,6 +72,10 @@ def resolve_pool_class(model_config: ModelConfig) -> type[BaseKVCachePool]:
         from .qsa_pool import QSAKVCache
 
         return QSAKVCache
+    if AttnType.SDSA in types:
+        from .sdsa_pool import SDSAKVCache
+
+        return SDSAKVCache
     if AttnType.BSA in types:
         from .bsa_pool import BSAKVCache
 
@@ -249,6 +253,26 @@ def create_kvcache_pool(
             ring_capacity=QSAKVCache.ring_capacity_for(spec.index_ratio, num_speculative_tokens),
             layer_ids=spec.layer_ids,
             mrope=model_config.model_is_mrope,
+            kv_format=kv_format,
+        )
+
+    if len(kv_specs) == 1 and kv_specs[0].attn_type == _AttnType.SDSA:
+        from .sdsa_pool import SDSAKVCache
+
+        spec = kv_specs[0]
+        if layer_ids is None:
+            layer_ids = spec.layer_ids
+        return SDSAKVCache(
+            num_kv_heads=spec.num_kv_heads,
+            num_layers=model_config.num_layers + model_config.mtp_layers,
+            head_dim=spec.head_dim,
+            num_pages=num_pages,
+            page_size=page_size,
+            dtype=dtype,
+            device=device,
+            index_head_dim=spec.index_head_dim,
+            num_index_layers=spec.num_index_layers,
+            layer_ids=layer_ids,
             kv_format=kv_format,
         )
 

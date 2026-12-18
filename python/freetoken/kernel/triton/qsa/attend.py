@@ -12,7 +12,8 @@ import torch
 import triton
 import triton.language as tl
 
-from freetoken.kvcache.format import NONE, KVFormat
+from freetoken.kernel.triton.e4m3_compat import e4m3_u8_to_f32
+from freetoken.kvcache.format import FP8_DS_MLA, NONE, KVFormat
 
 # FREETOKEN_QSA_MIN_WARPS (default 4 on ROCm, 0 = the profile's own): the prefill profile's 2 warps hold the
 # [BLOCK_M, HEAD_DIM] accumulator and the K / V tiles in ~2.2 KB of scratch per lane on RDNA3 (head_dim 256); at 4
@@ -125,6 +126,8 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     KV_INT8: tl.constexpr,
+    KV_FP8: tl.constexpr = False,
+    SCALE_GROUPS: tl.constexpr = 1,
     PREFETCH_ROWS: tl.constexpr = False,
     dc_k_ptr=None,
     dc_v_ptr=None,
@@ -207,7 +210,32 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
                   + kv_head * stride_k_head + dim_offsets[:, None])
         v_ptrs = (v_cache_ptr + safe_page[:, None] * stride_v_block + page_offset[:, None] * stride_v_token
                   + kv_head * stride_v_head + dim_offsets[None, :])
-        if DCACHE:
+        if KV_FP8:
+            # fp8_ds_mla rows: E4M3 codes with 128-group pow2 fp32 scales; dequantize each selected tile to bf16
+            # (E4M3 * pow2 is exact in bf16) before the standard dots
+            k_codes = tl.load(k_ptrs, mask=valid[None, :], other=0)
+            v_codes = tl.load(v_ptrs, mask=valid[:, None], other=0)
+            kf = e4m3_u8_to_f32(k_codes)
+            vf = e4m3_u8_to_f32(v_codes)
+            k_scale_mat = tl.zeros((HEAD_DIM, BLOCK_N), dtype=tl.float32)
+            v_scale_mat = tl.zeros((BLOCK_N, HEAD_DIM), dtype=tl.float32)
+            GROUP_D: tl.constexpr = HEAD_DIM // SCALE_GROUPS
+            for g in tl.static_range(0, SCALE_GROUPS):
+                scale_offsets = (safe_page * stride_s_block + page_offset * stride_s_token
+                                 + kv_head * SCALE_GROUPS + g)
+                ks = tl.load(k_scale_ptr + scale_offsets, mask=valid, other=0.0)
+                vs = tl.load(v_scale_ptr + scale_offsets, mask=valid, other=0.0)
+                if SCALE_GROUPS == 1:
+                    k_scale_mat += ks[None, :]
+                    v_scale_mat += vs[:, None]
+                else:
+                    km = (dim_offsets[:, None] >= g * GROUP_D) & (dim_offsets[:, None] < (g + 1) * GROUP_D)
+                    vm = (dim_offsets[None, :] >= g * GROUP_D) & (dim_offsets[None, :] < (g + 1) * GROUP_D)
+                    k_scale_mat += tl.where(km, ks[None, :], 0.0)
+                    v_scale_mat += tl.where(vm, vs[:, None], 0.0)
+            keys = (kf * k_scale_mat).to(query.dtype)
+            values = (vf * v_scale_mat).to(query.dtype)
+        elif DCACHE:
             hit, safe_slot = _dc_lookup(token, safe_page, valid, dc_use, dc_limit, dc_set, dc_tokens, dc_cap,
                                         dc_slot_ptr, dc_tag_ptr)
             # two independent masked loads: one through pointers selected between the host slab (a storage past
@@ -505,8 +533,10 @@ def qsa_sparse_paged_attention(
     ``dcache``: the layer's decode K/V cache (:class:`DecodeCache`): this call's selected rows are put there first
     (:func:`dc_fill`), then read there instead of across PCIe."""
 
-    if kv_format.quantized:
-        # upstream's --kv-cache-dtype rows; this kernel reads compute-dtype K/V or FREETOKEN_QSA_KV_INT8's
+    kv_fp8 = kv_format.name == FP8_DS_MLA.name
+    if kv_format.quantized and not kv_fp8:
+        # upstream's --kv-cache-dtype rows; this kernel reads compute-dtype K/V, FREETOKEN_QSA_KV_INT8's int8
+        # or Mistral's fp8_ds_mla 128-group format
         raise NotImplementedError(f"QSA sparse attention does not read {kv_format.name} K/V on this fork")
     if q.ndim != 3 or k_cache.ndim != 4 or v_cache.shape != k_cache.shape:
         raise ValueError("QSA sparse attention received invalid Q/K/V shapes")
@@ -520,11 +550,23 @@ def qsa_sparse_paged_attention(
         raise ValueError("QSA sparse attention requires valid grouped-query heads")
     head_dim = q.shape[2]
     assert head_dim >= 16 and (head_dim & (head_dim - 1)) == 0
-    kv_int8 = k_scale is not None
+    kv_int8 = k_scale is not None and not kv_fp8
+    scale_groups = 1
     if kv_int8:
         assert k_cache.dtype == v_cache.dtype == torch.int8 and v_scale is not None
         assert k_scale.shape == v_scale.shape == k_cache.shape[:3] and k_scale.dtype == v_scale.dtype == torch.float32
         assert k_scale.stride() == v_scale.stride() and k_scale.stride(2) == 1
+    elif kv_fp8:
+        assert k_cache.dtype == v_cache.dtype == torch.uint8 and v_scale is not None
+        assert k_scale.dtype == v_scale.dtype == torch.float32
+        scale_groups = kv_format.scale_dim(head_dim)
+        pages, page_size, kv_heads, elem_dim = k_cache.shape
+        assert elem_dim == head_dim
+        assert v_scale.shape == k_scale.shape == (pages * page_size, kv_heads, scale_groups)
+        assert k_scale.is_contiguous() and v_scale.is_contiguous()
+        k_scale = k_scale.view(pages, page_size, kv_heads, scale_groups)
+        v_scale = v_scale.view(pages, page_size, kv_heads, scale_groups)
+        assert dcache is None
     else:
         assert q.dtype == k_cache.dtype == v_cache.dtype
     assert logical_indices.dtype == block_table.dtype == torch.int32
@@ -621,8 +663,8 @@ def qsa_sparse_paged_attention(
         q,
         k_cache,
         v_cache,
-        k_scale if kv_int8 else q,
-        v_scale if kv_int8 else q,
+        k_scale if (kv_int8 or kv_fp8) else q,
+        v_scale if (kv_int8 or kv_fp8) else q,
         logical_indices,
         block_table,
         token_to_req,
@@ -637,8 +679,8 @@ def qsa_sparse_paged_attention(
         v_cache.stride(0),
         v_cache.stride(1),
         v_cache.stride(2),
-        k_scale.stride(0) if kv_int8 else 0,
-        k_scale.stride(1) if kv_int8 else 0,
+        k_scale.stride(0) if (kv_int8 or kv_fp8) else 0,
+        k_scale.stride(1) if (kv_int8 or kv_fp8) else 0,
         logical_indices.stride(0),
         block_table.stride(0),
         out.stride(0),
@@ -657,6 +699,8 @@ def qsa_sparse_paged_attention(
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         KV_INT8=kv_int8,
+        KV_FP8=kv_fp8,
+        SCALE_GROUPS=scale_groups,
         PREFETCH_ROWS=wide and _PREFILL_PREFETCH,
         num_warps=partial_warps,
         num_stages=_PREFILL_STAGES if wide else _DECODE_HOST_STAGES if decode and kv_host else 2,

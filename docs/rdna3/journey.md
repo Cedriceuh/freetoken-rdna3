@@ -3536,7 +3536,84 @@ their default.
   sixteen minutes, nothing in the log, no kernel message. The same command ran twice more without it, with
   `PYTHONFAULTHANDLER=1` ready to give the stack, once on an empty kernel cache. Not explained.
 
-## 62. Still open
+## 62. Mistral 5 Nano: a second architecture on the engine (2026-12-17 and 18)
+
+Mistral 5 Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, model type `mistral_large5`) was a second architecture
+on the same engine, tensor-parallel on the two cards, text-only 59 GiB: 40 blocks in a shortcut-MoE layout, 32 GDP
+(Gated DeltaProduct) linear-attention blocks and 8 SDSA sparse-attention blocks (top-2048 keys, one KV head of 256
+dims, NoPE, 132-byte FP8 indexer rows), a 3-stream wide residual, 28 MoE blocks with 512 non-gated MXFP4 experts of
+latent dim 768 (top-10, 4,096 intermediate), 4 dense clamped-relu2 FFN blocks, 8 blocks without an FFN, hidden 3,072,
+vocabulary 262,144 untied, no `config.json` and no `mistral-common` (a minimal Tekken v15 loader and the v15 chat
+template and parsers are in the tree).
+
+- **Precision defaults kept from the decisions:** stored BF16 dense weights and BF16 SDSA K/V, FP8 indexer, FP32 head
+  and router, MXFP4 routed experts W4A8. On a 10-token real-weight text the BF16-dense serving NLL was 1.002 with
+  top-1 5/5; the reference's MXFP8-dense round-trip gave NLL 1.020 top-1 5/5; BF16 against fp8 K/V differed by
+  rms_rel 0.0356 with top-1 stable; the FP8 indexer selected on 99.49 % of slots the same top-2048 set as BF16 at
+  2,600 tokens (minimum overlap 95.51 %). Not agent-validated (`TESTED=0`).
+- **TP=2** splits the expert intermediate 2,240/1,856 (`FREETOKEN_TP_SPLIT=0.55`) and replicates the SDSA KV head; the
+  29 expert banks (46.2 GiB) stay pinned in host RAM. The profile locked 54 GiB at start.
+- **Hybrid prefix cache:** the GDP state was not written at the scheduler's 64-token boundaries until the recurrent
+  kernel learned to store its FP32 state and raw conv window there; snapshot/resume is bit-exact at the kernel level
+  (`tests/kernels/test_gdp.py`). Served, a 22,360-token sibling of a 22,354-token prompt reused 22,336 tokens at
+  TTFT 1.14 s against 22.3 s cold (7.02x on the earlier build), answer correct.
+- **Decode:** eager Mistral ran ~6,400 kernels a step with rank 0 spin-waiting at host all-reduces (~9 tok/s on
+  greedy 128-token prompts, 2.7 tok/s on `quick_bench`'s 512-token high-miss decode). The paged 132-byte indexer slab
+  score became a device-bounded Triton kernel and the QSA radix top-k runs over static buffers, so a Mistral decode
+  step fits in a CUDA graph (buckets 1-4); the fp32 LM head weight is widened once at load (bit-exact, removing a
+  1.6 GiB cast per step and cutting the graph pool from 1.7 GiB to 0.19/0.13 GiB a rank). On the profile decode is
+  now 18.45 tok/s (mean of three controlled unique-tag greedy 128-token prompts) and 18.0-18.3 tok/s on a
+  512-token `quick_bench`; cold 8.3k reads stayed at 6.4-7.7 s. Kernel-level selection matched eager exactly on
+  2,600 real block-3 tokens (max logit difference 4.5e-8); near-tie greedy reasoning branches still vary run to run
+  as on the eager build. RAM locked is 50.5 GiB.
+- **Fast dense path:** an opt-in fp32-output BF16 GEMV/GEMM path (`FREETOKEN_MISTRAL_FAST_DENSE`) measured +9 % decode
+  (mean 8.95 -> 9.76 tok/s on the eager build) with rounding-level output changes; left off by default.
+- **1M context:** `FREETOKEN_SDSA_KV_HOST=1` puts the 8 GiB/card BF16 K/V slab in pinned device-mapped host RAM while
+  the 1.03 GiB FP8 indexer slab stays in VRAM; the 1,048,576-token profile locks 70.1 GiB of RAM after start and
+  77.9-78.0 GiB after a full 1M read. The first run (eager fp32 indexer scoring, old image) died of a CUDA OOM near
+  0.8M tokens with a concurrent GPU check on the XT; with the paged Triton prefill scorer (`FREETOKEN_SDSA_PREFILL_TRITON=1`)
+  and no concurrent GPU work a cold 1,038,499-token prompt prefilled in 3,088.9 s (336 tok/s, 128 chunks of 8,192)
+  within VRAM margin (XTX 21.60/23.98 GiB used, XT 18.41/19.98 GiB). Retrieval of the planted code succeeded in
+  content on a cached-prefix retry with a 1,024-token budget (the 160- and 512-token first attempts spent their
+  budgets thinking); decode at 1M without graphs ran 1.69-1.78 tok/s; a cold 8,332-token read took 7.77-8.31 s TTFT
+  against 6.25-6.31 s with the K/V in VRAM. Selected-row staging (`FREETOKEN_SDSA_STAGE_SELECTED=1`, copies only, one
+  1 GiB slab a card priced into the expert cache) took the 8.3k reads to 6.17-6.22 s, a 64k read from 126.4 to
+  57.9 s (2.18x) and the full 1,038,512-token read to 2,536.3 s (410 tok/s, 1.22x; planted code in content after 89
+  tokens), with 1.76 / 2.95 GiB free at peak (XT / XTX); it is enabled in the 1M and 4x262k profiles. The eager
+  non-graph decode path was still gathering full fp32 indexer rows over the context every layer (1.7 tok/s at 1M),
+  so it now uses the graph path's paged Triton score + radix top-k without static buffers (64k decode 9.61 tok/s).
+  An opt-in fast-dense path measured 23.57 tok/s against 17.93 on the graph profile (+31 %) but is not bit-exact and
+  stays off. The served 1M read and its measured speed are on
+  [mistral5-nano.md](mistral5-nano.md#contexts-prefix-cache-and-memory).
+- **Host-K/V decode graphs:** capturing decode graphs on the pinned-host SDSA K/V pools works (the same buffers read
+  across PCIe): both the 1M and 4x262k profiles run buckets 1-4. On 4x262k a single greedy 128-token prompt decoded
+  at 18.01 tok/s against 10.40 tok/s eager on the same build (+73 %), and the 4x4 multi-turn soak ran 49.5 s
+  (35.82 tok/s aggregate, 16/16, 0 errors) against 87.2 s eager (VRAM min free XT 1.66 / XTX 2.63 GiB, RAM locked
+  66.5 GiB after `/health`, smoke 12/12). On 1M a short decode measured 17.97 tok/s and a cold 8,331-token read
+  5.70 s (VRAM min free 1.62 / 2.65 GiB). At 64,045 tokens of context on 4x262k (Triton prefill scorer for the
+  timing), 128 tokens decoded at 17.1 tok/s; a repeated cold 64,054-token read prefilled in 49.5 s (the first run
+  paid ~27 s of first-use Triton compile; the slot cache makes no difference at this depth) with VRAM min free
+  XT 1.54 / XTX 2.62 GiB; deep-context 1M decode is still untested.
+- **Slot-cache prefill:** `FREETOKEN_PREFILL_CACHED_MAX=8192` now runs short prefills through the expert slot cache on
+  Mistral's MXFP4 banks (the mapped GEMM is bit-identical to streaming, `tests/kernels/test_mistral_prefill_slots.py`);
+  on `mistral5-nano-xtx-xt` a 1,432-token prompt TTFT fell 1.78 -> 1.19-1.33 s and a cold 8,331-token read
+  6.30 -> 5.90-5.95 s (~6 %), decode stayed 18.1 tok/s, smoke 12/12; the 4x262k 4x4 soak ran 87.2 s against 94.8 s.
+  All three profiles set it.
+- **fp8 SDSA K/V:** `--kv-cache-dtype fp8_ds_mla` now describes Mistral's 528-byte rows (E4M3 codes, two
+  128-group pow2 fp32 scales a slab) and works at TP=2: the Triton store matches `write_fp8_ds_mla_rows` bit for bit
+  (including -0.0) and the sparse attention kernel reads the quantized cache (bit-identical to attention on the
+  dequantized BF16 rows in `tests/kernels/test_sdsa.py`, 11/11 on both cards). Served A/B on the graph profile:
+  KV 2.26 -> 1.29 GiB a card, expert cache 5,588 -> 6,233 slots, decode 17.95 vs 17.96 tok/s, cold 8.3k read
+  6.275/6.228 s vs 6.305/7.217 s, smoke 12/12 both arms; not bit-exact (real-weight continuation NLL 1.04994 ->
+  1.03758, logits rms_rel 0.0356, top-1 identical), so it stays off by default and outside the profiles;
+  `FREETOKEN_SDSA_KV_HOST=1` rejects it.
+- **MTP groundwork:** the checkpoint's MTP head loads on CPU (33 dense tensors, 512 MXFP4 experts) and its TP=1 GPU
+  forward matches the CPU reference (`rms_rel` 0.0047); `gdp_verify`/`gdp_state_replay` added for verify rows and
+  replay commit (bit-exact to sequential `gdp_recurrent` in the Triton interpreter and on both cards). Serving MTP
+  on the two-card profiles is blocked by the engine's rejection of speculative decoding at TP > 1 (the internal
+  `FREETOKEN_MTP` path is built for Qwen3.8's head only).
+
+## 63. Still open
 
 - Qwen4-35B-A3B: two numerically different runs route 30-40 % of a layer's positions to another set of experts
   (section 56: a flat router, bf16 logits tied between the eighth and the ninth expert), which is where the floor of

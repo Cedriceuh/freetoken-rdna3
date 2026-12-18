@@ -198,6 +198,85 @@ def _kv_store_kernel(
     tl.store(v_scale_dst + slot * stride_vs + head, v_scale)
 
 
+@triton.jit
+def _store_fp8_group_kernel(
+    k_src,
+    v_src,
+    k_dst,
+    v_dst,
+    k_scale_dst,
+    v_scale_dst,
+    slots,
+    stride_kt,
+    stride_vt,
+    stride_kd,
+    stride_vd,
+    stride_ks,
+    stride_vs,
+    D: tl.constexpr,
+    GROUP: tl.constexpr,
+    SCALE_DIM: tl.constexpr,
+):
+    """fp8_ds_mla store: one (token, head, 128-group) a program, per-slab ceil-pow2 fp32 scales."""
+    token = tl.program_id(0)
+    head = tl.program_id(1)
+    g = tl.program_id(2)
+    slot = tl.load(slots + token).to(tl.int64)
+    offs = g * GROUP + tl.arange(0, GROUP)
+    mask = offs < D
+    row = head * D + offs
+    k = tl.load(k_src + token * stride_kt + row, mask=mask, other=0.0).to(tl.float32)
+    v = tl.load(v_src + token * stride_vt + row, mask=mask, other=0.0).to(tl.float32)
+    amax_k = tl.max(tl.abs(k), axis=0)
+    amax_v = tl.max(tl.abs(v), axis=0)
+    raw_k = amax_k / 448.0
+    raw_v = amax_v / 448.0
+    bits_k = raw_k.to(tl.int32, bitcast=True)
+    bits_v = raw_v.to(tl.int32, bitcast=True)
+    sk = ((bits_k + 0x7FFFFF) & 0x7F800000).to(tl.float32, bitcast=True)
+    sv = ((bits_v + 0x7FFFFF) & 0x7F800000).to(tl.float32, bitcast=True)
+    inv_k = tl.where(sk == 0.0, 0.0, 1.0 / sk)
+    inv_v = tl.where(sv == 0.0, 0.0, 1.0 / sv)
+    qk = tl.clamp(k * inv_k, -448.0, 448.0)
+    qv = tl.clamp(v * inv_v, -448.0, 448.0)
+    if e4m3_native_cx():
+        ck = f32_to_e4m3(qk).to(tl.uint8, bitcast=True)
+        cv = f32_to_e4m3(qv).to(tl.uint8, bitcast=True)
+    else:
+        rk = round_e4m3(qk)
+        rv = round_e4m3(qv)
+        # keep the sign of values that round to zero (float8_e4m3fn stores -0.0 as 0x80)
+        rkb = rk.to(tl.uint32, bitcast=True)
+        rvb = rv.to(tl.uint32, bitcast=True)
+        rkb = tl.where((rk == 0.0) & (qk < 0.0), rkb | 0x80000000, rkb)
+        rvb = tl.where((rv == 0.0) & (qv < 0.0), rvb | 0x80000000, rvb)
+        ck = e4m3_f32_to_u8(rkb.to(tl.float32, bitcast=True))
+        cv = e4m3_f32_to_u8(rvb.to(tl.float32, bitcast=True))
+    tl.store(k_dst + slot * stride_kd + row, ck, mask=mask)
+    tl.store(v_dst + slot * stride_vd + row, cv, mask=mask)
+    tl.store(k_scale_dst + slot * stride_ks + head * SCALE_DIM + g, sk)
+    tl.store(v_scale_dst + slot * stride_vs + head * SCALE_DIM + g, sv)
+
+
+def _store_fp8_ds_mla_rows(fmt: KVFormat, k, v, out_loc, k_cache, v_cache, k_scale, v_scale) -> None:
+    tokens = k.shape[0]
+    if tokens == 0:
+        return
+    _, heads, head_dim = k_cache.shape
+    scale_dim = fmt.scale_dim(head_dim)
+    assert fmt.scale_group == 128 and head_dim % fmt.scale_group == 0
+    assert k.shape == v.shape == (tokens, heads * head_dim)
+    assert k_scale.dtype == v_scale.dtype == torch.float32
+    assert k_scale.shape == v_scale.shape == (k_cache.shape[0], heads, scale_dim), (k_scale.shape, k_cache.shape)
+    assert k_cache.dtype == v_cache.dtype == torch.uint8
+    _store_fp8_group_kernel[(tokens, heads, scale_dim)](
+        k, v, k_cache, v_cache, k_scale, v_scale, out_loc,
+        k.stride(0), v.stride(0), k_cache.stride(0), v_cache.stride(0),
+        k_scale.stride(0), v_scale.stride(0),
+        D=head_dim, GROUP=fmt.scale_group, SCALE_DIM=scale_dim, num_warps=1,
+    )
+
+
 def store_kv_rows(
     fmt: KVFormat,
     k: torch.Tensor,
@@ -213,6 +292,9 @@ def store_kv_rows(
     if tokens == 0:
         return
     _, heads, head_dim = k_cache.shape
+    if fmt.name == "fp8_ds_mla" or fmt.scale_dim(head_dim) > 1:
+        _store_fp8_ds_mla_rows(fmt, k, v, out_loc, k_cache, v_cache, k_scale, v_scale)
+        return
     assert k.shape == v.shape == (tokens, heads * head_dim), (k.shape, v.shape, heads, head_dim)
     assert k.stride(1) == v.stride(1) == 1 and k_cache.stride(1) == v_cache.stride(1) == head_dim
     assert k_cache.dtype == v_cache.dtype == fmt.elem_store_dtype

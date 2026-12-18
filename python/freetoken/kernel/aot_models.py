@@ -126,6 +126,15 @@ def expert_bank_row_bytes(fmt: str, hidden_size: int, moe_intermediate_size: int
             "down_packed": H * (I // 2),
             "down_scale": H * (I // 32),
         }
+    if fmt == "mistral_fp4":
+        # Mistral 5 Nano non-gated experts (moe/fused_mistral_fp4.py): w1 latent -> I,
+        # w2 I -> latent, e8m0 per-32 scales
+        return {
+            "w1": I * (H // 2),
+            "w1_scale": I * (H // 32),
+            "w2": H * (I // 2),
+            "w2_scale": H * (I // 32),
+        }
     raise ValueError(f"Unknown expert bank format {fmt!r}")
 
 
@@ -218,6 +227,17 @@ SUPPORTED_MODELS: tuple[AotModel, ...] = (
         top_k=8,
         moe_intermediate_size=512,
         expert_formats=(*_NVFP4_FORMATS, "fp8_block"),
+    ),
+    AotModel(
+        # Mistral 5 Nano: 32 GDP linear-attention blocks and 8 SDSA sparse-attention blocks
+        # (one replicated KV head, head_dim 256), non-gated latent-768 MXFP4 experts.
+        name="mistralai/NemoChonk-Nano-95B-A7B-Preview",
+        architecture="MistralLarge5ForCausalLM",
+        hidden_size=3072,
+        kv_groups=((1, 256),),
+        top_k=10,
+        moe_intermediate_size=4096,
+        expert_formats=("mistral_fp4",),
     ),
     AotModel(
         name="google/gemma-4-26B-A4B-it",

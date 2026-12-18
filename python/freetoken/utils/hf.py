@@ -48,6 +48,10 @@ def load_tokenizer(model_path: str) -> PreTrainedTokenizerBase:
         from freetoken.models.gguf.tokenizer import load_gguf_tokenizer
 
         return load_gguf_tokenizer(gguf_src)
+    if (tekken_path := optional_hf_file(model_path, "tekken.json")) is not None:
+        from freetoken.tokenizer.tekken import load_tekken_tokenizer
+
+        return load_tekken_tokenizer(tekken_path)
     if tokenizer_file(model_path, "tokenizer.json").startswith(os.path.join(model_path, _TOKENIZER_COMPAT)):
         tokenizer = AutoTokenizer.from_pretrained(model_path, subfolder=_TOKENIZER_COMPAT)
     else:
@@ -263,8 +267,46 @@ def _merge_sidecar_quantization_config(config: Any, model_path: str) -> None:
         config.quantization_config = quant
 
 
+def _params_json_path(model_path: str) -> str | None:
+    """Local ``params.json`` of a Mistral consolidated checkpoint (no ``config.json``)."""
+    if os.path.isdir(model_path):
+        config_path = os.path.join(model_path, "config.json")
+        params_path = os.path.join(model_path, "params.json")
+        if os.path.isfile(params_path) and not os.path.isfile(config_path):
+            return params_path
+        return None
+    # Remote repo: only ask when the standard config is absent (one extra lookup on a failure path).
+    if optional_hf_file(model_path, "config.json") is None:
+        return optional_hf_file(model_path, "params.json")
+    return None
+
+
+def _mistral_params_config(model_path: str) -> RawConfigShim:
+    """Config shim for a Mistral consolidated checkpoint (``params.json`` only).
+
+    Mistral's consolidated format carries no ``config.json``; the text-only architecture
+    is the Mistral Large 5 family (``mistral_large5``), whose parse_config reads the raw
+    ``params.json`` fields (including the 72-character hybrid_layer_pattern).
+    """
+    params_path = _params_json_path(model_path)
+    if params_path is None:
+        raise FileNotFoundError(f"no params.json under {model_path}")
+    with open(params_path, encoding="utf-8") as f:
+        data = json.load(f)
+    data.setdefault("architectures", ["MistralLarge5ForCausalLM"])
+    data.setdefault("model_type", "mistral_large5")
+    return RawConfigShim(data, _name_or_path=model_path)
+
+
 @functools.cache
 def _load_hf_config(model_path: str) -> Any:
+    # Mistral consolidated checkpoints (params.json only) have no config.json for
+    # AutoConfig; build the raw shim up front.
+    params_path = _params_json_path(model_path)
+    if params_path is not None:
+        config = _mistral_params_config(model_path)
+        _merge_sidecar_quantization_config(config, model_path)
+        return config
     # trust_remote_code: checkpoints that ship a custom config class via ``auto_map``
     # (e.g. MiniMax-M2) refuse to load without it. FreeToken only reads config fields
     # (parse_config) and never instantiates the checkpoint's modeling code.

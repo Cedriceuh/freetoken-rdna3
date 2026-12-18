@@ -31,6 +31,9 @@ class AttnType(str, Enum):
     # index-key slab (one row per index_ratio tokens, row = slot // index_ratio) +
     # a per-request pending ring for unclosed groups -> QSAKVCache
     QSA = "qsa"
+    # SDSA (Mistral 5 Nano): NoPE MQA (one KV head replicated at TP=2) with a per-layer
+    # DSA indexer (top-2048 keys) -> SDSAKVCache; backend/pool land in P2 (N2.3).
+    SDSA = "sdsa"
 
     @property
     def backend_driven(self) -> bool:

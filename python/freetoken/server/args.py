@@ -306,6 +306,8 @@ def parse_args(
             return "inkling2"
         if "gemma4" in marker:
             return "gemma4"
+        if "mistral_large5" in marker or "mistrallarge5" in marker:
+            return "mistral"
         return None
 
     parser = argparse.ArgumentParser(prog=prog, description="FreeToken Server Arguments")
@@ -525,6 +527,8 @@ def parse_args(
         "element plus one scale per token and head (two per MLA latent row); the triton, m3_sparse and dsa "
         "attention backends read "
         "them (not qsa_sparse in this tree: Qwen3.8-Flash-Next keeps compute-dtype K/V). They need --dtype bfloat16 and no tensor parallelism. An mtp draft stores its KV in the same format. "
+        "fp8_ds_mla also stores Mistral 5 Nano's SDSA K/V (E4M3 with two 128-group fp32 pow2 scales per slab, "
+        "528 bytes a token and layer; sdsa_sparse reads it at TP=1 or TP>1, not with FREETOKEN_SDSA_KV_HOST). "
         "DeepSeek-V4 stores only fp8_ds_mla and DeepSeek-V4.1 only nvfp4_ds_mla (their own packed fp8 / fp4 layouts, "
         "named as in vLLM); 'auto' picks them there.",
     )
@@ -704,7 +708,7 @@ def parse_args(
         default="auto",
         choices=[
             "auto", "off", "deepseekv32", "gpt_oss", "qwen3", "glm",
-            "minimax", "minimax_m3", "muse_glimmer", "gemma4", "flint", "ricursive", "inkling2",
+            "minimax", "minimax_m3", "muse_glimmer", "gemma4", "flint", "ricursive", "inkling2", "mistral",
         ],
         help=(
             "Reasoning parser that splits chain-of-thought into reasoning_content "

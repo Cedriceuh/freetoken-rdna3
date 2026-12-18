@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
-# Download a Qwen3.8-Flash-Next or Qwen4-35B-A3B checkpoint with the image's own Hugging Face CLI: nothing to install
-# on the host, the files belong to your user. Run it again after an interruption: files already complete are skipped.
+# Download a Qwen3.8-Flash-Next, Qwen4-35B-A3B or Mistral 5 Nano checkpoint with the image's own Hugging Face CLI:
+# nothing to install on the host, the files belong to your user. Run it again after an interruption: files already
+# complete are skipped.
 #
 #   rdna3/download.sh <checkpoint> [DIR] [-- extra `hf download` flags]
 #
 # checkpoints (docs/rdna3/getting-started.md#which-checkpoint), with their default DIR:
-#   nvfp4       RadixArk/Qwen3.8-Flash-Next-NVFP4                            135 GB  ~/models/Qwen3.8-Flash-Next-NVFP4
-#   exl3-3.05   turboderp/Qwen3.8-Flash-Next-exl3, revision 3.05bpw_h5_ng5    85 GB  ~/models/Qwen3.8-Flash-Next-exl3-3.05bpw
-#   qwen4-35b   RadixArk/Qwen4-35B-A3B-NVFP4 (docs/rdna3/qwen4-35b.md)        47 GB  ~/models/Qwen4-35B-A3B-NVFP4
+#   nvfp4          RadixArk/Qwen3.8-Flash-Next-NVFP4                            135 GB  ~/models/Qwen3.8-Flash-Next-NVFP4
+#   exl3-3.05      turboderp/Qwen3.8-Flash-Next-exl3, revision 3.05bpw_h5_ng5    85 GB  ~/models/Qwen3.8-Flash-Next-exl3-3.05bpw
+#   qwen4-35b      RadixArk/Qwen4-35B-A3B-NVFP4 (docs/rdna3/qwen4-35b.md)        47 GB  ~/models/Qwen4-35B-A3B-NVFP4
+#   mistral5-nano  mistralai/NemoChonk-Nano-95B-A7B-Preview (MXFP4)               64 GB  ~/models/NemoChonk-Nano-95B-A7B-Preview
 #
 # Give the same DIR to `rdna3/serve.sh --model`.
 # HF_TOKEN, when set, is passed on (higher rate limits). --image REF picks another image than freetoken-rdna3:latest.
@@ -30,7 +32,9 @@ case "$which" in
   exl3-3.05) repo=turboderp/Qwen3.8-Flash-Next-exl3 rev=3.05bpw_h5_ng5 gb=85 bytes=85139450503
              name=Qwen3.8-Flash-Next-exl3-3.05bpw ;;
   qwen4-35b) repo=RadixArk/Qwen4-35B-A3B-NVFP4 rev="" gb=47 bytes=46924327472 name=Qwen4-35B-A3B-NVFP4 ;;
-  *) echo "usage: rdna3/download.sh nvfp4|exl3-3.05|qwen4-35b [DIR]   (see --help)" >&2; exit 2 ;;
+  mistral5-nano) repo=mistralai/NemoChonk-Nano-95B-A7B-Preview rev="" gb=64 bytes=63357639373
+             name=NemoChonk-Nano-95B-A7B-Preview ;;
+  *) echo "usage: rdna3/download.sh nvfp4|exl3-3.05|qwen4-35b|mistral5-nano [DIR]   (see --help)" >&2; exit 2 ;;
 esac
 dir="${dir:-$HOME/models/$name}"
 

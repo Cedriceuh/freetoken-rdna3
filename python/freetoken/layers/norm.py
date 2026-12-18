@@ -185,12 +185,22 @@ _GATE_ACTIVATIONS = ("silu", "swish", "sigmoid")
 class GatedRMSNorm(BaseOP):
     """``rmsnorm(x) * activation(z)`` in one fla kernel: the GDN / KDA output norm."""
 
-    def __init__(self, size: int, eps: float, activation: str = "silu") -> None:
+    def __init__(
+        self,
+        size: int,
+        eps: float,
+        activation: str = "silu",
+        *,
+        group_size: int | None = None,
+        norm_before_gate: bool = True,
+    ) -> None:
         # rms_norm_gated drops the gate entirely (no error) for a name it does not know
         assert activation in _GATE_ACTIVATIONS, f"unsupported gate activation {activation!r}"
         self.weight = torch.empty(size)
         self.eps = eps
         self.activation = activation
+        self.group_size = group_size
+        self.norm_before_gate = norm_before_gate
 
     def forward(self, x: torch.Tensor, z: torch.Tensor, rows_per_block: int | None = None) -> torch.Tensor:
         """``rows_per_block``: rows per kernel program (None: sized by the row count); decode passes 1 so a row's
@@ -198,8 +208,9 @@ class GatedRMSNorm(BaseOP):
         from freetoken.kernel.fla import rms_norm_gated
 
         return rms_norm_gated(
-            x=x, weight=self.weight, bias=None, z=z, eps=self.eps,
-            is_rms_norm=True, norm_before_gate=True, activation=self.activation, rows_per_block=rows_per_block,
+            x=x, weight=self.weight, bias=None, z=z, eps=self.eps, group_size=self.group_size,
+            is_rms_norm=True, norm_before_gate=self.norm_before_gate, activation=self.activation,
+            rows_per_block=rows_per_block,
         )
 
 

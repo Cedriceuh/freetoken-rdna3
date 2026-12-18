@@ -190,3 +190,33 @@ def test_slot_state_bytes_for_the_real_geometry():
     delta = linear_state_bytes_per_req(group, 1, torch.bfloat16, (spec,)) - \
         linear_state_bytes_per_req(group, 1, torch.bfloat16)
     assert delta == 4 * 2560 * 9 * 2 == 180 * 1024
+
+
+def test_gdp_verify_scratch_shapes_and_bytes():
+    from freetoken.kvcache.linear_state_pool import LinearVerifyScratch, verify_scratch_bytes
+
+    group = LinearGatedDeltaGroupConfig(
+        name="gdp", layer_ids=(0, 1), variant="gdp", num_householder=3,
+        num_key_heads=2, num_value_heads=2, key_head_dim=16, value_head_dim=8,
+        conv_kernel_dim=4, output_gate="silu",
+    )
+    pool = LinearStatePool(group=group, num_slots=4, dtype=torch.bfloat16,
+                           device=torch.device("cpu"), tp_size=1)
+    pool.attach_verify_scratch(max_bs=3, rows_per_req=4)
+    scratch = pool.verify_scratch
+    assert isinstance(scratch, LinearVerifyScratch) and scratch.gdp
+    k_s, v_s, g_s, b_s = scratch.stash
+    assert k_s.shape == (2, 3, 4, 2, 3, 16) and k_s.dtype is torch.bfloat16
+    assert v_s.shape == (2, 3, 4, 2, 3, 8) and v_s.dtype is torch.bfloat16
+    assert g_s.shape == (2, 3, 4, 2) and g_s.dtype is torch.float32
+    assert b_s.shape == (2, 3, 4, 2, 3) and b_s.dtype is torch.float32
+    conv_dim = group.local_conv_dim(2, 2)
+    assert scratch.conv_window.shape == (2, 3, 4, conv_dim, 3)
+    stub = SimpleNamespace(
+        model_config=SimpleNamespace(linear_attention_group=lambda: group),
+        tp_info=SimpleNamespace(size=1, rank=0), dtype=torch.bfloat16,
+        max_running_req=3, slot_states=(),
+    )
+    want = sum(t.numel() * t.element_size() for t in scratch.stash) + scratch.conv_window.numel() * 2
+    assert verify_scratch_bytes(stub, 4) == want
+    assert verify_scratch_bytes(stub, 1) == 0

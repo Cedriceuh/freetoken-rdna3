@@ -43,6 +43,8 @@ def _grouped_decode(
     *,
     a_row_is_route: bool,
     mul_routed_weight: bool,
+    block_size_kb: int = 128,
+    miss_kwargs: dict | None = None,
 ) -> torch.Tensor:
     """Grouped per-route GEMM ``c[t,r,:] = a[row] @ dequant(W[slot])^T``.
 
@@ -63,11 +65,12 @@ def _grouped_decode(
     # One fixed launch geometry, never tuned per machine: the row / warp split changes the per-row
     # K reduction layout (and so the output bits) on some Triton versions. 16 rows on 2 warps is at
     # or near the fastest split for the V4 and V4.1 decode shapes. Each K tile contains whole
-    # packed FP4 scale groups.
+    # packed FP4 scale groups. Uneven TP slices may not be 128-byte aligned (Mistral 5 Nano 0.55:
+    # 1120 bytes -> 32), so callers may pass a smaller power-of-two multiple of 16 bytes.
     BLOCK_SIZE_N = 16
-    BLOCK_SIZE_KB = 128
+    BLOCK_SIZE_KB = int(block_size_kb)
     _NW = 2
-    assert (K // 2) % BLOCK_SIZE_KB == 0, (K, BLOCK_SIZE_KB)
+    assert BLOCK_SIZE_KB in (16, 32, 64, 128) and (K // 2) % BLOCK_SIZE_KB == 0, (K, BLOCK_SIZE_KB)
     grid = (total_routes, triton.cdiv(N, BLOCK_SIZE_N))
     _decode_dsfp4_moe_kernel[grid](
         a, packed_cache, scale_u8, out, topk_weights, slots,
@@ -87,6 +90,7 @@ def _grouped_decode(
         MUL_ROUTED_WEIGHT=mul_routed_weight,
         compute_type=_compute_type(dtype),
         num_warps=_NW,
+        **(miss_kwargs or {}),
     )
     return out
 

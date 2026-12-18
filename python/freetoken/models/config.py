@@ -127,6 +127,9 @@ class KVCacheGroupSpec:
     # (QSA groups, glm5_next kpool pools; 1 keeps the per-token BSA/DSA slab). The
     # pool factory and the KV cost model divide by the same value.
     index_ratio: int = 1
+    # Packed index-row size in bytes when it is not 2 bytes/element (SDSA: 132-byte
+    # E4M3 key + fp32 pow2 scale rows). 0 keeps the bf16 2-byte formula.
+    index_row_bytes: int = 0
     # Attention-type taxonomy value for this group; drives the backend capability
     # matrix and (with the pool factory) selects the KV pool family.
     attn_type: AttnType = AttnType.FULL
@@ -199,8 +202,54 @@ class LinearGatedDeltaGroupConfig(BaseAttentionGroupConfig):
     # Output-gate activation name ("silu", "sigmoid"), forwarded to rms_norm_gated.
     output_gate: str
     # "gdn" and "kda" share the same state geometry (one LinearStatePool serves
-    # both); the variant selects the kernels.
-    variant: Literal["gdn", "kda"] = "gdn"
+    # both); "gdp" is Mistral 5 Nano's Gated DeltaProduct (3 Householder steps per
+    # token; its own conv/state geometry, P2). The variant selects the kernels.
+    variant: Literal["gdn", "kda", "gdp"] = "gdn"
+    # Householder delta steps per token: 1 for GDN/KDA, 3 for Mistral 5 Nano's GDP.
+    # Each step carries its own k/v/beta slice, so the conv input and the state
+    # geometry scale with it (see local_conv_dim / state_dims).
+    num_householder: int = 1
+
+    def local_conv_dim(self, local_k_heads: int, local_v_heads: int) -> int:
+        """Depthwise-conv input channels on one rank: q once, k and v once per Householder step."""
+        n = self.num_householder
+        return (
+            local_k_heads * self.key_head_dim * (1 + n)
+            + local_v_heads * self.value_head_dim * n
+        )
+
+    @property
+    def state_dims(self) -> Tuple[int, int]:
+        """Per-head recurrent state shape: ``[V,K]`` for GDP (reference [64,128]),
+        ``[K,V]`` for GDN/KDA (the FLA kernel's layout)."""
+        if self.variant == "gdp":
+            return (self.value_head_dim, self.key_head_dim)
+        return (self.key_head_dim, self.value_head_dim)
+
+
+@dataclass(frozen=True)
+class SDSAAttentionGroupConfig(BaseAttentionGroupConfig):
+    """Mistral 5 Nano SDSA: NoPE MQA (16 q heads x 256, one KV head replicated at TP=2)
+    with a per-layer DSA indexer (top-2048 sparse key selection) and optional fp8 KV /
+    indexer caches. Its own backend/pool lands in P2 (N2.3); this config carries the
+    geometry so parse_config, the KV cost model and the capability matrix see it."""
+
+    kind: ClassVar[Literal["sdsa"]] = "sdsa"
+    cache_kind: ClassVar[Literal["sdsa_paged"]] = "sdsa_paged"
+
+    num_kv_heads: int
+    head_dim: int
+    rotary_config: RotaryConfig
+    index_n_heads: int
+    index_head_dim: int
+    index_topk: int
+    index_rope_head_dim: int = 0
+    indexer_norm_eps: float = 1e-6
+    fp8_indexer: bool = False
+    fp8_kv_cache: bool = False
+    fp8_kv_cache_scale_floor: float = 0.0
+    fp8_indexer_k_amax_floor: float = 0.0
+    fp8_indexer_q_amax_floor: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -229,6 +278,7 @@ AttentionGroupConfig: TypeAlias = (
     | SWAAttentionGroupConfig
     | LinearGatedDeltaGroupConfig
     | DSV4AttentionGroupConfig
+    | SDSAAttentionGroupConfig
 )
 
 
@@ -344,6 +394,10 @@ class ModelConfig:
     # sparse MoE block (GLM-4: 3). Experts (and the offload cache) therefore only exist
     # for layers ``[first_k_dense_replace, num_layers)``.
     first_k_dense_replace: int = 0
+    # Explicit trunk MoE layer ids (ascending) when they are not a dense-prefix /
+    # sparse-tail split (Mistral 5 Nano: 28 interleaved MoE blocks of 40). Empty keeps
+    # the first_k_dense_replace rule. MTP MoE layers, when built, follow at the end.
+    moe_layer_ids: Tuple[int, ...] = ()
     # Extra MoE layers after the decoder stack (qwen4_exp's MTP draft head, spec_decode.MTP_ENABLED): their
     # experts are offload-cache bank layers num_layers .. num_layers + mtp_layers - 1.
     mtp_layers: int = 0
@@ -387,6 +441,10 @@ class ModelConfig:
     # geometry, the KDA head config, and the mHC knobs. Opaque to model-agnostic engine
     # code; None for every other model.
     glm5_args: Any | None = None
+    # Mistral 5 Nano (mistral_large5) payload (Mistral5Args): the params.json pattern
+    # map, GDP/SDSA geometry, wide residual, MoE layout and checkpoint-prefix map.
+    # Opaque to model-agnostic engine code; None for every other model.
+    mistral5_args: Any | None = None
     # MiniMax-M3 (minimax_m3) payload (MiniMaxM3Args): the block-sparse indexer geometry
     # (index heads/dim, top-k blocks, init/local blocks, sparse layer set) plus the
     # swigluoai/dense-MLP scalars the model module needs. Opaque to model-agnostic engine
@@ -437,8 +495,55 @@ class ModelConfig:
 
         Models with leading dense layers (``first_k_dense_replace`` > 0, e.g. GLM-4)
         only store experts for the trailing layers; everything else has all layers MoE.
+        A family with interleaved MoE blocks declares ``moe_layer_ids`` instead.
         """
+        if self.moe_layer_ids:
+            return len(self.moe_layer_ids) + self.mtp_layers
         return self.num_layers - self.first_k_dense_replace + self.mtp_layers
+
+    def is_moe_layer(self, layer_id: int) -> bool:
+        """Whether decoder block ``layer_id`` owns a sparse MoE block."""
+        if self.moe_layer_ids:
+            return layer_id in self.moe_layer_ids
+        return self.first_k_dense_replace <= layer_id < self.num_layers
+
+    def moe_bank_index(self, layer_id: int) -> int | None:
+        """Offload-cache bank slot of decoder layer ``layer_id``; None for a dense block.
+
+        With ``moe_layer_ids`` the trunk slots follow the ascending block list and the
+        MTP MoE layers take the following slots (layer ids ``num_layers .. num_layers+mtp_layers-1``).
+        """
+        if self.moe_layer_ids:
+            try:
+                return self.moe_layer_ids.index(layer_id)
+            except ValueError:
+                pass
+            if self.num_layers <= layer_id < self.num_layers + self.mtp_layers:
+                return len(self.moe_layer_ids) + (layer_id - self.num_layers)
+            return None
+        if not self.is_moe_layer(layer_id):
+            return None
+        return layer_id - self.first_k_dense_replace
+
+    def __post_init__(self) -> None:
+        if self.moe_layer_ids:
+            ids = tuple(self.moe_layer_ids)
+            if ids != tuple(sorted(set(ids))):
+                raise ValueError(f"moe_layer_ids must be strictly ascending without duplicates, got {ids}")
+            if ids[0] < 0 or ids[-1] >= self.num_layers:
+                raise ValueError(f"moe_layer_ids {ids} outside [0, {self.num_layers})")
+
+    def moe_bank_order(self) -> Tuple[int, ...]:
+        """``moe_layer_order`` in bank slot ids, for the offload cache's prefill staging."""
+        if not self.moe_layer_order:
+            return ()
+        slots = []
+        for layer_id in self.moe_layer_order:
+            slot = self.moe_bank_index(layer_id)
+            if slot is None:
+                raise ValueError(f"moe_layer_order layer {layer_id} is not a MoE layer")
+            slots.append(slot)
+        return tuple(slots)
 
     @property
     def is_multimodal(self) -> bool:
@@ -466,6 +571,10 @@ class ModelConfig:
             isinstance(group, LinearGatedDeltaGroupConfig)
             for group in self.attention_groups
         )
+
+    @property
+    def has_sdsa_attention(self) -> bool:
+        return any(isinstance(group, SDSAAttentionGroupConfig) for group in self.attention_groups)
 
     def default_full_attention_group(self) -> FullAttentionGroupConfig:
         return FullAttentionGroupConfig(
@@ -525,6 +634,8 @@ class ModelConfig:
             return AttnType.SWA
         if isinstance(group, DSV4AttentionGroupConfig):
             return AttnType.DSV41 if group.variant == "v41" else AttnType.DSV4
+        if isinstance(group, SDSAAttentionGroupConfig):
+            return AttnType.SDSA
         return _full_group_attn_type(group)
 
     def kv_cache_group_specs(self) -> Tuple[KVCacheGroupSpec, ...]:
@@ -587,6 +698,22 @@ class ModelConfig:
                         head_dim=group.head_dim,
                         sliding_window=group.sliding_window,
                         attn_type=AttnType.DSV41 if group.variant == "v41" else AttnType.DSV4,
+                    )
+                )
+            elif isinstance(group, SDSAAttentionGroupConfig):
+                specs.append(
+                    KVCacheGroupSpec(
+                        name=group.name,
+                        **split(group),
+                        num_kv_heads=group.num_kv_heads,
+                        head_dim=group.head_dim,
+                        sliding_window=None,
+                        mla=False,
+                        index_head_dim=group.index_head_dim,
+                        num_index_layers=len(group.layer_ids),
+                        index_ratio=1,
+                        index_row_bytes=132,
+                        attn_type=AttnType.SDSA,
                     )
                 )
         return tuple(specs)

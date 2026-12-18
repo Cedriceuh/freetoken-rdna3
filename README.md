@@ -2,8 +2,7 @@
 
 ![freetoken-rdna3: Qwen3.8-Flash-Next (NVFP4, EXL3 3.05 bpw) and Qwen4-35B-A3B (NVFP4) on RX 7900 XTX / XT](docs/rdna3/assets/social-preview.png)
 
-**Run big Mixture-of-Experts models, from 35B to 280B parameters, on your own PC with one or two AMD Radeon RX 7900
-XTX / XT cards.** You get a local server with an OpenAI- and Anthropic-compatible API: chat apps, coding agents
+**Run big Mixture-of-Experts models on your own PC with one or two AMD Radeon RX 7900 XTX / XT cards.** You get a local server with an OpenAI- and Anthropic-compatible API: chat apps, coding agents
 (OpenCode, Claude Code) and your own scripts use it like a cloud API, with 262k tokens of context per conversation (up
 to 1M, and several conversations at once: [by model](#contexts-and-conversations-at-once)), while the model runs on
 your hardware.
@@ -19,7 +18,10 @@ unequal cards share the work.
 | Qwen4-35B-A3B | 35B parameters, ~3B used per token | [NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | 47 GB | the lightest and the fastest; its speed and memory are measured, the quality of its answers is not |
 | Qwen3.8-Flash-Next | 125B parameters, ~6B used per token | [NVFP4](https://huggingface.co/RadixArk/Qwen3.8-Flash-Next-NVFP4) | 135 GB | the model this build is tuned for |
 | | | [EXL3 3.05 bpw](https://huggingface.co/turboderp/Qwen3.8-Flash-Next-exl3) | 85 GB | the same model in less RAM, and faster |
-| ERNIE 5.5 Flash Preview | 280B parameters, 14B used per token | [Q3_K_M GGUF](https://huggingface.co/Xylolabs/ERNIE-5.5-Flash-Preview-GGUF) | 129 GiB | the largest; needs both cards and nearly all of a 128 GB machine |
+| Mistral 5 Nano | 95B parameters, ~7B used per token | [NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | 59 GiB | the 95B MoE from Mistral; two cards, 262k with CUDA-graph decode; speed and memory measured |
+
+ERNIE 5.5 Flash Preview (280B parameters, 14B used per token) also has a server and profiles of its own
+([ernie55.md](docs/rdna3/ernie55.md)); it needs both cards and nearly all of a 128 GB machine.
 
 A checkpoint is one compressed version of a model's weights; "bpw" is bits per weight
 ([glossary](docs/rdna3/README.md#terms-used-in-these-pages)). On the maintainers' agentic benchmark (29 planted bugs to
@@ -44,11 +46,14 @@ running together share the cards, and each one is slower.
 | Qwen4-35B-A3B, NVFP4 | 32 GiB | 181-281 tok/s | 6000-7000 tok/s | 0.20-0.24 s |
 | Qwen3.8-Flash-Next, EXL3 3.05 bpw | 63 GiB | 135-172 tok/s | 3490-3770 tok/s | 0.45-0.46 s |
 | Qwen3.8-Flash-Next, NVFP4 | 85 GiB | 115-142 tok/s | 3160-4030 tok/s | 0.55-0.65 s |
-| ERNIE 5.5 Flash Preview, Q3_K_M | 105 GiB | 22-26 tok/s | 612 tok/s | 4.4-5.1 s |
+| Mistral 5 Nano, MXFP4 experts | 51 GiB | 18.0-18.3 tok/s | 1300-1400 tok/s | 1.2-3.0 s |
 
-The ERNIE 5.5 Flash Preview row is its profile `ernie55-q3km` (2 requests at once, 32k tokens each), measured on its
-own prompts and with the RAM its container uses; its other profiles go up to 3 requests of 262k tokens in 113 GiB
-([ernie55](docs/rdna3/ernie55.md)).
+The Mistral 5 Nano row is its own two-card profile `mistral5-nano-xtx-xt` (4 requests sharing one 262k-token pool):
+the decode figure is a 512-token answer (greedy 128-token prompts 18.45 tok/s), the read is a cold 8.3k-token prompt
+with the slot cache (5.9-6.3 s), and the full 9k-to-context sweep is not measured for this model yet; details in
+[mistral5-nano](docs/rdna3/mistral5-nano.md). ERNIE 5.5 Flash Preview keeps its own profiles and page
+([ernie55](docs/rdna3/ernie55.md)): 22-26 tok/s writing and 612 tok/s reading in 105 GiB on its `ernie55-q3km`
+profile.
 
 **One RX 7900 XTX** (profile `xtx`: 1 request, 131k tokens of context; 262k with `--ctx 262144`, at a lower decode speed)
 
@@ -66,7 +71,7 @@ own prompts and with the RAM its container uses; its other profiles go up to 3 r
 | Qwen3.8-Flash-Next, EXL3 3.05 bpw | 53 GiB | 54-60 tok/s | 2160-2420 tok/s | 0.90-1.03 s |
 | Qwen3.8-Flash-Next, NVFP4 | 74 GiB | 37-43 tok/s | 2180-2630 tok/s | 1.30-1.39 s |
 
-Every measurement, by model: [Qwen4-35B-A3B](docs/rdna3/qwen4-35b.md), [Qwen3.8-Flash-Next](docs/rdna3/qwen3.8-flash-next.md) ([benchmarks](docs/rdna3/benchmarks.md)), [ERNIE 5.5 Flash Preview](docs/rdna3/ernie55.md).
+Every measurement, by model: [Qwen4-35B-A3B](docs/rdna3/qwen4-35b.md), [Qwen3.8-Flash-Next](docs/rdna3/qwen3.8-flash-next.md) ([benchmarks](docs/rdna3/benchmarks.md)), [Mistral 5 Nano](docs/rdna3/mistral5-nano.md); ERNIE 5.5 Flash Preview is in [ernie55.md](docs/rdna3/ernie55.md).
 
 ## How much RAM
 
@@ -79,7 +84,10 @@ tokens each: [by model](#contexts-and-conversations-at-once)):
 | Qwen4-35B-A3B, NVFP4 | yes on one card (26 GiB); on two cards with little else running (32 GiB) | yes |
 | Qwen3.8-Flash-Next, EXL3 3.05 bpw | with `--low-ram`, on a machine kept for the server: 52 GiB locked on two cards, 47 on one | yes (63 GiB on two cards, 53 on one) |
 | Qwen3.8-Flash-Next, NVFP4 | no | yes (85 GiB on two cards, 74 on one) |
-| ERNIE 5.5 Flash Preview, Q3_K_M | no | yes: 105 to 113 GiB used, from 2 requests of 32k tokens to 3 of 262k |
+| Mistral 5 Nano, MXFP4 experts | no | yes (51 GiB on two cards) |
+
+ERNIE 5.5 Flash Preview (280B, Q3_K_M GGUF) is a separate server and profiles needing 105 to 113 GiB on a 128 GB
+machine ([ernie55](docs/rdna3/ernie55.md)).
 
 The 64 GB column is what `rdna3/serve.sh --check` counts for such a machine; `--low-ram` was measured under a 56 GiB
 limit on the 128 GB reference machine. No 64 GB machine was tried
@@ -107,8 +115,10 @@ rdna3/serve.sh xtx-xt --model ~/models/Qwen4-35B-A3B-NVFP4      # use the profil
 ```
 
 For Qwen3.8-Flash-Next: `rdna3/download.sh nvfp4` or `rdna3/download.sh exl3-3.05`, then `--model` with the directory
-the download prints (its NVFP4 checkpoint loads in ~1.5 minutes on the reference machine). The first start of a new
-image also compiles GPU kernels for a few minutes. The server is ready when `curl -s http://127.0.0.1:1919/health` answers `"ok"`. Then, from another terminal:
+the download prints (its NVFP4 checkpoint loads in ~1.5 minutes on the reference machine). For Mistral 5 Nano:
+`rdna3/download.sh mistral5-nano` (59 GiB into `~/models/NemoChonk-Nano-95B-A7B-Preview`), then
+`rdna3/serve.sh mistral5-nano-xtx-xt --model ~/models/NemoChonk-Nano-95B-A7B-Preview` (two cards, 262k, 51 GiB RAM).
+The first start of a new image also compiles GPU kernels for a few minutes. The server is ready when `curl -s http://127.0.0.1:1919/health` answers `"ok"`. Then, from another terminal:
 
 ```bash
 curl -s http://127.0.0.1:1919/v1/chat/completions -H 'Content-Type: application/json' -d '{
@@ -153,6 +163,11 @@ A profile holds every setting for one set of cards; `rdna3/serve.sh <profile>` p
 | two RX 7900 XT | `xt-xt` | 262k | 4 | untested |
 | one RX 7900 GRE | `gre` | 65k | 1 | untested |
 
+Mistral 5 Nano has its own two-card profiles: `mistral5-nano-xtx-xt` (262k, decode graphs, 51 GiB locked),
+`mistral5-nano-xtx-xt-4x262k` (four 262k conversations in RAM, 67 GiB after `/health`) and
+`mistral5-nano-xtx-xt-1m` (native 1,048,576-token context in RAM, 70 GiB after `/health`; details in
+[mistral5-nano.md](docs/rdna3/mistral5-nano.md)).
+
 An untested profile is derived from the measured ones, and the script says so when you start one. If you measure one,
 please open an issue with your numbers. Details and other cards: [profiles](docs/rdna3/profiles.md).
 
@@ -168,7 +183,7 @@ RAM: `--agents N` says how many conversations, `--ctx C` how long each can be, a
 | [Qwen4-35B-A3B](docs/rdna3/qwen4-35b.md#contexts-and-conversations-at-once), NVFP4 | 1 of 131k, or of 262k with `--ctx 262144` | 4 sharing 262k | 4 of 262k in 47 GiB, 6 of 262k in 58 GiB, 6 of 500k or 3 of 1M in 88 GiB | 1M, as trained |
 | [Qwen3.8-Flash-Next](docs/rdna3/qwen3.8-flash-next.md#contexts-and-conversations-at-once), EXL3 3.05 bpw | 1 of 131k, or of 262k with `--ctx 262144` | 4 sharing 262k | 4 of 262k in 82 GiB | 1M with `xtx-xt-1m` (~80 GiB), past the 262k it was trained to |
 | [Qwen3.8-Flash-Next](docs/rdna3/qwen3.8-flash-next.md#contexts-and-conversations-at-once), NVFP4 | 1 of 131k, or of 262k with `--ctx 262144` | 4 sharing 262k | 3 of 262k in 97 GiB (four do not fit 128 GB) | 262k |
-| [ERNIE 5.5 Flash Preview](docs/rdna3/ernie55.md#contexts-and-conversations-at-once), Q3_K_M | no | its own profiles: 2 of 32k in 105 GiB to 3 of 262k in 113 GiB | | 262k |
+| [Mistral 5 Nano](docs/rdna3/mistral5-nano.md#contexts-prefix-cache-and-memory), MXFP4 experts | no | 4 sharing 262k | 4 of 262k in 67 GiB (`mistral5-nano-xtx-xt-4x262k`) | 1M native, with `mistral5-nano-xtx-xt-1m` (~70 GiB) |
 
 With four agents at 257-260k tokens each, Qwen3.8-Flash-Next EXL3 3.05 bpw writes 29.6-31.6 tok/s for each of them
 (an earlier build); with four conversations of 223-240k tokens, Qwen4-35B-A3B writes 88-98 tok/s for each. How the
@@ -196,7 +211,7 @@ cards; `--hybrid`, an earlier build; `--no-mtp`, Qwen3.8-Flash-Next NVFP4. Every
 | install it and connect my tools | [getting started](docs/rdna3/getting-started.md) |
 | fix something that goes wrong | [troubleshooting](docs/rdna3/troubleshooting.md) |
 | know if my RAM, GPUs or model will work | [limits and FAQ](docs/rdna3/limits.md) |
-| run one model: how to start it, its contexts, speeds, memory and limits | [Qwen4-35B-A3B](docs/rdna3/qwen4-35b.md), [Qwen3.8-Flash-Next](docs/rdna3/qwen3.8-flash-next.md), [ERNIE 5.5 Flash Preview](docs/rdna3/ernie55.md) |
+| run one model: how to start it, its contexts, speeds, memory and limits | [Qwen4-35B-A3B](docs/rdna3/qwen4-35b.md), [Qwen3.8-Flash-Next](docs/rdna3/qwen3.8-flash-next.md), [Mistral 5 Nano](docs/rdna3/mistral5-nano.md) (ERNIE 5.5 Flash Preview's own server: [ernie55](docs/rdna3/ernie55.md)) |
 | know what an option costs in RAM and VRAM | [options at a glance](docs/rdna3/options.md#at-a-glance-what-each-choice-costs-in-ram-and-vram) |
 | change or adapt a profile | [profiles](docs/rdna3/profiles.md), [options](docs/rdna3/options.md) (the settings you or a profile choose; the switches on by default: [internals](docs/rdna3/options-internals.md)) |
 | know how several long conversations are kept in RAM (`--agents`, `--ctx`) | [long context](docs/rdna3/long-context.md) |

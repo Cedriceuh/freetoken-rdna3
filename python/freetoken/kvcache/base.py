@@ -44,7 +44,8 @@ def spec_kv_bytes_per_token(spec, config, fmt: KVFormat = NONE) -> int:
         * _local_kv_heads(spec, config)
         * spec.num_layers
     )
-    return per_token + spec.index_head_dim * spec.num_index_layers * 2 // spec.index_ratio
+    index_row_bytes = spec.index_row_bytes or spec.index_head_dim * 2
+    return per_token + index_row_bytes * spec.num_index_layers // spec.index_ratio
 
 
 @dataclass(frozen=True)
@@ -67,6 +68,8 @@ class BaseKVCachePool(ABC):
     # KV formats this pool family can store
     kv_formats: ClassVar[frozenset[str]] = frozenset({NONE.name})
     kv_format: KVFormat = NONE
+    # whether a quantized KV format is validated for tensor-parallel serving (SDSA fp8_ds_mla; DSV4 custom pools)
+    supports_quantized_kv_tp: ClassVar[bool] = False
 
     @classmethod
     def window_spec(cls, config) -> WindowPoolSpec | None:

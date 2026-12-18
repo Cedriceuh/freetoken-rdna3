@@ -26,6 +26,19 @@ _BF16_CONFIGS: dict[tuple[int, int], tuple[int, int, int, int]] = {
     (640, 2560): (32, 128, 4, 8),   # shared gate_up, index  XT 11.5 -> 10.9 us
     # Qwen4-35B-A3B, whole on each rank; under CUDA-graph replay on the 7900 XT at 2 / 4 rows
     (256, 2048): (16, 256, 8, 4),   # router                 10.2 -> 6.8 / 7.7 us (as fast at 8 rows, slower past them)
+    # Mistral 5 Nano, TP=2 0.55 (shared 2256/1840, dense FFN 6752/5536, latent 768, router 512, head 131072)
+    (2256, 3072): (16, 512, 1, 8),
+    (1840, 3072): (16, 512, 1, 8),
+    (3072, 2256): (16, 512, 1, 8),
+    (3072, 1840): (16, 512, 1, 8),
+    (6752, 3072): (16, 512, 1, 8),
+    (5536, 3072): (16, 512, 1, 8),
+    (3072, 6752): (16, 512, 1, 8),
+    (3072, 5536): (16, 512, 1, 8),
+    (768, 3072): (8, 512, 1, 8),
+    (3072, 768): (16, 512, 1, 8),
+    (512, 3072): (4, 512, 1, 8),
+    (131072, 3072): (16, 512, 1, 8),
 }
 
 _ENABLED = os.environ.get("FREETOKEN_TRITON_GEMV", "1") != "0"
@@ -107,7 +120,7 @@ def _gemv_splitk_bf16_body(pid_n, pid_k, a_ptr, w_ptr, part_ptr, N, K, stride_wn
                 red = tl.zeros((BLOCK_N,), dtype=tl.float32)
                 for k in tl.static_range(SPLIT):
                     red += tl.load(part_ptr + r * stride_pm + k * stride_pk + offs_n, mask=n_mask, other=0.0)
-                tl.store(out_ptr + r * stride_om + offs_n, red.to(tl.bfloat16), mask=n_mask)
+                tl.store(out_ptr + r * stride_om + offs_n, red.to(out_ptr.dtype.element_ty), mask=n_mask)
             tl.atomic_xchg(cnt_ptr + pid_n, 0, sem="relaxed", scope="gpu")
 
 
@@ -120,7 +133,7 @@ def _reduce_to_bf16(part_ptr, out_ptr, N, stride_pk, stride_pm, stride_om, SPLIT
     acc = tl.zeros((BLOCK,), dtype=tl.float32)
     for k in tl.static_range(SPLIT):
         acc += tl.load(part_ptr + row * stride_pm + k * stride_pk + offs, mask=mask, other=0.0)
-    tl.store(out_ptr + row * stride_om + offs, acc.to(tl.bfloat16), mask=mask)
+    tl.store(out_ptr + row * stride_om + offs, acc.to(out_ptr.dtype.element_ty), mask=mask)
 
 
 def gemv_config(weight: torch.Tensor) -> tuple[int, int, int, int] | None:
@@ -139,17 +152,18 @@ def gemv_counters(weight: torch.Tensor, cfg: tuple[int, int, int, int] | None) -
 
 
 def gemv_bf16(x: torch.Tensor, weight: torch.Tensor, cfg: tuple[int, int, int, int],
-              counters: torch.Tensor | None = None) -> torch.Tensor:
-    """``x`` [M, K] bf16 (contiguous, M small), ``weight`` [N, K] bf16 -> [M, N] bf16, fp32 accumulation; every row
-    is computed exactly as it would be alone. ``counters`` (gemv_counters): the reduce runs in the GEMV's last
-    program instead of its own launch."""
+              counters: torch.Tensor | None = None, *, out_dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
+    """``x`` [M, K] bf16 (contiguous, M small), ``weight`` [N, K] bf16 -> [M, N] ``out_dtype``, fp32 accumulation;
+    every row is computed exactly as it would be alone. ``out_dtype`` fp32 gives fp32 logits with the BF16 weight
+    read once from HBM (the fp32-output path of Mistral's head/router). ``counters`` (gemv_counters): the reduce
+    runs in the GEMV's last program instead of its own launch."""
     N, K = weight.shape
     M = x.shape[0] if x.dim() == 2 else 1
     x2 = x.reshape(M, K)
     block_n, block_k, split, warps = cfg
     k_per = triton.cdiv(triton.cdiv(K, split), block_k) * block_k
     part = torch.empty((M, split, N), dtype=torch.float32, device=x.device)
-    out = torch.empty((M, N), dtype=torch.bfloat16, device=x.device)
+    out = torch.empty((M, N), dtype=out_dtype, device=x.device)
     last = counters is not None and split > 1
     _gemv_splitk_bf16[(triton.cdiv(N, block_n), split)](
         x2, weight, part, N, K, weight.stride(0), part.stride(1), k_per,

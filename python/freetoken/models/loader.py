@@ -48,12 +48,22 @@ def shard_tensor(
     return value
 
 
+def _weight_index_path(model_folder: str) -> str | None:
+    # HF sharded checkpoints use model.safetensors.index.json; Mistral consolidated
+    # checkpoints use consolidated.safetensors.index.json (same weight_map shape).
+    for name in ("model.safetensors.index.json", "consolidated.safetensors.index.json"):
+        index = os.path.join(model_folder, name)
+        if os.path.exists(index):
+            return index
+    return None
+
+
 def iter_weight_files(model_path: str) -> list[str]:
     model_folder = download_hf_weight(model_path)
     # The index is authoritative: download_hf_weight only fetches the shards it names, and it
     # covers subdirectory layouts (nvidia's FP4-Local releases ship tensors/model-*.safetensors).
-    index = os.path.join(model_folder, "model.safetensors.index.json")
-    if os.path.exists(index):
+    index = _weight_index_path(model_folder)
+    if index is not None:
         with open(index, encoding="utf-8") as f:
             shards = sorted(set(json.load(f)["weight_map"].values()))
         return [os.path.join(model_folder, shard) for shard in shards]
@@ -63,8 +73,8 @@ def iter_weight_files(model_path: str) -> list[str]:
 
 def safetensors_weight_map(folder: str) -> dict[str, str]:
     """Tensor name -> shard basename, from the index or from each shard's header when the checkpoint ships none."""
-    index = os.path.join(folder, "model.safetensors.index.json")
-    if os.path.exists(index):
+    index = _weight_index_path(folder)
+    if index is not None:
         with open(index, encoding="utf-8") as f:
             return json.load(f)["weight_map"]
     weight_map: dict[str, str] = {}
@@ -191,6 +201,9 @@ class ShardReader:
 
     def has(self, name: str) -> bool:
         return name in self._map
+
+    def names(self) -> list[str]:
+        return list(self._map)
 
     def names_in(self, file: str) -> list[str]:
         return [name for name, shard in self._map.items() if shard == file]

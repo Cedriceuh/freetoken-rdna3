@@ -20,7 +20,8 @@ Two independent things decide how much context a server holds:
 This page is the mechanism. What each model holds, in how much RAM, and what was measured:
 [Qwen4-35B-A3B](qwen4-35b.md#contexts-and-conversations-at-once),
 [Qwen3.8-Flash-Next](qwen3.8-flash-next.md#contexts-and-conversations-at-once),
-[ERNIE 5.5 Flash Preview](ernie55.md#contexts-and-conversations-at-once) (a server of its own, not this mechanism).
+[Mistral 5 Nano](mistral5-nano.md#contexts-prefix-cache-and-memory) (its own `mistral5-nano-xtx-xt-4x262k` and
+`-1m` profiles); ERNIE 5.5 Flash Preview is a server of its own ([ernie55.md](ernie55.md#contexts-and-conversations-at-once)).
 
 ## How many conversations, at which context
 

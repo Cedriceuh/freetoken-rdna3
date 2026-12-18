@@ -77,6 +77,9 @@ def _model_config(kind):
         # are compressed index_ratio:1 -> QSA.
         mc.has_linear_attention = True
         specs = (_spec("full", AttnType.QSA, index_head_dim=128, index_ratio=4),)
+    elif kind == "sdsa":
+        mc.has_linear_attention = True
+        specs = (_spec("full", AttnType.SDSA, index_head_dim=128),)
     elif kind == "linear_hybrid":
         mc.has_linear_attention = True
         specs = (_spec("full", AttnType.FULL),)
@@ -120,6 +123,7 @@ def _patch_env(monkeypatch, *, major=9, flashinfer=True, sgl=True):
         ("dsv4", "dsv4_sparse"),
         ("bsa", "m3_sparse"),  # MiniMax-M3 block-sparse GQA
         ("qsa", "qsa_sparse"),  # Qwen3.8-Flash-Next compressed-block sparse
+        ("sdsa", "sdsa_sparse"),  # Mistral 5 Nano sparse MQA
     ],
 )
 def test_auto_resolves_per_type(monkeypatch, kind, expected):
@@ -152,6 +156,17 @@ def test_bsa_rejects_float32_dtype(monkeypatch):
     object.__setattr__(config, "dtype", torch.float32)
     with pytest.raises(ValueError, match="16-bit"):
         _adjust_config(config)
+
+
+def test_auto_sdsa_sets_page_size_64(monkeypatch):
+    from freetoken.engine.engine import _adjust_config
+
+    _patch_env(monkeypatch)
+    config = _config("sdsa", attention_backend="auto")
+    assert config.page_size == 1
+    _adjust_config(config)
+    assert config.attention_backend == "sdsa_sparse"
+    assert config.page_size == 64
 
 
 def test_auto_qsa_sets_page_size_64(monkeypatch):
@@ -205,6 +220,8 @@ def test_auto_dsv4_sets_window_page_size(monkeypatch):
         ("full", "m3_sparse"),
         ("swa", "dsa"),
         ("full", "qsa_sparse"),
+        ("full", "sdsa_sparse"),
+        ("sdsa", "qsa_sparse"),
         # forward gates: generic backends on the BSA-locked model
         ("bsa", "fi"),
         ("bsa", "triton"),
@@ -248,6 +265,7 @@ def test_illegal_combinations_rejected_at_config_time(monkeypatch, kind, backend
         ("dsa", "dsa"),
         ("dsv4", "dsv4_sparse"),
         ("qsa", "qsa_sparse"),
+        ("sdsa", "sdsa_sparse"),
         ("swa", "triton"),
         ("full", "triton"),
         ("full", "fa,fi"),

@@ -44,6 +44,7 @@ logger = init_logger(__name__)
 class DSV4PagedKVCache(WindowTierPagedPool):
     kv_format = FP8_DS_MLA
     kv_formats = frozenset({kv_format.name})
+    supports_quantized_kv_tp = True
     kv_fmt = KV_FMT
     idx_fmt = IDX_FMT
 

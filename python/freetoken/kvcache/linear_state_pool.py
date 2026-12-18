@@ -47,7 +47,7 @@ def _linear_local_dims(
     _, local_k_heads, _, local_v_heads = gdn_head_partition(
         group.num_key_heads, group.num_value_heads, rank=rank, world_size=tp_size
     )
-    local_conv_dim = 2 * local_k_heads * group.key_head_dim + local_v_heads * group.value_head_dim
+    local_conv_dim = group.local_conv_dim(local_k_heads, local_v_heads)
     return len(group.layer_ids), local_conv_dim, local_v_heads, local_k_heads
 
 
@@ -91,9 +91,11 @@ class LinearStatePool:
             device=device,
         )
         # SSM recurrent state. fp32 by default (matches HF mamba_ssm_dtype); the dtype is
-        # overridable via FREETOKEN_MAMBA_SSM_DTYPE (see ssm_state_dtype).
+        # overridable via FREETOKEN_MAMBA_SSM_DTYPE (see ssm_state_dtype). GDN/KDA keep
+        # [K, V] per head; GDP's reference state is [V, K] (state_dims).
+        state_a, state_b = group.state_dims
         self.recurrent_states = torch.zeros(
-            (n_layers, num_slots, local_v_heads, group.key_head_dim, group.value_head_dim),
+            (n_layers, num_slots, local_v_heads, state_a, state_b),
             dtype=ssm_state_dtype(),
             device=device,
         )
@@ -364,18 +366,35 @@ class LinearVerifyScratch:
     """
 
     def __init__(self, pool: LinearStatePool, max_bs: int, rows_per_req: int) -> None:
-        num_layers, _, hv, k_dim, v_dim = pool.recurrent_states.shape
+        num_layers, _, hv, dim_a, dim_b = pool.recurrent_states.shape
         _, _, conv_dim, km1 = pool.conv_states.shape
         hk = pool._local_k_heads
         device = pool.recurrent_states.device
         rows = (num_layers, max_bs, rows_per_req)
         f32 = dict(dtype=torch.float32, device=device)
-        self.stash = (
-            torch.zeros(*rows, hk, k_dim, **f32),
-            torch.zeros(*rows, hv, v_dim, **f32),
-            torch.zeros(*rows, hv, **f32),
-            torch.zeros(*rows, hv, **f32),
-        )
+        variant = getattr(pool._group, "variant", "gdn")
+        self.gdp = variant == "gdp"
+        if self.gdp:
+            # GDP: [L, rows, steps, H, V, K] state; stash raw k/v (model dtype) and g/beta (fp32) for the commit
+            group = pool._group
+            nhh = int(group.num_householder)
+            assert hk == hv, (hk, hv)
+            dt = pool.conv_states.dtype
+            k_dim, v_dim = group.key_head_dim, group.value_head_dim
+            assert (dim_a, dim_b) == (v_dim, k_dim)
+            self.stash = (
+                torch.zeros(*rows, hk, nhh, k_dim, dtype=dt, device=device),
+                torch.zeros(*rows, hk, nhh, v_dim, dtype=dt, device=device),
+                torch.zeros(*rows, hk, **f32),
+                torch.zeros(*rows, hk, nhh, **f32),
+            )
+        else:
+            self.stash = (
+                torch.zeros(*rows, hk, dim_a, **f32),
+                torch.zeros(*rows, hv, dim_b, **f32),
+                torch.zeros(*rows, hv, **f32),
+                torch.zeros(*rows, hv, **f32),
+            )
         self.conv_window = torch.zeros((*rows, conv_dim, km1), dtype=pool.conv_states.dtype, device=device)
 
     def input_stash(self, li: int) -> tuple:
@@ -383,14 +402,20 @@ class LinearVerifyScratch:
 
     def commit(self, pool: LinearStatePool, slots: List[int], counts: List[int]) -> None:
         """Advance live slot slots[i] over row i's first counts[i] verified tokens (count >= 1)."""
-        from freetoken.kernel.fla import gdn_state_replay
-
         if not slots:
             return
         rows = list(range(len(slots)))
         meta = torch.tensor([rows, slots, counts], dtype=torch.int32, pin_memory=pool.recurrent_states.is_cuda)
         meta = meta.to(pool.recurrent_states.device, non_blocking=True)
-        gdn_state_replay(pool.recurrent_states, self.stash, meta)
+        if self.gdp:
+            from freetoken.kernel.triton.gdp import gdp_state_replay
+
+            gdp_state_replay(pool.recurrent_states, self.stash, meta,
+                             scale=pool._group.key_head_dim ** -0.5)
+        else:
+            from freetoken.kernel.fla import gdn_state_replay
+
+            gdn_state_replay(pool.recurrent_states, self.stash, meta)
         row_idx, slot_idx, count = meta.long()
         pool.conv_states[:, slot_idx] = self.conv_window[:, row_idx, count - 1]
 
@@ -444,7 +469,13 @@ def verify_scratch_bytes(config, rows_per_req: int) -> int:
         return 0
     n_layers, conv_dim, hv, hk = _linear_local_dims(group, config.tp_info.size)
     rows = n_layers * config.max_running_req * rows_per_req
-    stash = rows * (hk * group.key_head_dim + hv * group.value_head_dim + 2 * hv) * 4
+    if getattr(group, "variant", "gdn") == "gdp":
+        nhh = int(group.num_householder)
+        item = config.dtype.itemsize
+        stash = rows * (hk * nhh * group.key_head_dim * item + hv * nhh * group.value_head_dim * item
+                        + hk * 4 + hk * nhh * 4)
+    else:
+        stash = rows * (hk * group.key_head_dim + hv * group.value_head_dim + 2 * hv) * 4
     window = rows * conv_dim * (group.conv_kernel_dim - 1) * config.dtype.itemsize
     handlers = sum(
         spec.verify.nbytes(spec, config.max_running_req, rows_per_req, spec.dtype if spec.dtype is not None else config.dtype)

@@ -21,11 +21,26 @@ def num_moe_layers(config) -> int:
     value = getattr(config, "num_moe_layers", None)
     if value is not None:
         return int(value)
+    explicit = getattr(config, "moe_layer_ids", ())
+    if explicit:
+        return len(explicit) + int(getattr(config, "mtp_layers", 0) or 0)
     return int(config.num_layers) - int(getattr(config, "first_k_dense_replace", 0) or 0)
 
 
 def bank_layer_of(config, layer: int) -> int | None:
     """MoE-layer index of checkpoint layer ``layer``; None for the leading dense layers."""
+    hook = getattr(config, "moe_bank_index", None)
+    if callable(hook):
+        return hook(layer)
+    explicit = getattr(config, "moe_layer_ids", ())
+    if explicit:
+        if layer in explicit:
+            return explicit.index(layer)
+        num_layers = getattr(config, "num_layers", None)
+        mtp = int(getattr(config, "mtp_layers", 0) or 0)
+        if num_layers is not None and num_layers <= layer < num_layers + mtp:
+            return len(explicit) + (layer - num_layers)
+        return None
     bank_layer = layer - int(getattr(config, "first_k_dense_replace", 0) or 0)
     return bank_layer if 0 <= bank_layer < num_moe_layers(config) else None
 

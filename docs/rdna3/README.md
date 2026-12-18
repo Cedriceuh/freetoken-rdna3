@@ -9,17 +9,19 @@ connected to it.
 | fix something that goes wrong, report a bug | [troubleshooting.md](troubleshooting.md) |
 | know if my RAM, GPUs or model will work (FAQ) | [limits.md](limits.md) |
 | understand or adapt a hardware profile | [profiles.md](profiles.md) |
-| run one model: how to start it, its contexts and conversations at once, speeds, memory, limits | [qwen4-35b.md](qwen4-35b.md) (35B), [qwen3.8-flash-next.md](qwen3.8-flash-next.md) (125B), [ernie55.md](ernie55.md) (280B, a server of its own) |
+| run one model: how to start it, its contexts and conversations at once, speeds, memory, limits | [qwen4-35b.md](qwen4-35b.md) (35B), [qwen3.8-flash-next.md](qwen3.8-flash-next.md) (125B), [mistral5-nano.md](mistral5-nano.md) (Mistral 5 Nano) |
 | know how several long conversations are kept in RAM (`--agents`, `--ctx`) | [long-context.md](long-context.md) |
 | let the CPU compute part of the experts (`--hybrid`, off by default) | [cpu-experts.md](cpu-experts.md) |
 | know what an option costs in RAM and VRAM | [options.md](options.md#at-a-glance-what-each-choice-costs-in-ram-and-vram) |
-| look up an environment variable this build adds | [options.md](options.md) (the ones you or a profile set), [options-internals.md](options-internals.md) (the switches on by default), [ernie55.md](ernie55.md#environment-variables) (ERNIE 5.5 Flash Preview's) |
+| look up an environment variable this build adds | [options.md](options.md) (the ones you or a profile set), [options-internals.md](options-internals.md) (the switches on by default) |
 | see the measurements and how they were taken | [benchmarks.md](benchmarks.md) |
 | understand what changed in the engine, and why | [how-it-works.md](how-it-works.md), [decisions.md](decisions.md) |
 | know what was tried and dropped (dated history) | [journey.md](journey.md) |
 | check a change, report numbers | [testing.md](testing.md) |
 | sync with upstream, release | [maintaining.md](maintaining.md), [changes-from-upstream.md](changes-from-upstream.md) |
 | see who wrote what | [credits.md](credits.md) |
+
+ERNIE 5.5 Flash Preview (280B, a server of its own) is kept in [ernie55.md](ernie55.md).
 
 Upstream FreeToken's own documentation is in the parent directory ([install](../install.md), [CLI](../cli.md),
 [models](../models.md), [quickstart](../quickstart.md)); its install guides are not how this build is installed: use
@@ -28,12 +30,12 @@ Upstream FreeToken's own documentation is in the parent directory ([install](../
 ## Terms used in these pages
 
 The sizes in this table are Qwen3.8-Flash-Next's, the model most pages describe; Qwen4-35B-A3B has the same parts at
-a smaller size ([qwen4-35b.md](qwen4-35b.md)), ERNIE 5.5 Flash Preview its own ([ernie55.md](ernie55.md)).
+a smaller size ([qwen4-35b.md](qwen4-35b.md)), Mistral 5 Nano its own ([mistral5-nano.md](mistral5-nano.md)).
 
 | Term | Meaning |
 |---|---|
 | profile | one file in `rdna3/profiles/` with every setting for one GPU setup (`xtx-xt`, `xtx`, ...) |
-| checkpoint | one quantized version of a model's weights: NVFP4 or EXL3 3.05 bpw for Qwen3.8-Flash-Next, NVFP4 for Qwen4-35B-A3B, a Q3_K_M GGUF for ERNIE 5.5 Flash Preview |
+| checkpoint | one quantized version of a model's weights: NVFP4 or EXL3 3.05 bpw for Qwen3.8-Flash-Next, NVFP4 for Qwen4-35B-A3B, BF16 dense weights with MXFP4 experts for Mistral 5 Nano |
 | TP | tensor parallelism: every layer split over the GPUs, which work on every token together |
 | TG / decode | generating tokens, in tokens/s |
 | PP / prefill | reading the prompt (prompt processing), in tokens/s or as time to first token |

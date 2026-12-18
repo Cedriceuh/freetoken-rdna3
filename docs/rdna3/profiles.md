@@ -28,6 +28,12 @@ profiles except `gre` turn the MTP head on; `rdna3/serve.sh <profile> --no-mtp` 
 The same profiles serve Qwen4-35B-A3B NVFP4, the 35B model of the same family (measured on `xtx-xt`,
 `xtx-xt-4x262k`, `xtx` and `xt`: [qwen4-35b.md](qwen4-35b.md)).
 
+Mistral 5 Nano has three two-card profiles of its own: `mistral5-nano-xtx-xt` (262k, decode graphs, 50.5 GiB locked;
+18.0-18.3 tok/s on 512 tokens, cold 8.3k read 5.9-6.3 s), `mistral5-nano-xtx-xt-4x262k` (four 262k conversations in
+host K/V RAM, 66.5 GiB after `/health`; 4x4 soak 49.5 s, 35.8 tok/s aggregate) and `mistral5-nano-xtx-xt-1m` (native
+1,048,576-token context in host K/V RAM, 70.1 GiB after `/health`; staged 1M prefill 2,536.3 s). The shared profiles
+above do not serve Mistral 5 Nano; details in [mistral5-nano.md](mistral5-nano.md).
+
 `ernie55-q3km` (two requests at 32,768 tokens), `ernie55-q3km-1x262k` (one at 262,144), `ernie55-q3km-2x262k` and
 `ernie55-q3km-3x262k` (two and three at 262,144, a 115 GiB container) are another family and do not run `ft serve`:
 the profile sets `ENTRY=pair`

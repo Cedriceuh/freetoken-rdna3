@@ -418,6 +418,116 @@ class ThinkReasoningParser(BaseReasoningParser):
         )
 
 
+class MistralReasoningParser(BaseReasoningParser):
+    """Mistral Tekken v15 reasoning: optional ``[THINK]...[/THINK]`` special tokens.
+
+    The generation prompt ends at ``[/INST]`` (the model opens ``[THINK]`` itself), so
+    ``force_reasoning`` defaults off.  A ``[TOOL_CALLS]`` inside reasoning ends it
+    immediately (the tool-call marker is handed to the tool parser verbatim).
+    """
+
+    THINK_START = "[THINK]"
+    THINK_END = "[/THINK]"
+    TOOL_START = "[TOOL_CALLS]"
+
+    def __init__(self, force_reasoning: bool = False, stream_reasoning: bool = True) -> None:
+        super().__init__(
+            think_start_token=self.THINK_START,
+            think_end_token=self.THINK_END,
+            force_reasoning=force_reasoning,
+            stream_reasoning=stream_reasoning,
+            tool_start_token=self.TOOL_START,
+        )
+
+    def detect_and_parse(self, text: str) -> ReasoningParseResult:
+        if self.THINK_START not in text and not self.force_reasoning:
+            return ReasoningParseResult(normal_text=text)
+        before = ""
+        if self.THINK_START in text:
+            before, processed = text.split(self.THINK_START, 1)
+        else:
+            processed = text
+        if self.THINK_END in processed:
+            reasoning, normal = processed.split(self.THINK_END, 1)
+            normal = before + normal
+            return ReasoningParseResult(
+                reasoning_text=reasoning.rstrip(), normal_text=normal.strip()
+            )
+        if self.TOOL_START in processed:
+            idx = processed.find(self.TOOL_START)
+            return ReasoningParseResult(
+                reasoning_text=(before + processed[:idx]).rstrip(),
+                normal_text=processed[idx:],
+            )
+        return ReasoningParseResult(reasoning_text=(before + processed).rstrip())
+
+    def parse_streaming_increment(self, new_text: str) -> ReasoningParseResult:
+        self._buffer += new_text
+        if not self._in_reasoning and not self.force_reasoning and not self._stripped_think_start:
+            current = self._buffer
+            idx = current.find(self.THINK_START)
+            if idx != -1:
+                before, rest = current[:idx], current[idx + len(self.THINK_START):]
+                self._stripped_think_start = True
+                self._in_reasoning = True
+                self._buffer = rest
+                if before:
+                    return ReasoningParseResult(normal_text=before)
+                current = rest
+            else:
+                safe, held = self._split_trailing_partial_for(current, (self.THINK_START,))
+                self._buffer = held
+                return ReasoningParseResult(normal_text=safe) if safe else ReasoningParseResult()
+
+        current = self._buffer
+        if self._in_reasoning:
+            if self.THINK_END in current:
+                idx = current.find(self.THINK_END)
+                reasoning = current[:idx].rstrip()
+                after = current[idx + len(self.THINK_END):]
+                self._buffer = ""
+                self._in_reasoning = False
+                self._stripped_think_start = True
+                return ReasoningParseResult(reasoning_text=reasoning, normal_text=after)
+            if self.TOOL_START in current:
+                idx = current.find(self.TOOL_START)
+                reasoning = current[:idx].rstrip()
+                normal = current[idx:]
+                self._buffer = ""
+                self._in_reasoning = False
+                self._stripped_think_start = True
+                return ReasoningParseResult(reasoning_text=reasoning, normal_text=normal)
+            safe, held = self._split_trailing_partial_for(current, (self.THINK_END, self.TOOL_START))
+            self._buffer = held
+            if self.stream_reasoning:
+                return ReasoningParseResult(reasoning_text=safe)
+            return ReasoningParseResult()
+
+        # Plain content after a closed block streams immediately.
+        self._buffer = ""
+        return ReasoningParseResult(normal_text=current) if current else ReasoningParseResult()
+
+    @staticmethod
+    def _split_trailing_partial_for(text: str, tokens: tuple[str, ...]) -> tuple[str, str]:
+        best = 0
+        for tok in tokens:
+            for k in range(min(len(text), len(tok) - 1), best, -1):
+                if tok.startswith(text[-k:]):
+                    best = k
+                    break
+        if best == 0:
+            return text, ""
+        return text[:-best], text[-best:]
+
+    def flush(self) -> ReasoningParseResult:
+        buf, self._buffer = self._buffer, ""
+        if not buf:
+            return ReasoningParseResult()
+        if self._in_reasoning:
+            return ReasoningParseResult(reasoning_text=buf)
+        return ReasoningParseResult(normal_text=buf)
+
+
 class Qwen3ReasoningParser(ThinkReasoningParser):
     """Qwen3 reasoning with recovery for an omitted ``</think>`` before XML tools.
 
@@ -1118,6 +1228,7 @@ class ReasoningParser:
         "deepseekv32": DeepSeekV32ReasoningParser,
         "gpt_oss": GptOssHarmonyReasoningParser,
         "qwen3": Qwen3ReasoningParser,
+        "mistral": MistralReasoningParser,
         "glm": ThinkReasoningParser,
         "minimax": ThinkReasoningParser,
         "minimax_m3": MiniMaxM3ReasoningParser,
@@ -1135,6 +1246,9 @@ class ReasoningParser:
         parser_class = self.ReasoningParserEnum.get(reasoning_parser)
         if parser_class is None:
             raise ValueError(f"Unsupported reasoning_parser: {reasoning_parser}")
+        if reasoning_parser == "mistral":
+            # The v15 template never pre-opens [THINK]; the model writes it itself.
+            force_reasoning = False
         self.detector = parser_class(
             force_reasoning=force_reasoning, stream_reasoning=stream_reasoning
         )

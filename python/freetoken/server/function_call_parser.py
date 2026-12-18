@@ -1045,107 +1045,265 @@ class RippleDetector(Qwen25Detector):
 
 
 class MistralDetector(BaseFormatDetector):
+    """Detector for both Mistral tool-call wire formats.
+
+    Legacy (pre-v11): ``[TOOL_CALLS] [{"name": ..., "arguments": {...}}, ...]``.
+    Tekken v11+/v15: ``[TOOL_CALLS]<name>[ARGS]<json>`` repeated (``<name>{json}``
+    accepted as the ``[ARGS]`` fallback), with no call id.  The v15 path is
+    incremental: the tool name is emitted as soon as ``[ARGS]`` (or ``{``) is seen
+    and the argument text streams as prefix-stable raw-JSON fragments.
     """
-    Detector for Mistral model function call format.
 
-    The Mistral format uses a simple bracket-delimited structure with JSON arrays
-    containing function call objects.
-
-    Format Structure:
-    ```
-    [TOOL_CALLS] [{"name": "function_name", "arguments": {json_args}}, ...]
-    ```
-
-    Reference: https://huggingface.co/mistralai/Mistral-7B-Instruct-v0.3?chat_template=default
-    """
+    toolcall_opener = "[TOOL_CALLS]"
 
     def __init__(self):
-        """
-        Initializes the detector with necessary state variables.
-        """
         super().__init__()
+        # Legacy base-streaming fields (BaseFormatDetector.parse_streaming_increment).
         self.bot_token = "[TOOL_CALLS] ["
         self.eot_token = "]"
         self.tool_call_regex = re.compile(r"\[{.*}\]", re.DOTALL)
         self.tool_call_separator = ", "
+        # Shared marker and v15 streaming state.
+        self._marker = "[TOOL_CALLS]"
+        self._args_marker = "[ARGS]"
+        self._format: str | None = None  # None (undecided) | "legacy" | "v15"
+        self._v15_state = "text"  # "text" | "name" | "args"
+        self._v15_name = ""
+        self._v15_args_text = ""
+        self._v15_args_emitted = 0
 
     def has_tool_call(self, text: str) -> bool:
-        """Check if the text contains a Mistral format tool call."""
-        return self.bot_token in text
+        return self._marker in text
 
-    def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
-        """
-        One-time parsing: Detects and parses tool calls in the provided text.
+    def block_close_tokens(self) -> tuple:
+        # Both formats include all trailing prose in detect_and_parse themselves.
+        return ()
 
-        :param text: The complete text to parse.
-        :param tools: List of available tools.
-        :return: ParseResult indicating success or failure, consumed text, leftover text, and parsed calls.
-        """
-        idx = text.find(self.bot_token)
-        normal_text = text[:idx].strip() if idx != -1 else text
-
-        if self.bot_token not in text:
-            return StreamingParseResult(normal_text=normal_text, calls=[])
-
-        # Extract the JSON array part from [TOOL_CALLS] [...]
-        # Use bracket counting to properly handle nested brackets in JSON content
-        json_array_str = self._extract_json_array(text)
-        if not json_array_str:
-            return StreamingParseResult(normal_text=normal_text, calls=[])
-
-        calls = []
+    def _legacy_detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
+        marker = self._marker
+        idx = text.find(marker)
+        if idx == -1:
+            return StreamingParseResult(normal_text=text, calls=[])
+        start = idx + len(marker)
+        while start < len(text) and text[start].isspace():
+            start += 1
         try:
-            function_call_arr = json.loads(json_array_str)
-            # Handle both single object and array of objects
-            if not isinstance(function_call_arr, list):
-                function_call_arr = [function_call_arr]
-            calls = self.parse_base_json(function_call_arr, tools)
+            obj, end = json.JSONDecoder().raw_decode(text, start)
         except json.JSONDecodeError as e:
-            logger.warning(f"Failed to parse JSON part: {json_array_str}, JSON parse error: {str(e)}")
-
+            logger.warning(f"Failed to parse JSON part after {marker}: {e}")
+            return StreamingParseResult(normal_text=text, calls=[])
+        if isinstance(obj, dict):
+            function_call_arr = [obj]
+        elif isinstance(obj, list):
+            function_call_arr = obj
+        else:
+            function_call_arr = []
+        calls = self.parse_base_json(function_call_arr, tools) if function_call_arr else []
+        normal_text = " ".join(x for x in (text[:idx].strip(), text[end:].strip()) if x)
         return StreamingParseResult(normal_text=normal_text, calls=calls)
 
-    def _extract_json_array(self, text: str) -> str:
-        """
-        Extract the JSON array part using bracket counting to handle nested brackets.
+    def _v15_detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
+        marker = self._marker
+        indices = self._get_tool_indices(tools)
+        normal_parts: list[str] = []
+        calls: list[ToolCallItem] = []
+        pos = 0
+        n = len(text)
+        while pos < n:
+            idx = text.find(marker, pos)
+            if idx == -1:
+                normal_parts.append(text[pos:])
+                break
+            if idx > pos:
+                normal_parts.append(text[pos:idx])
+            after = idx + len(marker)
+            args_idx = text.find(self._args_marker, after)
+            brace_idx = text.find("{", after)
+            if args_idx != -1 and (brace_idx == -1 or args_idx < brace_idx):
+                sep_idx, sep_len = args_idx, len(self._args_marker)
+            elif brace_idx != -1:
+                sep_idx, sep_len = brace_idx, 0
+            else:
+                normal_parts.append(text[idx:])
+                break
+            name = text[after:sep_idx].strip()
+            arg_start = sep_idx + sep_len
+            while arg_start < n and text[arg_start].isspace():
+                arg_start += 1
+            if not name or arg_start >= n:
+                normal_parts.append(text[idx:])
+                break
+            try:
+                obj, end = json.JSONDecoder().raw_decode(text, arg_start)
+            except json.JSONDecodeError as e:
+                logger.warning(f"Failed to parse v15 tool arguments: {e}")
+                normal_parts.append(text[idx:])
+                break
+            raw_args = text[arg_start:end]
+            if name in indices or _should_forward_unknown_tool(name):
+                calls.append(
+                    ToolCallItem(
+                        tool_index=indices.get(name, -1),
+                        name=name,
+                        parameters=raw_args,
+                    )
+                )
+            pos = end
+        normal_text = " ".join(part.strip() for part in normal_parts if part.strip())
+        return StreamingParseResult(normal_text=normal_text, calls=calls)
 
-        :param text: The complete text containing [TOOL_CALLS] [...]
-        :return: The JSON array string or None if not found
-        """
-        start_idx = text.find(self.bot_token)
-        if start_idx == -1:
-            return None
+    def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
+        idx = text.find(self._marker)
+        if idx == -1:
+            return StreamingParseResult(normal_text=text, calls=[])
+        rest = text[idx + len(self._marker):].lstrip()
+        if rest.startswith(("[", "{")):
+            return self._legacy_detect_and_parse(text, tools)
+        return self._v15_detect_and_parse(text, tools)
 
-        # Start from the opening bracket after [TOOL_CALLS]
-        json_start = start_idx + len(self.bot_token) - 1  # -1 to include the opening bracket
-        bracket_count = 0
-        in_string = False
-        escape_next = False
+    def parse_streaming_increment(self, new_text: str, tools: List[Tool]) -> StreamingParseResult:
+        if self._format == "legacy":
+            return super().parse_streaming_increment(new_text, tools)
+        if self._format == "v15":
+            self._buffer += new_text
+            return self._v15_parse_stream(tools)
 
-        for i in range(json_start, len(text)):
-            char = text[i]
+        combined = self._buffer + new_text
+        marker = self._marker
+        idx = combined.find(marker)
+        if idx == -1:
+            hold = self._ends_with_partial_token(combined, marker)
+            if hold:
+                safe, self._buffer = combined[:-hold], combined[-hold:]
+            else:
+                safe, self._buffer = combined, ""
+            return StreamingParseResult(normal_text=safe) if safe else StreamingParseResult()
+        if idx > 0:
+            self._buffer = combined[idx:]
+            return StreamingParseResult(normal_text=combined[:idx])
+        rest = combined[len(marker):]
+        stripped = rest.lstrip()
+        if not stripped:
+            self._buffer = combined
+            return StreamingParseResult()
+        if stripped.startswith(("[", "{")):
+            self._format = "legacy"
+            self._buffer = ""
+            return super().parse_streaming_increment(combined, tools)
+        self._format = "v15"
+        self._buffer = combined
+        return self._v15_parse_stream(tools)
 
-            if escape_next:
-                escape_next = False
-                continue
+    def _v15_parse_stream(self, tools: List[Tool]) -> StreamingParseResult:
+        marker = self._marker
+        indices = self._get_tool_indices(tools)
+        while True:
+            if self._v15_state == "text":
+                buf = self._buffer
+                if not buf:
+                    return StreamingParseResult()
+                if buf.startswith(marker):
+                    self._buffer = buf[len(marker):]
+                    self._v15_state = "name"
+                    continue
+                idx = buf.find(marker)
+                if idx > 0:
+                    self._buffer = buf[idx:]
+                    return StreamingParseResult(normal_text=buf[:idx])
+                hold = self._ends_with_partial_token(buf, marker)
+                if hold:
+                    safe, self._buffer = buf[:-hold], buf[-hold:]
+                else:
+                    safe, self._buffer = buf, ""
+                return StreamingParseResult(normal_text=safe) if safe else StreamingParseResult()
 
-            if char == "\\":
-                escape_next = True
-                continue
+            if self._v15_state == "name":
+                buf = self._buffer
+                args_idx = buf.find(self._args_marker)
+                brace_idx = buf.find("{")
+                if args_idx != -1 and (brace_idx == -1 or args_idx < brace_idx):
+                    sep_idx, sep_len = args_idx, len(self._args_marker)
+                elif brace_idx != -1:
+                    sep_idx, sep_len = brace_idx, 0
+                else:
+                    return StreamingParseResult()
+                name = buf[:sep_idx].strip()
+                self._buffer = buf[sep_idx + sep_len:]
+                if not name:
+                    self._v15_state = "text"
+                    continue
+                if self.current_tool_id == -1:
+                    self.current_tool_id = 0
+                    self.streamed_args_for_tool.append("")
+                while len(self.streamed_args_for_tool) <= self.current_tool_id:
+                    self.streamed_args_for_tool.append("")
+                while len(self.prev_tool_call_arr) <= self.current_tool_id:
+                    self.prev_tool_call_arr.append({})
+                if not (name in indices or _should_forward_unknown_tool(name)):
+                    self._v15_state = "text"
+                    continue
+                self._v15_name = name
+                self._v15_args_text = ""
+                self._v15_args_emitted = 0
+                self._v15_state = "args"
+                self.current_tool_name_sent = True
+                self.prev_tool_call_arr[self.current_tool_id] = {"name": name, "arguments": None}
+                return StreamingParseResult(
+                    calls=[ToolCallItem(tool_index=self.current_tool_id, name=name, parameters="")]
+                )
 
-            if char == '"' and not escape_next:
-                in_string = not in_string
-                continue
+            # state == "args"
+            buf = self._buffer
+            self._buffer = ""
+            if not self._v15_args_text:
+                buf = buf.lstrip()
+                if not buf:
+                    return StreamingParseResult()
+            self._v15_args_text += buf
+            text = self._v15_args_text
+            start = len(text) - len(text.lstrip())
+            try:
+                obj, end = json.JSONDecoder().raw_decode(text, start)
+            except json.JSONDecodeError:
+                frag = text[self._v15_args_emitted:]
+                self._v15_args_emitted = len(text)
+                if frag:
+                    if self.current_tool_id < len(self.streamed_args_for_tool):
+                        self.streamed_args_for_tool[self.current_tool_id] += frag
+                    return StreamingParseResult(
+                        calls=[ToolCallItem(tool_index=self.current_tool_id, name=None, parameters=frag)]
+                    )
+                return StreamingParseResult()
+            frag = text[self._v15_args_emitted:end]
+            leftover = text[end:]
+            call_id = self.current_tool_id
+            self._buffer = leftover
+            self._v15_state = "text"
+            self._v15_args_text = ""
+            self._v15_args_emitted = 0
+            if call_id < len(self.prev_tool_call_arr):
+                self.prev_tool_call_arr[call_id] = {"name": self._v15_name, "arguments": obj}
+            self.current_tool_name_sent = False
+            self.current_tool_id += 1
+            if frag:
+                if call_id < len(self.streamed_args_for_tool):
+                    self.streamed_args_for_tool[call_id] += frag
+                return StreamingParseResult(
+                    calls=[ToolCallItem(tool_index=call_id, name=None, parameters=frag)]
+                )
+            if not leftover:
+                return StreamingParseResult()
+            # else process leftover (next call marker or trailing text)
 
-            if not in_string:
-                if char == "[":
-                    bracket_count += 1
-                elif char == "]":
-                    bracket_count -= 1
-                    if bracket_count == 0:
-                        return text[json_start : i + 1]
-
-        return None
+    def finish_streaming(self) -> str:
+        if self._format == "legacy":
+            return super().finish_streaming()
+        residual, self._buffer = self._buffer, ""
+        if not residual:
+            return ""
+        if self.current_tool_name_sent or self._v15_state != "text" or self.has_tool_call(residual):
+            return ""
+        return residual
 
 
 class Llama32Detector(BaseFormatDetector):

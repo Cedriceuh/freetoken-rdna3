@@ -106,6 +106,9 @@ _BANK_SCHEMAS: dict[str, tuple[str, ...]] = {
     # DeepSeek-V4 FP4: packed e2m1 codes + e8m0 per-32 block scales, no global scale
     # (4 banks). Read by DeepSeek-V4's own DS-FP4 grouped GEMV kernels via pool_bank_views().
     "ds_fp4": ("gate_up_packed", "gate_up_scale", "down_packed", "down_scale"),
+    # Mistral 5 Nano non-gated MXFP4 experts: w1 latent->intermediate, w2 intermediate->latent
+    # (roles match models/mistral5_nano/weight.py iter_expert_pieces), 29 layers x 512 experts.
+    "mistral_fp4": ("w1", "w1_scale", "w2", "w2_scale"),
     # OCP MXFP8: fp8-e4m3 weights gate_up [L*E, 2I, H] and down [L*E, H, I], e8m0 codes per 32 inputs of a row
     "mxfp8": ("gate_up", "gate_up_scale", "down", "down_scale"),
 }
@@ -125,6 +128,7 @@ _BANK_BYTES_PER_EXPERT = {
     "nvfp4": lambda H, I: 2 * I * (H // 2 + H // 16 + 4) + H * (I // 2 + I // 16 + 4),
     "mxfp4": lambda H, I: 2 * I * (H // 2 + H // 32 + 2) + H * (I // 2 + I // 32 + 2),
     "ds_fp4": lambda H, I: 2 * I * (H // 2 + H // 32) + H * (I // 2 + I // 32),
+    "mistral_fp4": lambda H, I: I * (H // 2 + H // 32) + H * (I // 2 + I // 32),
     "mxfp8": lambda H, I: 2 * I * (H + H // 32) + H * (I + I // 32),
 }
 
@@ -1749,8 +1753,18 @@ def iter_offload_moe_layers(model) -> Iterator:
     return (layer for layer in iter_moe_layers(model) if isinstance(layer, OffloadMoELayer))
 
 
+def order_moe_layers(layers, num_layers: int) -> list:
+    """Sort MoE layers by their bank slot id, checking that the slots cover ``0..num_layers-1``."""
+    layers = list(layers)
+    ids = [getattr(layer, "layer_id", None) for layer in layers]
+    valid = None not in ids and len(ids) == num_layers and sorted(ids) == list(range(num_layers))
+    if not valid:
+        raise ValueError(f"MoE layers' bank slot ids {ids} do not cover the {num_layers} expert bank layers")
+    return sorted(layers, key=lambda layer: layer.layer_id)
+
+
 def attach_offload_moe_cache(model, cache: OffloadMoeCache) -> list:
-    layers = list(iter_offload_moe_layers(model))
+    layers = order_moe_layers(iter_offload_moe_layers(model), cache.num_layers)
     for layer in layers:
         layer.offload_cache = cache
     return layers
