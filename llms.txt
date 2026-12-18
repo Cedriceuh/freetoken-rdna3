@@ -3,8 +3,8 @@
 > A tuned build of the FreeToken Mixture-of-Experts inference engine for AMD Radeon RX 7900 XTX / 7900 XT (RDNA3,
 > gfx1100, ROCm), serving Qwen3.8-Flash-Next (125B-parameter MoE) from its NVFP4 checkpoint or an EXL3 checkpoint at
 > 3.05 bits per weight, on one or two consumer GPUs, with an OpenAI- and Anthropic-compatible API; the same
-> profiles serve Qwen4-35B-A3B (NVFP4) and Mistral 5 Nano (95B, MXFP4 experts, two cards), and ERNIE 5.5 Flash
-> Preview (280B, Q3_K_M GGUF) keeps a server and profiles of its own. The figures below are Qwen3.8-Flash-Next's. With NVFP4
+> profiles serve Qwen4-35B-A3B (NVFP4) and Mistral 5 Nano (95B, MXFP4 experts, two cards). The figures below are
+> Qwen3.8-Flash-Next's. With NVFP4
 > on an RX 7900 XTX + RX 7900 XT and the model's MTP head drafting tokens (on by default): 122 tok/s decode at the
 > sampling `rdna3/serve.sh` gives (79 without the head), 115-142 tok/s greedy up to 260k tokens of context, 2.29 s to
 > read a cold 8.3k-token prompt (~3640 tok/s), up to 4 concurrent requests; locks ~85 GiB of system RAM for this model.
@@ -44,11 +44,6 @@ build).
   aggregate, 66.5 GiB) and a native 1M host-K/V profile (70.1 GiB; staged 1M prefill 2,536.3 s / 410 tok/s), its
   options and limits.
 
-- [ERNIE 5.5 Flash Preview](docs/rdna3/ernie55.md): the 280B MoE from its Q3_K_M GGUF on the two
-  cards, split by layers (a process a card) -- why the engine's tensor parallel does not fit it, how to run it,
-  the measured prefill (612 tok/s on a 29k-token prompt) and decode (22-26 tok/s solo, 36-38 for two requests
-  together), and its layouts from 2 requests of 32k tokens to 3 of 262k.
-
 - [README](README.md): what it is, which model, what you need, quick start, what you can do, which profile and checkpoint, what the options cost, speed
 - [Getting started](docs/rdna3/getting-started.md): machine check (`serve.sh --check`), host settings, image build, model download (`rdna3/download.sh`), first run, options, clients (OpenCode, Claude Code, Python), systemd, updating
 - [Profiles](docs/rdna3/profiles.md): every setting of each hardware profile, why, and how to adapt to other cards
@@ -85,7 +80,6 @@ build).
 - [kernel/triton/exl3.py](python/freetoken/kernel/triton/exl3.py) + [layers/quantization/exl3_codec.py](python/freetoken/layers/quantization/exl3_codec.py): EXL3 checkpoints: trellis kernels for gfx1100 and the torch reference; [models/exl3_weights.py](python/freetoken/models/exl3_weights.py) loads them
 - [models/qwen4_exp/](python/freetoken/models/qwen4_exp/): Qwen3.8-Flash-Next and Qwen4-35B-A3B (tensor-parallel port, PLE)
 - [models/mistral5_nano/](python/freetoken/models/mistral5_nano/): Mistral 5 Nano (GDP/SDSA model, MXFP4 experts, reference and MTP draft)
-- [models/ernie55/](python/freetoken/models/ernie55/): ERNIE 5.5 Flash Preview and its server (`pair_server.py`, a layer split with a process a card)
 - [engine/engine.py](python/freetoken/engine/engine.py): memory planning, rank token broadcast, int8 conversion
 - [rdna3/tests/](rdna3/tests/), [rdna3/bench/](rdna3/bench/): GPU checks and micro-benchmarks; `rdna3/bench/quick_bench.py` measures a running server
 

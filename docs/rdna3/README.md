@@ -21,8 +21,6 @@ connected to it.
 | sync with upstream, release | [maintaining.md](maintaining.md), [changes-from-upstream.md](changes-from-upstream.md) |
 | see who wrote what | [credits.md](credits.md) |
 
-ERNIE 5.5 Flash Preview (280B, a server of its own) is kept in [ernie55.md](ernie55.md).
-
 Upstream FreeToken's own documentation is in the parent directory ([install](../install.md), [CLI](../cli.md),
 [models](../models.md), [quickstart](../quickstart.md)); its install guides are not how this build is installed: use
 [getting-started.md](getting-started.md).

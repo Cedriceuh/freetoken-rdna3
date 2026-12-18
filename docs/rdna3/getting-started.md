@@ -6,8 +6,7 @@ how to check that it worked. The two downloads (a 25 GB base image, a 47-135 GB 
 The steps below use Qwen3.8-Flash-Next. Qwen4-35B-A3B, the 35B model of the same family, follows the same steps with
 `rdna3/download.sh qwen4-35b` and `--model ~/models/Qwen4-35B-A3B-NVFP4`: a 47 GB download and 32 GiB of RAM locked on
 two cards, 26 on one ([qwen4-35b.md](qwen4-35b.md)). Mistral 5 Nano has its own two-card profiles and steps
-([mistral5-nano.md](mistral5-nano.md)). ERNIE 5.5 Flash Preview also has a server of its own
-([ernie55.md](ernie55.md)).
+([mistral5-nano.md](mistral5-nano.md)).
 
 ## 1. Check your machine
 
