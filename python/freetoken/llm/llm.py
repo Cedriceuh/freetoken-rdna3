@@ -37,7 +37,7 @@ class LLM(Scheduler):
             **kwargs,
         )
         super().__init__(config)
-        self.pending_requests: List[Tuple[List[int] | str, SamplingParams, List[bytes] | None]] = []
+        self.pending_requests: List[Tuple[List[int] | str, SamplingParams, List[bytes] | None, object | None]] = []
         self.status_map: Dict[int, RequestStatus] = {}
         self.counter = 0
         from freetoken.mm.processor import get_mm_processor
@@ -55,7 +55,7 @@ class LLM(Scheduler):
             raise RequestAllFinished()
         results: List[BaseBackendMsg] = []
         added, sum_input_len = 0, 0
-        for tokens_or_prompt, sampling_params, images in self.pending_requests:
+        for tokens_or_prompt, sampling_params, images, mm_result in self.pending_requests:
             if sum_input_len >= self.prefill_budget:
                 break
             input_ids = self._tokenize_one(tokens_or_prompt)
@@ -63,7 +63,7 @@ class LLM(Scheduler):
             if images:
                 if self._mm_processor is None:
                     raise ValueError("image input is not supported for this model")
-                r = self._mm_processor.apply(input_ids, images)
+                r = mm_result if mm_result is not None else self._mm_processor.apply(input_ids, images)
                 input_ids = r.input_ids
                 msg = UserMsg(
                     uid=0,
@@ -104,8 +104,10 @@ class LLM(Scheduler):
         prompts: List[str] | List[List[int]],
         sampling_params: List[SamplingParams] | SamplingParams,
         images: List[List[bytes] | None] | None = None,
+        mm_results: List[object | None] | None = None,
     ) -> List[Dict[str, str | List[int]]]:
-        """Offline generation; images is aligned with prompts: the raw image files of each prompt in placeholder order, or None."""
+        """Offline generation; images is aligned with prompts: the raw image files of each prompt in placeholder order, or None.
+        mm_results optionally carries an already computed MMProcessor.apply result per prompt to avoid processing images twice."""
         self.pending_requests = []
         self.status_map = {}
         self.counter = 0
@@ -113,8 +115,10 @@ class LLM(Scheduler):
             sampling_params = [sampling_params] * len(prompts)
         if images is None:
             images = [None] * len(prompts)
-        for prompt, sp, imgs in zip(prompts, sampling_params, images, strict=True):
-            self.pending_requests.append((prompt, sp, imgs))
+        if mm_results is None:
+            mm_results = [None] * len(prompts)
+        for prompt, sp, imgs, mmr in zip(prompts, sampling_params, images, mm_results, strict=True):
+            self.pending_requests.append((prompt, sp, imgs, mmr))
         try:
             self.run_forever()
         except RequestAllFinished:

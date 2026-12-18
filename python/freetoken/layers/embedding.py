@@ -262,6 +262,12 @@ class ParallelLMHead(VocabParallelEmbedding):
         bs = batch.size
         if _DUMP_DIR and batch.is_prefill:
             self._dump_prompt_topk(x)
+        if batch.is_prefill:
+            # decision readout: the caller asked for logits at selected prompt rows (no effect when unset)
+            slots = getattr(batch, "decision_slots", None)
+            if slots is not None and len(slots):
+                idx = torch.as_tensor(slots, dtype=torch.long, device=x.device)
+                batch.decision_logits = self.logits(x[idx].contiguous())
         if export_hidden and (features := getattr(batch, "features", None)) is not None:
             features.final_hidden(x)
         if batch.is_prefill and x.shape[0] > bs:  # bs rows: one per request already (the MTP head picks its own)
