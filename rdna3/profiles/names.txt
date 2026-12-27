@@ -1,0 +1,18 @@
+# Names for fixed setups: rdna3/serve.sh NAME --model DIR. None is needed: without one, serve.sh takes the settings from
+# the model, the cards, --agents and --ctx. A line: the name, its settings file, the VRAM of each card in GiB, then the
+# values that replace the file's (an empty one removes the setting).
+xtx                          one-card                 24
+xt                           one-card                 20
+gre                          one-card                 16
+xtx-4req                     one-card                 24     REQUESTS=4
+xt-4req                      one-card                 20     REQUESTS=4
+xtx-xt                       two-cards                24,20
+xtx-xtx                      two-cards                24,24
+xt-xt                        two-cards                20,20
+xtx-xt-4x262k                two-cards                24,20  KV=ram KV_TOKENS=1050000
+xtx-xt-1m                    two-cards                24,20  KV=ram CTX=1000000 MEMORY_RATIO=0.80 EXL3_RATIO= FREETOKEN_NVFP4_PREFILL_BLOCK= FREETOKEN_ROPE_MAX_POSITION=1048576 FREETOKEN_INT8_ROWS_MAX= FREETOKEN_DECODE_INTERLEAVE= FREETOKEN_DECODE_INTERLEAVE_LONG= FREETOKEN_SPEC_BS_MAX=4 FREETOKEN_SPEC_BS_DEEP=2 FREETOKEN_SPEC_STEP_COSTS=
+mistral5-nano-xtx            mistral5-nano-one-card   24
+mistral5-nano-xt             mistral5-nano-one-card   20
+mistral5-nano-xtx-xt         mistral5-nano-two-cards  24,20  KV_TOKENS=262144
+mistral5-nano-xtx-xt-4x262k  mistral5-nano-two-cards  24,20  KV=ram KV_TOKENS=1050000
+mistral5-nano-xtx-xt-1m      mistral5-nano-two-cards  24,20  KV=ram CTX=1048576 KV_TOKENS=1048576

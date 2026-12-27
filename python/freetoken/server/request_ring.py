@@ -24,6 +24,8 @@ class RequestRecord:
     completion_tokens: int | None
     stream: bool | None
     error: str | None
+    # the part of the prompt the prefix cache held: prompt_tokens - cached_tokens were read. None: not a generation
+    cached_tokens: int | None = None
 
 
 class RequestRing:

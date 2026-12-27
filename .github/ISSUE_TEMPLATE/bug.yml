@@ -11,8 +11,8 @@ body:
   - type: textarea
     id: command
     attributes:
-      label: Profile and exact command
-      description: "The output of `rdna3/serve.sh <profile> --model <dir> --dry-run` (plus any option you changed)."
+      label: Exact command
+      description: "The command you ran, and its output with `--dry-run` added (`rdna3/serve.sh --model <dir> ... --dry-run`)."
       render: shell
     validations:
       required: true

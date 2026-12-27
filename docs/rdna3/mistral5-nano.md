@@ -2,7 +2,7 @@
 
 Mistral 5 Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, model type `mistral_large5`) is a 95B-parameter mixture of
 experts with about 7B active per token. The checkpoint is 59 GiB on disk: BF16 dense weights and MXFP4 routed experts.
-`ft serve` and `rdna3/serve.sh` run it like the other models, from profiles of its own, on one card or on two.
+`ft serve` and `rdna3/serve.sh` run it like the other models, on one card or on two.
 
 It reads and writes **text only** here: the checkpoint also has a vision encoder, which this build does not serve.
 
@@ -10,19 +10,19 @@ It reads and writes **text only** here: the checkpoint also has a vision encoder
 
 ```bash
 rdna3/download.sh mistral5-nano                     # 59 GiB into ~/models/NemoChonk-Nano-95B-A7B-Preview
-rdna3/serve.sh --check --model ~/models/NemoChonk-Nano-95B-A7B-Preview               # the profile for your cards
-rdna3/serve.sh mistral5-nano-xtx-xt --model ~/models/NemoChonk-Nano-95B-A7B-Preview
+rdna3/serve.sh --check --model ~/models/NemoChonk-Nano-95B-A7B-Preview      # what fits in your RAM
+rdna3/serve.sh --model ~/models/NemoChonk-Nano-95B-A7B-Preview              # two cards or one
+rdna3/serve.sh --model ~/models/NemoChonk-Nano-95B-A7B-Preview --agents 4   # four concurrent requests of 262,144 each
 ```
 
-| Profile | Cards | Context | Requests at once | RAM locked |
+| Cards | Options | Context | Requests at once | RAM locked |
 |---|---|---:|---:|---:|
-| `mistral5-nano-xtx-xt` | RX 7900 XTX + XT | 262,144, shared by the requests | 4 | 54 GiB |
-| `mistral5-nano-xtx-xt-4x262k` | RX 7900 XTX + XT | 262,144 each | 4 (`--agents N`: another count) | 63 GiB |
-| `mistral5-nano-xtx-xt-1m` | RX 7900 XTX + XT | 1,048,576, shared by the requests | 4 | 63 GiB |
-| `mistral5-nano-xtx` | RX 7900 XTX | 131,072 (262,144 with `--ctx 262144`) | 1 | 52 GiB |
-| `mistral5-nano-xt` | RX 7900 XT | 131,072 (262,144 with `--ctx 262144`) | 1 | 52 GiB |
+| RX 7900 XTX + XT | | 262,144, shared by the requests | 4 | 54 GiB |
+| RX 7900 XTX + XT | `--agents 4` | 262,144 each | 4 | 63 GiB |
+| RX 7900 XTX + XT | `--ctx 1048576` | 1,048,576, shared by the requests | 4 | 63 GiB |
+| one RX 7900 XTX or XT | | 131,072 (262,144 with `--ctx 262144`) | 1 | 52 GiB |
 
-The `-4x262k` and `-1m` profiles keep the attention's K/V in RAM, the others in VRAM. The server reports the model name
+The attention's K/V is in VRAM up to 262,144 tokens in all, in RAM past that. The server reports the model name
 `mistral5-nano` (`--served-name` changes it). `reasoning_effort` is `low`, `high` or `max` (`high` unless a request sets
 it); the model always thinks before it answers. Tool calls work through the OpenAI and Anthropic APIs.
 `--no-mtp` turns the draft head off.
@@ -33,7 +33,7 @@ One request at a time, on a conversation that grows to the full context
 ([method](benchmarks.md#how-the-numbers-are-taken); this model's thoughts are counted with its answers). "Reading" is a
 new part of the prompt, "agent turn" the wait before the first token when ~1k tokens are added.
 
-**RX 7900 XTX + RX 7900 XT**, `mistral5-nano-xtx-xt`
+**RX 7900 XTX + RX 7900 XT**
 
 | Context | Writing | Reading | Agent turn |
 |---:|---:|---:|---:|
@@ -48,7 +48,7 @@ new part of the prompt, "agent turn" the wait before the first token when ~1k to
 | 207k | 142 tok/s | 6,160 tok/s | 1.07 s |
 | 260k | 138 tok/s | 5,870 tok/s | 1.26 s |
 
-**One RX 7900 XTX**, `mistral5-nano-xtx`
+**One RX 7900 XTX**
 
 | Context | Writing | Reading | Agent turn |
 |---:|---:|---:|---:|
@@ -60,7 +60,7 @@ new part of the prompt, "agent turn" the wait before the first token when ~1k to
 | 87k | 92 tok/s | 4,120 tok/s | 1.04 s |
 | 124k | 92 tok/s | 4,090 tok/s | 1.17 s |
 
-**One RX 7900 XT**, `mistral5-nano-xt`
+**One RX 7900 XT**
 
 | Context | Writing | Reading | Agent turn |
 |---:|---:|---:|---:|
@@ -78,20 +78,20 @@ Eight unrelated prompts, 256 tokens written for each (mean, range):
 
 | | temperature 0 |
 |---|---:|
-| `mistral5-nano-xtx-xt` | 142 tok/s (130-154) |
-| `mistral5-nano-xtx-xt-4x262k` | 140 tok/s (127-154) |
-| `mistral5-nano-xtx` | 81 tok/s (75-90) |
-| `mistral5-nano-xt` | 68 tok/s (63-75) |
+| XTX + XT | 142 tok/s (130-154) |
+| XTX + XT, `--agents 4` | 140 tok/s (127-154) |
+| XTX | 81 tok/s (75-90) |
+| XT | 68 tok/s (63-75) |
 
 With `--ctx 262144`, one card goes on to 260k tokens (one pass). The XTX then writes at 83-92 tok/s, reads at 3,000-4,130
 and answers an agent turn in 0.78-1.69 s; the XT writes at 68-75 tok/s, reads at 3,180-3,800 and takes 0.87-1.78 s.
 
-Several at once on `mistral5-nano-xtx-xt-4x262k`: two conversations write at 88 tok/s each (177 in all), four at 61
+Several at once with `--agents 4`: two conversations write at 88 tok/s each (177 in all), four at 61
 each (243), four with ~12k tokens of context each at 57 (228).
 
 ### At 1M tokens
 
-On `mistral5-nano-xtx-xt-1m`, a prompt of 901,038 tokens is read in 197 s (4,572 tok/s). The model then gave back a code
+With `--ctx 1048576`, a prompt of 901,038 tokens is read in 197 s (4,572 tok/s). The model then gave back a code
 planted in it, wrote at 116-132 tok/s and answered a follow-up in 3.1 s. Prompts of 173-185k tokens are read at 7,433 tok/s.
 
 ## Precision
@@ -105,8 +105,8 @@ Nothing here is bit-exact with the checkpoint's own precision:
 - **The kernels** add in another order than the reference (`FREETOKEN_MISTRAL_FUSED`).
 - **The draft head** does not change the distribution of the answers, but a greedy answer may differ from plain decode.
 
-The server passes 25 checks of 25 on every profile measured above (arithmetic, facts, codes planted at 6k and 30k tokens,
-code, tool calls). On the maintainers' agentic benchmark (29 planted bugs), `mistral5-nano-xtx-xt-4x262k` fixed 18 (one run).
+The server passes 25 checks of 25 on every setup measured above (arithmetic, facts, codes planted at 6k and 30k tokens,
+code, tool calls). On the maintainers' agentic benchmark (29 planted bugs), the XTX + XT with `--agents 4` fixed 18 (one run).
 
 ## Contexts, prefix cache and memory
 

@@ -3,7 +3,8 @@
 > A tuned build of the FreeToken Mixture-of-Experts inference engine for AMD Radeon RX 7900 XTX / 7900 XT (RDNA3,
 > gfx1100, ROCm), serving Qwen3.8-Flash-Next (125B-parameter MoE) from its NVFP4 checkpoint or an EXL3 checkpoint at
 > 3.05 bits per weight, on one or two consumer GPUs, with an OpenAI- and Anthropic-compatible API; the same
-> profiles serve Qwen4-35B-A3B (NVFP4), and Mistral 5 Nano (95B, MXFP4 experts) has profiles of its own. The figures
+> settings serve Qwen4-35B-A3B (NVFP4), and Mistral 5 Nano (95B, MXFP4 experts) has its own.
+> `rdna3/serve.sh --model DIR [--agents N] [--ctx C]` starts any of them on the cards it finds. The figures
 > below are Qwen3.8-Flash-Next's. With NVFP4 on an RX 7900 XTX + RX 7900 XT and the model's MTP head drafting tokens
 > (on by default): 122 tok/s decode at the sampling `rdna3/serve.sh` gives (79 without the head), 115-142 tok/s greedy up to 260k tokens of context, 2.29 s to
 > read a cold 8.3k-token prompt (~3640 tok/s), up to 4 concurrent requests; locks ~85 GiB of system RAM for this model.
@@ -28,25 +29,25 @@ build).
 
 ## Docs
 
-- [Qwen3.8-Flash-Next](docs/rdna3/qwen3.8-flash-next.md): the model page of the 125B model the profiles are written
-  for -- how to run it, what each profile holds and in how much RAM with NVFP4 and EXL3 3.05 bpw, its speeds, four
+- [Qwen3.8-Flash-Next](docs/rdna3/qwen3.8-flash-next.md): the model page of the 125B model the settings are tuned
+  for -- how to run it, what each setup holds and in how much RAM with NVFP4 and EXL3 3.05 bpw, its speeds, four
   262k conversations and one of 1M measured, quality to 988k.
 
-- [Qwen4-35B-A3B](docs/rdna3/qwen4-35b.md): the 35B model of the same family from its NVFP4 checkpoint, on the same
-  profiles -- how to run it, the measured speeds (greedy decode 181-281 tok/s from 9k to 260k tokens on two cards,
+- [Qwen4-35B-A3B](docs/rdna3/qwen4-35b.md): the 35B model of the same family from its NVFP4 checkpoint, with the same
+  settings -- how to run it, the measured speeds (greedy decode 181-281 tok/s from 9k to 260k tokens on two cards,
   156-179 on an XTX and 138-157 on an XT up to 124k; reading at 6.0-7.0k, 4.8-5.2k and 4.4-4.7k tok/s) and memory
   (four 262k conversations in ~47 GiB of RAM, six in 58, six of 500k or three of 1M in 88; 26 GiB on one card).
 
 - [Mistral 5 Nano](docs/rdna3/mistral5-nano.md): the 95B MoE from its MXFP4 checkpoint, text only, on the two cards or on
   one: 138-150 tok/s decode and 5,870-8,220 tok/s of prompt up to 260k tokens of context on the XTX + XT, 54 GiB of RAM;
-  four conversations of 262k in 63 GiB, or 1M tokens as trained; its profiles, precision and limits.
+  four conversations of 262k in 63 GiB, or 1M tokens as trained; its precision and limits.
 
-- [README](README.md): what it is, which model, what you need, quick start, what you can do, which profile and checkpoint, what the options cost, speed
-- [Getting started](docs/rdna3/getting-started.md): machine check (`serve.sh --check`), host settings, image build, model download (`rdna3/download.sh`), first run, options, clients (OpenCode, Claude Code, Python), systemd, updating
-- [Profiles](docs/rdna3/profiles.md): every setting of each hardware profile, why, and how to adapt to other cards
+- [README](README.md): what it is, which model, what you need, quick start, what you can do, contexts and concurrent requests, what the options cost, speed
+- [Getting started](docs/rdna3/getting-started.md): machine check (`serve.sh --check`), host settings, image build, model download (`rdna3/download.sh`), first run, the web page (`rdna3/ui.py`), options, clients (OpenCode, Claude Code, Python), systemd, updating
+- [Profiles](docs/rdna3/profiles.md): where the settings of a start come from (the model, the cards, `--agents`, `--ctx`), each one and why, the names of fixed setups, other cards
 - [Options](docs/rdna3/options.md): first a table of what each launcher flag and profile setting costs in system RAM and VRAM, then the environment variables a user or a profile sets, default, measured effect, exactness
 - [Options, internals](docs/rdna3/options-internals.md): the kernel and path switches that are on by default, each with its measured effect and exactness; to bisect a problem, not to run a server
-- [Benchmarks](docs/rdna3/benchmarks.md): method, depth sweeps per profile, parallel agents, precision, memory
+- [Benchmarks](docs/rdna3/benchmarks.md): method, depth sweeps per setup, parallel agents, precision, memory
 - [How it works](docs/rdna3/how-it-works.md): memory layout, decode step, split, all-reduce, prefill, sampler, RAM tier, EXL3 checkpoints
 - [Decisions](docs/rdna3/decisions.md): each design choice with alternatives, pros, cons and the deciding measurement
 - [Journey](docs/rdna3/journey.md): dated, chronological record of what was tried, kept and dropped, with numbers (the only dated page)
@@ -55,7 +56,7 @@ build).
 - [Testing](docs/rdna3/testing.md): CPU suite, GPU checks, micro-benchmarks, the release validation procedure
 - [Maintaining](docs/rdna3/maintaining.md): relation to upstream, sync and release procedure
 - [Changes from upstream](docs/rdna3/changes-from-upstream.md): every modified file with the reason
-- [Long context](docs/rdna3/long-context.md): the K/V in host RAM: how the context of one conversation, the pool and the requests at once fit together (`--agents N`, `--ctx C`), what it costs, how it works; the figures are on each model's page
+- [Long context](docs/rdna3/long-context.md): the K/V in host RAM: how the context of one request, the pool and the requests at once fit together (`--agents N`, `--ctx C`), what it costs, how it works; the figures are on each model's page
 - [CPU experts](docs/rdna3/cpu-experts.md): `--hybrid`, the CPU computing part of the expert misses: when it pays, what it costs
 - [Credits](docs/rdna3/credits.md): who wrote what
 - [Docs index and glossary](docs/rdna3/README.md): the pages above by what you want to do, and the terms they use

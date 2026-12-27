@@ -14,4 +14,4 @@ jobs:
       - name: Shell scripts parse
         run: for f in rdna3/*.sh rdna3/tools/*.sh rdna3/tests/*.sh; do bash -n "$f"; done
       - name: Python scripts compile
-        run: python3 -m py_compile rdna3/bench/*.py rdna3/tests/*.py rdna3/tools/*.py
+        run: python3 -m py_compile rdna3/*.py rdna3/bench/*.py rdna3/tests/*.py rdna3/tools/*.py

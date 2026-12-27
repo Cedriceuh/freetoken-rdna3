@@ -1,47 +1,55 @@
 #!/usr/bin/env bash
-# Serve a model with the freetoken-rdna3 image and one of the profiles in rdna3/profiles/.
+# Serve a model with the freetoken-rdna3 image, on one card or two.
 #
-#   rdna3/serve.sh <profile> --model DIR [options] [-- extra ft serve flags]
-#   rdna3/serve.sh --list              the profiles: GPUs, context, K/V pool, measured or not, first comment line
+#   rdna3/serve.sh --model DIR [options] [-- extra ft serve flags]
+#   rdna3/serve.sh NAME --model DIR    a fixed setup by its name (--list), with the same options
+#   rdna3/serve.sh --check [--model DIR] [NAME] [options]
+#                                      check this machine (driver, Docker, image, GPUs, host settings, the checkpoint) and
+#                                      say what fits in its RAM; changes nothing
+#   rdna3/serve.sh --list              the names: VRAM of each card, context, K/V pool, requests at once
 #   rdna3/serve.sh --list-gpus         the GPUs, as HIP numbers them (index, PCI address, VRAM, model)
-#   rdna3/serve.sh --check [--model DIR] [profile]
-#                                      check this machine (driver, Docker, image, GPUs, host settings, the
-#                                      checkpoint), suggest a profile and say what fits in its RAM; changes nothing
+#   rdna3/ui.py                        the same choices on a local web page, with a monitor
+#
+# The settings come from rdna3/profiles, by the model, the cards, --agents and --ctx (docs/rdna3/profiles.md).
 #
 # options:
-#   --model DIR        checkpoint directory (e.g. .../Qwen3.8-Flash-Next-NVFP4), mounted read-only
+#   --model DIR        checkpoint directory (e.g. .../Qwen3.8-Flash-Next-NVFP4), mounted read-only, or a .gguf file
+#   --gpus LIST        the card or the two cards to use, by HIP index, rank 0 (the larger one) first. Default: the two
+#                      largest, or the only one
+#   --agents N         N concurrent requests, each with room for --ctx tokens. Default: one on one card; on two, four that
+#                      share one --ctx. Past 262,144 tokens in all the K/V goes to host RAM (docs/rdna3/long-context.md)
+#   --ctx N            context length of one request (default: 131,072 tokens on one card, 262,144 on two)
 #   --port N           HTTP port (default 1919): OpenAI-compatible API at http://HOST:N/v1
 #   --host ADDR        bind address (default 127.0.0.1; 0.0.0.0 to serve your LAN)
-#   --ctx N            context length of one request (default: the profile's CTX)
-#   --agents N         with xtx-xt-4x262k (the K/V in RAM): N conversations of --ctx tokens held at once. Sizes the K/V
-#                      pool (N x the context), lets N requests run together past the profile's 4, and says what RAM
-#                      it locks; `--check --agents N --ctx C` tells whether this machine holds it
-#                      (docs/rdna3/long-context.md#how-many-conversations-at-which-context)
-#   --gpus LIST        HIP_VISIBLE_DEVICES, rank 0 first (default: a one-card profile takes the smallest card with the
-#                      profile's VRAM_GIB, a multi-card one the largest cards, largest first)
 #   --image REF        image to run (default freetoken-rdna3:latest, built with Dockerfile.rdna3)
 #   --name NAME        container name (default freetoken-rdna3)
 #   --served-name ID   model id the API reports (default qwen3.8-flash-next; qwen4-35b-a3b for a Qwen4-35B-A3B checkpoint)
-#   --memory SIZE      container RAM limit (default: the profile's MEMORY)
-#   --vision           accept image input: builds the vision tower on rank 0 (measured on xtx-xt, xtx and xt:
+#   --max-ram GIB      the most RAM the server may take, in GiB: refuses a setup that does not fit in it, limits the
+#                      container to it and loads the experts one file at a time (a slower start; the parallel loader
+#                      takes more for a moment than the server does afterwards). Less than usual leaves room for other
+#                      programs; more (up to 6 GiB under the machine's RAM) is for a machine kept for the server.
+#                      `--check --max-ram 64` says what fits
+#   --memory SIZE      container RAM limit (default: the settings' MEMORY): a ceiling alone, a server that passes it is
+#                      killed
+#   --vision           accept image input: builds the vision tower on rank 0 (measured on two cards and on one:
 #                      docs/rdna3/benchmarks.md); images are scaled down to 1024 tokens (one per 32x32 pixels),
 #                      `-- --image-max-tokens N` changes it
-#   --low-ram          for a machine with ~64 GB of RAM and an EXL3 3.05 bpw checkpoint (the profiles with the K/V in
-#                      VRAM: xtx-xt, xtx, xt): no RAM tier (a conversation pushed off the GPUs is read again when it
-#                      comes back), the experts loaded one file at a time, the container limited to the machine's RAM
-#                      minus 6 GiB; ~52 GiB locked on two cards, ~47 on one (docs/rdna3/limits.md)
-#   --no-mtp           decode without the MTP draft head the profiles except gre turn on (it speeds up a request alone,
-#                      up to four at once on xtx-xt and its K/V-in-RAM variants; docs/rdna3/limits.md)
+#   --low-ram          for a machine with ~64 GB of RAM and an EXL3 3.05 bpw checkpoint, with the K/V in VRAM: no RAM tier
+#                      (a conversation pushed off the GPUs is read again when it comes back), the experts loaded one file
+#                      at a time, the container limited to the machine's RAM minus 6 GiB; ~52 GiB locked on two cards,
+#                      ~47 on one (docs/rdna3/limits.md)
+#   --no-mtp           decode without the MTP draft head (it speeds up a request alone, and up to four at once on two
+#                      cards; docs/rdna3/limits.md)
 #   --hybrid           compute part of each decode step's expert misses on the CPU instead of copying them (off by
-#                      default, NVFP4: +46 % on xtx, +51 % on xt, on xtx-xt +2 % for one request and +15 % with 4;
-#                      EXL3: +5 % on xtx, even on xtx-xt; docs/rdna3/cpu-experts.md)
+#                      default, NVFP4: +46 % on an RX 7900 XTX, +51 % on an XT, on the two +2 % for one request and +15 %
+#                      with 4; EXL3: +5 % on an XTX, even on the two; docs/rdna3/cpu-experts.md)
 #   --dry-run          print the docker command instead of running it
 #
 # Requests that send no temperature get 0.6 (`ft serve --default-temperature 0.6`; the checkpoint's generation_config
 # says 1.0): `-- --default-temperature T` changes it.
 #
 # The kernel cache (JIT + autotune results) lives in a docker volume named after the image id, so it is built once
-# per image. See docs/rdna3/getting-started.md and docs/rdna3/profiles.md.
+# per image. See docs/rdna3/getting-started.md.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DOCKER="$(command -v docker || echo docker)"
@@ -49,7 +57,7 @@ DOCKER="$(command -v docker || echo docker)"
 MEMINFO="${SERVE_SH_MEMINFO:-/proc/meminfo}" KFD_NODES="${SERVE_SH_KFD_NODES:-/sys/class/kfd/kfd/topology/nodes}"
 KFD_DEV="${SERVE_SH_KFD_DEV:-/dev/kfd}"
 image="freetoken-rdna3:latest" name="freetoken-rdna3" served="qwen3.8-flash-next" host=127.0.0.1 port=1919
-model="" ctx="" agents="" gpus="" memory="" dry="" no_mtp="" hybrid="" low_ram="" profile="" check="" extra=() mm_args=(--text-model-only)
+model="" ctx="" agents="" gpus="" memory="" dry="" no_mtp="" hybrid="" low_ram="" max_ram="" profile="" check="" kind="" extra=() mm_args=(--text-model-only)
 
 list_gpus() {  # "hip_index vram_bytes pci_address gfx_arch simd_count" per GPU, from the kernel's KFD topology (no GPU
   # context opened): HIP numbers the GPU nodes in topology order
@@ -87,18 +95,6 @@ card_name() {  # $1 = one list_gpus line: its gfx arch, after the RX 7900 model 
 pval() {  # value of KEY $2 in profile file $1, without quotes or trailing comment (default $3)
   awk -F= -v k="$2" -v d="$3" '$1 == k { v = $2; sub(/[ \t]*#.*/, "", v); gsub(/"/, "", v); print v; f = 1; exit }
                                  END { if (!f) print d }' "$1"
-}
-
-profile_fits() {  # $1 = profile file: true if this machine's GPUs meet its GPUS and VRAM_GIB (the automatic choice's rule)
-  local g r m
-  local -a vram cards
-  g=$(pval "$1" GPUS 1); read -r -a vram <<< "$(pval "$1" VRAM_GIB 0)"
-  mapfile -t cards < <(pick_gpus | sort -k2,2nr)
-  [ "${#cards[@]}" -ge "$g" ] || return 1
-  for ((r = 0; r < g; r++)); do
-    m="${vram[$r]:-${vram[0]}}"
-    LC_ALL=C awk -v v="$(cut -d' ' -f2 <<< "${cards[$r]}")" -v m="$m" 'BEGIN { exit !(v >= m * 1073741824 * 0.97) }' || return 1
-  done
 }
 
 pair_fits() {  # $1 = an ENTRY=pair profile: true if the machine's cards meet its VRAM_GIB in any order
@@ -139,19 +135,42 @@ ckpt_label() { case "$1" in nvfp4) echo NVFP4 ;; nvfp4-35b) echo "Qwen4-35B-A3B 
 # 2.2 GiB; NVFP4 3 x 262k: 94.9-95.2 GiB locked without them, 97.0-97.6 with; xtx-xt: 84.9-85.2 and 87.1-87.4; on one
 # card 7 of 110 MiB, 0.8 GiB), which --low-ram leaves in VRAM. Within 2 GiB of the four measured layouts with the K/V
 # in RAM (EXL3 3.05 bpw 4 x 262k and 1M, NVFP4 3 and 4 x 262k). One 262k conversation takes 262,500 tokens of pool
-# (the decode's spare page included): 6.9 GiB on two cards.
+# (the decode's spare page included): 6.9 GiB on two cards. The states kept in RAM grow with the requests a server runs at
+# once: three each and two of the prefix cache (linear_state_pool.py), so 7 for one request, 20 for four, 80 for sixteen.
 # Qwen4-35B-A3B NVFP4 (nvfp4-35b): on two cards 30.5 GiB locked with a 262,528-token K/V pool in RAM, 47.0 with
 # 1,050,048, 32.3 on xtx-xt with the K/V in VRAM; on one card 25.6 (xtx and xt, the whole of it: its split between
 # the experts, the tier and the states was not measured, nor --low-ram). Its K/V takes 11,267 bytes per token and card, its RAM
 # tier 7.3 GiB and its GatedDeltaNet states 1.2 GiB, which leaves 23.8 GiB for the experts and the processes in the
 # three layouts.
-RAM_GDN_HOST=2.2
-RAM_GDN_HOST_ONE=0.8
-ram_kv_bytes() { case "$1" in nvfp4-35b) echo 11267 ;; mistral5-nano) echo 4096 ;; *) echo 14144 ;; esac; }  # K/V in RAM: bytes per token and card
+ram_kv_bytes() {  # K/V in RAM: bytes per token and card of checkpoint $1 on $2 cards, measured on two
+  local b
+  case "$1" in nvfp4-35b) b=11267 ;; mistral5-nano) b=4096 ;; *) b=14144 ;; esac
+  # the Qwen models have two K/V heads, one a card: one card holds both. Mistral's only one is on every card
+  [ "$2" != 1 ] || [ "$1" = mistral5-nano ] || b=$((2 * b))
+  echo "$b"
+}
+KV_IN_VRAM=262144  # the most tokens, all requests together, whose K/V stays in VRAM
+vram_kv_bytes() {  # what a token of a pool in host RAM still takes on each of $2 cards: the attention's index and one
+  # layer staged for the prefill (computed from kvcache/qsa_pool.py and sdsa_pool.py; 1.4M tokens more: +2.5 GiB measured)
+  case "$1" in nvfp4-35b) echo $((716 + 2048 / $2)) ;; mistral5-nano) echo 1696 ;; *) echo $((844 + 2048 / $2)) ;; esac
+}
 ram_kv_extra() { case "$1" in mistral5-nano) echo 1 ;; *) echo 0 ;; esac; }      # measured host-mapped lock charge beyond the K/V's bytes
 ram_tier_two() { case "$1" in nvfp4-35b) echo 7.3 ;; *) echo 9.5 ;; esac; }      # the RAM tier on two cards, GiB
-ram_gdn_two() { case "$1" in nvfp4-35b) echo 1.2 ;; mistral5-nano) echo 0 ;; *) echo "$RAM_GDN_HOST" ;; esac; }
+ram_states() {  # the GatedDeltaNet states in RAM of checkpoint $1 on $2 cards at the default number of requests, GiB, and one more's
+  case "$1:$2" in mistral5-nano:*) echo "0 0" ;; nvfp4-35b:2) echo "1.2 0.06" ;; nvfp4-35b:*) echo "0.8 0.06" ;; *:2) echo "2.2 0.11" ;; *) echo "0.8 0.11" ;; esac
+}
+ram_vision() { case "$1" in nvfp4-35b) echo 2.1 ;; nvfp4|exl3-*) echo 0.8 ;; *) echo 0 ;; esac; }  # --vision: 47.0 -> 49.1 GiB
+# locked with Qwen4-35B-A3B; for Qwen3.8-Flash-Next the tower's weights, 856 MiB pinned (docs/rdna3/options.md)
 ram_core() {
+  local c
+  c="$(ram_core_text "$1" "$2")"
+  if [ -n "$c" ] && [ "${mm_args[0]}" != --text-model-only ]; then
+    c="$(LC_ALL=C awk -v c="$c" -v v="$(ram_vision "$2")" 'BEGIN { print c + v }')"
+  fi
+  echo "$c"
+}
+ram_core_text() {
+  [ -z "${ram_core_given:-}" ] || { echo "$ram_core_given"; return 0; }  # ram_plan: measured or estimated by the caller
   case "$1:$2" in
     2:nvfp4-35b) echo 23.8 ;; 1:nvfp4-35b) echo 19.8 ;;
     2:nvfp4) echo 73.7 ;; 2:exl3-3.05) echo 51.7 ;;
@@ -159,18 +178,27 @@ ram_core() {
     2:mistral5-nano) echo 53.7 ;; 1:mistral5-nano) echo 51.6 ;;  # measured after /health (ram-locked.sh)
   esac
 }
-ram_locked() {  # $1 GPUs, $2 checkpoint, $3 K/V pool in host RAM in tokens (0: K/V in VRAM), $4 the RAM tier's
-  # tokens (FREETOKEN_HOST_KV_TOKENS, 262144 by default; 0 when the tier is off). Unrounded: the verdicts judge this
-  # value and ram_pool_max solves for it, so a pool --check offers is judged the same when asked for
-  local c
-  c="$(ram_core "$1" "$2")"
+ram_awk() {  # $1 GPUs, $2 checkpoint, $3 awk statements that use locked(pool, tier, requests), then awk's -v options. The K/V pool in
+  # host RAM and the RAM tier (FREETOKEN_HOST_KV_TOKENS) are in tokens, 0 without them. Unrounded: the verdicts and the
+  # number of requests --check offers judge the same value, so what it offers is judged the same when asked for
+  local g="$1" k="$2" do="$3" c st
+  shift 3
+  c="$(ram_core "$g" "$k")"
   [ -n "$c" ] || return 0
-  LC_ALL=C awk -v c="$c" -v g="$1" -v p="$3" -v h="${4:-262144}" -v s="$(ram_gdn_two "$2")" -v s1="$RAM_GDN_HOST_ONE" \
-    -v b="$(ram_kv_bytes "$2")" -v t2="$(ram_tier_two "$2")" -v x="$(ram_kv_extra "$2")" 'BEGIN {
-    t = (h == 0 ? 0 : (g == 2 ? t2 : 5 * h / 131072))
-    if (g != 2) s = s1
-    if (p == 0 && h == 0) s = 0   # --low-ram: the states stay in VRAM
-    printf "%.3f", c + s + (p > 0 ? p * b * g / 1073741824 + x : t) }'
+  st="$(ram_states "$k" "$g")"
+  LC_ALL=C awk -v core="$c" -v g="$g" -v states="${st% *}" -v state="${st#* }" -v bytes="$(ram_kv_bytes "$k" "$g")" \
+    -v two="$(ram_tier_two "$k")" -v more="$(ram_kv_extra "$k")" "$@" '
+    function slots(n) { return 5 * n > 3 * n + 4 ? 5 * n : 3 * n + 4 }
+    function locked(pool, tier, n) {
+      if (pool > 0) return core + states + (slots(n) - slots(g == 2 ? 4 : 1)) * state + pool * bytes * g / 1073741824 + more
+      if (tier == 0) return core  # --low-ram: the states stay in VRAM
+      return core + states + (slots(n) - slots(g == 2 ? 4 : 1)) * state + (g == 2 ? two : 5 * tier / 131072)
+    }
+    function run(n) { return n > 1 || g == 2 ? (n > 4 ? n : 4) : 1 }  # what a server told to take n requests runs at once
+    BEGIN { '"$do"' }'
+}
+ram_locked() {  # $1 GPUs, $2 checkpoint, $3 K/V pool in host RAM, $4 the RAM tier's tokens, $5 requests at once: GiB locked
+  ram_awk "$1" "$2" 'printf "%.3f", locked(p, t, n)' -v p="$3" -v t="${4:-0}" -v n="${5:-$(($1 == 2 ? 4 : 1))}"
 }
 gib() { LC_ALL=C awk -v x="$1" 'BEGIN { printf "%.0f", x }'; }  # a ram_locked value as the messages show it
 # What the machine needs beside the server, measured on the 126 GiB reference machine (journey.md, sections 22 and
@@ -183,21 +211,55 @@ RAM_GROWTH=3 RAM_KEEP=30 RAM_KEEP_MIN=25
 # RAM_KEEP_LOW, in whole GiB, and that limit must hold what the server locks plus RAM_GROWTH (EXL3 3.05 bpw on xtx-xt
 # under a 56 GiB limit: 52.3 GiB locked after the start, 54.1 GiB that cannot be dropped at the most while it served)
 RAM_KEEP_LOW=6
-ram_low_cap() { LC_ALL=C awk -v t="$(ram_total)" -v k="$RAM_KEEP_LOW" 'BEGIN { print int(t - k) }'; }
+ram_low_cap() { LC_ALL=C awk -v t="$(ram_total)" -v k="$RAM_KEEP_LOW" -v x="$max_ram" 'BEGIN { c = int(t - k); print (x != "" && x < c ? x : c) }'; }
 ram_low_fits() {  # $1 GiB locked after start: true if the --low-ram container limit of this machine can hold it
   LC_ALL=C awk -v c="$(ram_low_cap)" -v l="$1" -v g="$RAM_GROWTH" 'BEGIN { exit !(c + 0.001 >= l + g) }'
 }
 ram_total() { LC_ALL=C awk '/^MemTotal/ { printf "%.1f", $2 / 1048576 }' "$MEMINFO"; }
-ram_verdict() {  # $1 GiB locked after start: ok, tight or over
-  LC_ALL=C awk -v t="$(ram_total)" -v l="$1" -v g="$RAM_GROWTH" -v k="$RAM_KEEP" -v m="$RAM_KEEP_MIN" \
-    'BEGIN { left = t - l - g + 0.001; print (left >= k ? "ok" : (left >= m ? "tight" : "over")) }'
+ram_max_fits() { LC_ALL=C awk -v x="$max_ram" -v l="$1" -v g="$RAM_GROWTH" 'BEGIN { exit !(x == "" || x + 0.001 >= l + g) }'; }  # --max-ram
+ram_verdict() {  # $1 GiB locked after start: ok, tight or over (what fits a --max-ram given is at worst tight)
+  ram_max_fits "$1" || { echo over; return 0; }
+  LC_ALL=C awk -v t="$(ram_total)" -v l="$1" -v g="$RAM_GROWTH" -v k="$RAM_KEEP" -v m="$RAM_KEEP_MIN" -v x="$max_ram" \
+    'BEGIN { left = t - l - g + 0.001; print (left >= k ? "ok" : (left >= m || x != "" ? "tight" : "over")) }'
 }
-ram_pool_max() {  # $1 GPUs, $2 checkpoint, $3 GiB to leave beside the server: the largest K/V pool in host RAM, in tokens
-  local c
-  c="$(ram_core "$1" "$2")"
-  [ -n "$c" ] || return 0
-  LC_ALL=C awk -v c="$c" -v g="$1" -v t="$(ram_total)" -v gr="$RAM_GROWTH" -v k="$3" -v s="$(ram_gdn_two "$2")" \
-    -v b="$(ram_kv_bytes "$2")" -v x="$(ram_kv_extra "$2")" 'BEGIN { p = (t - gr - k - c - s - x) * 1073741824 / (b * g); printf "%d", (p > 0 ? p : 0) }'
+ram_most() {  # $1 GPUs, $2 checkpoint, $3 context, $4 the RAM tier's tokens, $5 GiB to leave beside the server: the most
+  # requests of that context at once this machine's RAM holds, and the GiB they lock
+  ram_awk "$1" "$2" 'a = total - keep; if (max != "" && (max < a || keep == min)) a = max
+    for (n = 1; n <= 256; n++) {
+      v = n * ctx > vram ? locked(n * (ctx + 356), 0, run(n)) : locked(0, tier, run(n))
+      if (v + grow > a + 0.001) break
+      best = v
+    }
+    printf "%d %.0f\n", n - 1, best' \
+    -v ctx="$3" -v tier="$4" -v keep="$5" -v total="$(ram_total)" -v grow="$RAM_GROWTH" -v max="$max_ram" -v min="$RAM_KEEP_MIN" -v vram="$KV_IN_VRAM"
+}
+
+# What rdna3/ui.py asks: rows "GPUS CHECKPOINT POOL TIER [core=GIB|experts=GIB] [requests=N]" on stdin (POOL and TIER in tokens,
+# as ram_locked takes them; TIER "low" for --low-ram), one answer a row: GiB locked, of which the model and the engine, of
+# which the K/V pool or the RAM tier, the verdict, what --vision adds, the VRAM a pool in RAM takes on each card, and the
+# GiB of one GatedDeltaNet state. "experts=" estimates a checkpoint with no figure above from the size of its experts: the
+# four measured ones lock 5.4-8.2 GiB more than theirs (the MTP head's included) on two cards, 1.2-5.4 on one
+ram_plan() {
+  local g k p t x l v low n
+  echo "limits $(ram_total) $RAM_GROWTH $RAM_KEEP $RAM_KEEP_MIN $(ram_low_cap)"
+  while read -r g k p t x; do
+    ram_core_given="" low="" n=""
+    for v in $x; do
+      case "$v" in
+        core=*) ram_core_given="${v#core=}" ;;
+        experts=*) ram_core_given="$(LC_ALL=C awk -v e="${v#experts=}" -v g="$g" 'BEGIN { printf "%.2f", e + (g == 2 ? 8.2 : 5.4) }')" ;;
+        requests=*) n="${v#requests=}" ;;
+      esac
+    done
+    if [ "$t" = low ]; then low=1 t=0; fi
+    l="$(ram_locked "$g" "$k" "$p" "$t" "$n")"
+    v="$(ram_verdict "$l")"
+    if [ -n "$low" ] && [ "$v" = over ] && ram_low_fits "$l"; then v=tight; fi
+    x="$(ram_states "$k" "$g")"
+    LC_ALL=C awk -v l="$l" -v v="$v" -v g="$g" -v p="$p" -v t="$t" -v b="$(ram_kv_bytes "$k" "$g")" -v t2="$(ram_tier_two "$k")" -v i="$(ram_vision "$k")" -v w="$(vram_kv_bytes "$k" "$g")" -v x="${x#* }" 'BEGIN {
+      s = (p > 0 ? p * b * g / 1073741824 : (t == 0 ? 0 : (g == 2 ? t2 : 5 * t / 131072)))
+      printf "%.3f %.3f %.3f %s %s %.3f %s\n", l, l - s, s, v, i, p * w / 1073741824, x }'
+  done
 }
 
 extra_pool() {  # the --kv-reserve-tokens passed after -- (the last one, as ft serve's parser keeps), if any
@@ -210,59 +272,224 @@ extra_pool() {  # the --kv-reserve-tokens passed after -- (the last one, as ft s
   done
   echo "$v"
 }
-
-conv_line() {  # --check: $2 conversations of 262k with the K/V in RAM for checkpoint $1, $3 a condition
-  printf '        K/V in RAM: %s, ~%s GiB%s%s: xtx-xt-4x262k%s\n' \
-    "$( [ "$2" = 1 ] && echo "1 conversation of 262k" || echo "$2 conversations of 262k at once")" \
-    "$(gib "$(ram_locked 2 "$1" $(($2 * 262500)))")" \
-    "$( case "$1:$2" in exl3-3.05:*|nvfp4:[123]|nvfp4-35b:*) ;; *) echo " (untested)" ;; esac)" "$3" \
-    "$( [ "$2" = 4 ] || echo " -- --kv-reserve-tokens $(($2 * 262500))")"
+# ---- the settings of a server: rdna3/profiles, one file a model family and a number of cards. Its first lines always apply,
+# a [section] when each of its words does: even or uneven (two cards with the same VRAM or not), 16gib (a card under
+# 20 GB), several (more than one request at once), ram (the K/V in host RAM), 35b (Qwen4-35B-A3B NVFP4). A later line
+# replaces an earlier one, an empty value removes the setting, and REQUESTS as a value is the number of requests at once.
+# GPUS to SERVED_NAME below drive this script; the other keys are the container's environment. The ERNIE files are read
+# the same way, by their name (ENTRY=pair: a family's own server instead of `ft serve`, models/ernie55/pair_server.py)
+declare -A conf=()
+keys=() vram=() running=1
+load() {  # $1 file, $2 the words that apply; then the values a name sets (over)
+  local line key val on=1
+  conf=() keys=()
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      ''|\#*) continue ;;
+      \[*) on=1; for key in $(tr -d '[]' <<< "$line"); do [[ " $2 " == *" $key "* ]] || on=""; done; continue ;;
+    esac
+    [ -n "$on" ] || continue
+    key="${line%%=*}" val="${line#*=}"
+    case "$val" in  # a quoted value ends at its closing quote; an unquoted one at a " # comment"
+      \"*) val="${val#\"}" val="${val%%\"*}" ;;
+      *) val="${val%%[[:space:]]#*}" val="${val%"${val##*[![:space:]]}"}" ;;
+    esac
+    [ "$val" != REQUESTS ] || val="$running"
+    [ -n "${conf[$key]+x}" ] || keys+=("$key")
+    conf[$key]="$val"
+  done < <(cat "$1"; echo '[]'; tr ' ' '\n' <<< "$over")
 }
 
-next_command() {  # the command --check suggests: the arguments given, without --check, with $1 / $2 / $3 = the profile
-  # to use, a --ctx and a --kv-reserve-tokens to set (empty: keep); $4 non-empty: with --low-ram
-  local a skip="" after="" pre=() post=() prof="$1"
+find_file() {  # the settings file of the name given, or of the model and the number of cards: file, need (the VRAM of each card
+  # a name asks for), over; false with the reason in why
+  local n f v o
+  file="" need="" over=""
+  if [ -z "$profile" ]; then
+    case "$1" in 1) file=one-card ;; *) file=two-cards ;; esac
+    [ "$kind" != mistral5-nano ] || file="mistral5-nano-$file"
+    file="$HERE/profiles/$file.env"; return 0
+  fi
+  if [ -f "$HERE/profiles/$profile.env" ] && [ "$(pval "$HERE/profiles/$profile.env" ENTRY engine)" = pair ]; then
+    file="$HERE/profiles/$profile.env" need="$(pval "$HERE/profiles/$profile.env" VRAM_GIB 0)"; return 0
+  fi
+  while read -r n f v o; do
+    [ "$n" = "$profile" ] || continue
+    file="$HERE/profiles/$f.env" need="${v//,/ }" over="$o"; return 0
+  done < "$HERE/profiles/names.txt"
+  why="no setup named '$profile' (rdna3/serve.sh --list); a name is not needed"; return 1
+}
+
+choose_cards() {  # the cards of --gpus, of the name given, or the machine's: gpus, vram (GiB of each), picked and notes (what to
+  # say); false with the reason in why
+  local r m card
+  local -a all want pick=()
+  picked="" notes=()
+  find_file 1 || return 1
+  read -r -a want <<< "$need"
+  mapfile -t all < <(pick_gpus | sort -k2,2nr)
+  if [ -z "$gpus" ] && [ -n "$need" ] && [ -n "$(pval "$file" GPU_ORDER "")" ]; then
+    # the ERNIE pair runs a process a card, and the follower (the 3.07 GiB head as well as its 21 layers) wants the larger one
+    gpus="$(pval "$file" GPU_ORDER "")" picked="$gpus (order pinned by the profile's GPU_ORDER)"
+  fi
+  if [ -n "$gpus" ]; then
+    for r in ${gpus//,/ }; do
+      card="$(list_gpus | awk -v i="$r" '$1 == i')"
+      [ -n "$card" ] || [ -n "$need" ] || { why="no GPU $r here (rdna3/serve.sh --list-gpus)"; return 1; }
+      pick+=("$card")
+    done
+    [ -n "$need" ] || [ "${#pick[@]}" -le 2 ] || { why="--gpus $gpus: one card or two"; return 1; }
+  else
+    r=$(( $(list_gpus | wc -l) - ${#all[@]} ))
+    [ "$r" = 0 ] || notes+=("note: $r GPU(s) of another architecture than the largest card's left out of the automatic choice (an integrated GPU; --gpus picks any card, rdna3/serve.sh --list-gpus)")
+    if [ -z "$need" ]; then  # the largest one and the next, when each has 16 GB
+      for card in "${all[@]:0:2}"; do has_gib "$card" 16 && pick+=("$card"); done
+      [ "${#pick[@]}" -gt 0 ] || { why="no card with 16 GiB of VRAM (--gpus picks a smaller one)"; return 1; }
+    elif [ "${#want[@]}" = 1 ]; then  # the smallest card that has it: keeps a bigger one free
+      while read -r card; do has_gib "$card" "${want[0]}" && pick+=("$card"); done < <(printf '%s\n' "${all[@]}" | sort -k2,2n)
+      pick=("${pick[@]:0:1}")
+    else pick=("${all[@]:0:${#want[@]}}"); fi
+    [ "${#pick[@]}" -ge "${#want[@]}" ] || { why="$profile needs ${#want[@]} GPU(s) with $need GiB; found: $(list_gpus | wc -l) GPU(s) (rdna3/serve.sh --list-gpus)"; return 1; }
+    for r in "${!want[@]}"; do
+      has_gib "${pick[$r]}" "${want[$r]}" || notes+=("warning: rank $r has less than the ${want[$r]} GiB of $profile; lower --ctx or pick the cards with --gpus")
+    done
+    gpus="$(printf '%s\n' "${pick[@]}" | cut -d' ' -f1 | paste -sd,)"
+    picked="$(printf '%s\n' "${pick[@]}" | LC_ALL=C awk '{printf "%sHIP %s (PCI %s, %.0f GiB)", (NR > 1 ? ", " : ""), $1, $3, $2 / 1073741824}')"
+  fi
+  vram=("${want[@]}")
+  [ -n "$need" ] || mapfile -t vram < <(printf '%s\n' "${pick[@]}" | LC_ALL=C awk '{ printf "%.1f\n", $2 / 1073741824 }')
+}
+has_gib() { LC_ALL=C awk -v v="$(cut -d' ' -f2 <<< "$1")" -v m="$2" 'BEGIN { exit !(v + 0 >= m * 1073741824 * 0.97) }'; }
+
+setup() {  # the settings for $kind on the cards of vram: conf and keys, p_gpus, ctx, running (requests at once), kv (the pool
+  # they share, in tokens), in_ram (its place), tier (tokens of the RAM tier)
+  local words="" all two=""
+  p_gpus="${#vram[@]}"
+  find_file "$p_gpus" || return 1
+  [ "$kind" != nvfp4-35b ] || words="35b"
+  if [ "$p_gpus" = 2 ]; then
+    two="$(LC_ALL=C awk -v a="${vram[0]}" -v b="${vram[1]}" 'BEGIN { d = a / b; print (d > 0.97 && d < 1.03 ? "even" : "uneven"), (a >= 23.3 && b >= 19.4) }')"
+    words+=" ${two% *}"
+  elif ! LC_ALL=C awk -v a="${vram[0]}" 'BEGIN { exit !(a >= 19.4) }'; then words+=" 16gib"; fi
+  load "$file" "$words"
+  ctx="${user_ctx:-${conf[CTX]:-131072}}"
+  # the K/V pool the requests share: one context (or what a name sets), or with --agents a context each plus the decode's
+  # spare page (262,500 tokens for 262,144)
+  kv="${conf[KV_TOKENS]:-$ctx}" running="${conf[REQUESTS]:-1}"
+  [ "$kv" -ge "$ctx" ] || kv="$ctx"
+  all="$kv"
+  if [ -n "$agents" ]; then
+    kv=$((agents * (ctx + 356))) all=$((agents * ctx))
+    [ "$agents" = 1 ] || [ "$running" -ge 4 ] || running=4
+    [ "$agents" -le "$running" ] || running="$agents"
+  fi
+  [ "$running" = 1 ] || words+=" several"
+  in_ram=""
+  if [ "${conf[KV]:-}" = ram ] || [ "$all" -gt "$KV_IN_VRAM" ]; then in_ram=1 words+=" ram"; fi
+  load "$file" "$words"
+  [ "$two" != "uneven 0" ] || conf[TESTED]=0  # not an RX 7900 XTX and an XT
+  tier="${conf[FREETOKEN_HOST_KV_TOKENS]:-262144}"
+  [ "${conf[FREETOKEN_HOST_KV]:-1}" = 1 ] || tier=0
+}
+what() {  # the server of setup, in words
+  local n="$running" where="K/V in VRAM"
+  [ -z "$in_ram" ] || where="K/V in RAM"
+  if [ -n "$agents" ]; then printf '%s x %s tokens' "$agents" "$ctx"
+  elif [ "$n" = 1 ]; then printf 'one request of %s tokens' "$ctx"
+  else printf 'up to %s requests sharing %s tokens' "$n" "$kv"; fi
+  printf ' on %s, %s' "$( [ "$p_gpus" = 1 ] && echo "one card" || echo "two cards")" "$where"
+}
+
+next_command() {  # the command --check suggests: the arguments given, without --check, with next_gpus / next_agents / next_ctx
+  # in place of theirs when set, and --low-ram when next_low is
+  local a skip="" after="" pre=() post=()
   for a in "${orig_args[@]}"; do
-    if [ -n "$after" ]; then post+=("$a"); continue; fi
-    if [ -n "$skip" ]; then pre+=("$a"); skip=""; continue; fi
-    case "$a" in
-      --check) ;;
-      --) after=1 ;;
-      --model|--port|--host|--ctx|--gpus|--image|--name|--served-name|--memory|--agents) pre+=("$a"); skip=1 ;;
-      -*) pre+=("$a") ;;
-      *) prof="$a" ;;
-    esac
-  done
-  pre=("$prof" "${pre[@]}")
-  [ -n "$model" ] || pre+=(--model DIR)
-  [ -z "${4:-}" ] || [ -n "$low_ram" ] || pre+=(--low-ram)
-  if [ -n "$2" ]; then  # drop a --ctx given, then set it
-    local i keep=()
-    for ((i = 0; i < ${#pre[@]}; i++)); do
-      if [ "${pre[$i]}" = --ctx ]; then i=$((i + 1)); else keep+=("${pre[$i]}"); fi
-    done
-    pre=("${keep[@]}" --ctx "$2")
-  fi
-  if [ -n "$3" ]; then
-    local i keep=()
-    for ((i = 0; i < ${#post[@]}; i++)); do
-      case "${post[$i]}" in
-        --kv-reserve-tokens) i=$((i + 1)) ;;
-        --kv-reserve-tokens=*) ;;
-        *) keep+=("${post[$i]}") ;;
+    if [ -n "$skip" ]; then [ "$skip" = drop ] || pre+=("$a"); skip=""; continue; fi
+    if [ -n "$after" ]; then
+      case "$a" in  # --agents sizes the pool instead
+        --kv-reserve-tokens) [ -z "$next_agents" ] || { skip=drop; continue; } ;;
+        --kv-reserve-tokens=*) [ -z "$next_agents" ] || continue ;;
       esac
-    done
-    post=("${keep[@]}" --kv-reserve-tokens "$3")
-  fi
+      post+=("$a"); continue
+    fi
+    case "$a" in
+      --check|--dry-run) continue ;;
+      --) after=1; continue ;;
+      --gpus) [ -z "$next_gpus" ] || { skip=drop; continue; }; skip=1 ;;
+      --agents) [ -z "$next_agents" ] || { skip=drop; continue; }; skip=1 ;;
+      --ctx) [ -z "$next_ctx" ] || { skip=drop; continue; }; skip=1 ;;
+      --model|--port|--host|--image|--name|--served-name|--memory|--max-ram) skip=1 ;;
+    esac
+    pre+=("$a")
+  done
+  [ -n "$model" ] || pre+=(--model DIR)
+  [ -z "$next_gpus" ] || pre+=(--gpus "$next_gpus")
+  [ -z "$next_agents" ] || pre+=(--agents "$next_agents")
+  [ -z "$next_ctx" ] || pre+=(--ctx "$next_ctx")
+  [ -z "$next_low" ] || [ -n "$low_ram" ] || pre+=(--low-ram)
   printf 'rdna3/serve.sh'
   for a in "${pre[@]}"; do printf ' %q' "$a"; done
   if [ "${#post[@]}" -gt 0 ]; then printf ' --'; for a in "${post[@]}"; do printf ' %q' "$a"; done; fi
   echo
 }
 
-check_machine() {  # --check: what this machine has, what is missing, which profile fits; exit status 1 if a start would fail
-  local bad=0 v f n best="" prov commit tree head htree dirty arch total g kind running fits=0 base hk kvhost pool locked
-  local p c m t ct mt want next_ctx="" next_pool="" next_low="" low
+check_ram() {  # --check: what checkpoint $1 locks on the cards chosen, whether this machine holds it, and how many requests it does
+  local kind="$1" given="$2" locked low l t a b row first=1
+  setup
+  [ -n "$(ram_core "$p_gpus" "$kind")" ] || return 0
+  pool="$(extra_pool)"; [ -n "$pool" ] || pool="$kv"
+  [ -n "$in_ram" ] || pool=0
+  [ -z "$low_ram" ] || tier=0
+  locked="$(ram_locked "$p_gpus" "$kind" "$pool" "$tier" "$running")" low="$(ram_locked "$p_gpus" "$kind" 0 0)"
+  if [ "$(ram_verdict "$locked")" = over ] && [ -n "$given" ] && [ "$p_gpus" = 2 ] && [ -z "$profile$gpus_set" ]; then
+    # one card locks less than two: the largest one, when that is what fits
+    l=("${vram[@]}") vram=("${vram[0]}"); setup
+    [ -z "$low_ram" ] || tier=0
+    t="$(ram_locked 1 "$kind" "$( [ -n "$in_ram" ] && echo "$kv" || echo 0)" "$tier" "$running")"
+    if [ "$(ram_verdict "$t")" != over ]; then
+      warn "$(ckpt_label "$kind") on two cards: locks ~$(gib "$locked") GiB, more than this machine can hold; one card takes less"
+      locked="$t" next_gpus="${gpus%%,*}"; [ -z "$in_ram" ] || pool="$kv"
+    else vram=("${l[@]}"); setup; [ -z "$low_ram" ] || tier=0; fi
+  fi
+  row="$(ckpt_label "$kind"), $(what)${low_ram:+, --low-ram}: locks ~$(gib "$locked") GiB"
+  case "$(ram_verdict "$locked")" in
+    ok) ok "$row"; fits=1 ;;
+    tight) warn "$row: fits with little else running"; fits=1 ;;
+    *) if [ -z "$in_ram" ] && ram_low_fits "$low"; then
+         # a machine kept for the server holds it without the RAM tier: said, and suggested when it is the way left
+         if [ -n "$low_ram" ]; then warn "$row: fits a machine that runs little else (not measured on a real one)"
+         else
+           warn "$row, more than this machine can hold"
+           printf '        with --low-ram (no RAM tier, the experts loaded one file at a time): ~%s GiB, fits a machine that runs little else\n' "$(gib "$low")"
+           [ -z "$given" ] || next_low=1
+         fi
+         fits=1
+       elif [ -n "$given" ]; then
+         # fewer requests of that context, else a shorter context for one
+         read -r a t < <(ram_most "$p_gpus" "$kind" "$ctx" "$tier" "$RAM_KEEP_MIN")
+         if [ -n "$in_ram" ] && [ "${a:-0}" -ge 1 ]; then warn "$row, more than this machine can hold"; next_agents="$a" fits=1
+         elif [ -n "$in_ram" ] && [ "$ctx" -gt "$KV_IN_VRAM" ] && read -r a t < <(ram_most "$p_gpus" "$kind" "$KV_IN_VRAM" "$tier" "$RAM_KEEP_MIN") && [ "${a:-0}" -ge 1 ]; then
+           warn "$row, more than this machine can hold"; next_ctx="$KV_IN_VRAM" next_agents="$a" fits=1
+         else
+           fail "$row, more than this machine can hold"
+           [ "$kind" = exl3-3.05 ] || ! ram_low_fits "$(ram_locked "$p_gpus" exl3-3.05 0 0)" ||
+             printf '        an EXL3 3.05 bpw checkpoint fits this machine with --low-ram (~%s GiB locked)\n' "$(gib "$(ram_locked "$p_gpus" exl3-3.05 0 0)")"
+         fi
+       else warn "$row, more than this machine can hold"; fi ;;
+  esac
+  [ "${conf[TESTED]:-1}" = 1 ] || printf '        estimated: these cards are not the ones measured\n'
+  tier="${conf[FREETOKEN_HOST_KV_TOKENS]:-262144}"; [ "$kind" != mistral5-nano ] || tier=0
+  for t in 262144 500000 1000000; do
+    a="$(ram_most "$p_gpus" "$kind" "$t" "$tier" "$RAM_KEEP")" b="$(ram_most "$p_gpus" "$kind" "$t" "$tier" "$RAM_KEEP_MIN")"
+    [ -z "$first" ] || printf '        how many requests at once (--agents), by context (--ctx):\n'
+    first=""
+    printf '          %9s tokens: %s%s\n' "$t" "$( [ "${a% *}" -ge 1 ] && echo "${a% *} (~${a#* } GiB)" || echo none)" \
+      "$( [ "${b% *}" -le "${a% *}" ] || echo ", ${b% *} with little else running (~${b#* } GiB)")"
+  done
+}
+
+check_machine() {  # --check: what this machine has, what is missing, what fits; exit status 1 if a start would fail
+  local bad=0 v f n best="" prov commit tree head htree dirty arch total g fits=0 pool used
+  local next_gpus="" next_agents="" next_ctx="" next_low="" pair holders
   ok() { printf '  ok    %s\n' "$*"; }
   warn() { printf '  warn  %s\n' "$*"; }
   fail() { printf '  FAIL  %s\n' "$*"; bad=1; }
@@ -311,196 +538,47 @@ check_machine() {  # --check: what this machine has, what is missing, which prof
   for v in "${found[@]}"; do
     LC_ALL=C awk -v c="$(card_name "$v")" '{ printf "        HIP %s  %-20s %5.1f GiB  PCI %s\n", $1, c, $2 / 1073741824, $3 }' <<< "$v"
     g="$(cut -d' ' -f4 <<< "$v")"
-    # cards under the smallest profile's 16 GB (an integrated GPU) are never picked: their arch does not matter
+    # cards under 16 GB (an integrated GPU) are never picked: their arch does not matter
     if [ -n "${arch:-}" ] && [ "$g" != "$arch" ] &&
        LC_ALL=C awk -v b="$(cut -d' ' -f2 <<< "$v")" 'BEGIN { exit !(b >= 16 * 1073741824 * 0.97) }'; then
       warn "HIP $(cut -d' ' -f1 <<< "$v") is $g, the image is built for $arch: rebuild with --build-arg GPU_ARCH=$g (untested)"
     fi
   done
-  # the profiles these GPUs can run, the most specific first: more GPUs, more VRAM asked for, measured, shortest name
-  mapfile -t fit < <(for f in "$HERE"/profiles/*.env; do
-    profile_fits "$f" || continue
-    n="$(basename "$f" .env)"
-    printf '%s %s %s %s %s\n' "$(pval "$f" GPUS 1)" "$(pval "$f" VRAM_GIB 0 | awk '{ for (i = 1; i <= NF; i++) s += $i; print s + 0 }')" \
-      "$(pval "$f" TESTED 1)" "${#n}" "$n"
-  done | sort -k1,1nr -k2,2nr -k3,3nr -k4,4n | cut -d' ' -f5)
-  if [ "${#fit[@]}" -eq 0 ]; then
-    fail "no profile fits these GPUs (rdna3/serve.sh --list; docs/rdna3/profiles.md#adapting-a-profile-to-other-cards-untested)"
-  else
-    best="${profile:-${fit[0]}}"
-    # Mistral 5 Nano has profiles of its own, not the Qwen one fit[0] picks
-    mistral=""
-    if [ -z "$profile" ] && { [ -z "$model" ] || [ "$(ckpt_kind "$model")" = mistral5-nano ]; }; then
-      for n in mistral5-nano-xtx-xt mistral5-nano-xtx mistral5-nano-xt; do
-        if profile_fits "$HERE/profiles/$n.env"; then mistral="$n"; [ -z "$model" ] || best="$n"; break; fi
-      done
-    fi
-    ok "profiles for these GPUs: $(for n in "${fit[@]}"; do
-         [ "$(pval "$HERE/profiles/$n.env" TESTED 1)" = 0 ] && printf '%s (untested)\n' "$n" || printf '%s\n' "$n"; done |
-         paste -sd, | sed 's/,/, /g')"
-    if [ -n "$profile" ]; then
-      [ -f "$HERE/profiles/$profile.env" ] || { fail "no profile '$profile'"; best=""; }
-      [ -z "$best" ] || profile_fits "$HERE/profiles/$profile.env" ||
-        fail "profile $profile needs $(pval "$HERE/profiles/$profile.env" GPUS 1) GPU(s) with $(pval "$HERE/profiles/$profile.env" VRAM_GIB 0) GiB"
-    else
-      printf '        suggested: %s\n' "$best"
-      [ -z "$mistral" ] || [ -n "$model" ] || printf '        for Mistral 5 Nano: %s\n' "$mistral"
-      # the profiles that run a family's own server pin their card order (GPU_ORDER), so the rule above skips them
-      pair="$(for f in "$HERE"/profiles/*.env; do
-        if [ "$(pval "$f" ENTRY engine)" = pair ] && pair_fits "$f"; then basename "$f" .env; fi; done | paste -sd, | sed 's/,/, /g')"
-      [ -z "$pair" ] || printf '        ERNIE 5.5 Flash Preview, a server of its own (docs/rdna3/ernie55.md): %s\n' "$pair"
-    fi
+  if [ "${#found[@]}" -gt 0 ]; then
+    if choose_cards && setup; then
+      best=1
+      ok "the server takes HIP ${gpus//,/ and }${profile:+ ($profile)}$( [ -n "$profile$gpus_set" ] || [ "${#vram[@]}" = 1 ] || echo "; --gpus ${gpus%%,*} for one card alone")"
+      for v in "${notes[@]}"; do case "$v" in warning:*) fail "$profile needs ${#vram[@]} GPU(s) with $need GiB"; break ;; esac; done
+    else fail "$why"; fi
+    # the setups that run a family's own server, by name only
+    pair="$(for f in "$HERE"/profiles/*.env; do
+      if [ "$(pval "$f" ENTRY engine)" = pair ] && pair_fits "$f"; then basename "$f" .env; fi; done | paste -sd, | sed 's/,/, /g')"
+    [ -z "$pair" ] || [ -n "$model$profile" ] || printf '        ERNIE 5.5 Flash Preview has a server of its own (docs/rdna3/ernie55.md): %s\n' "$pair"
   fi
 
   total="$(ram_total)"
-  echo "RAM: $total GiB. A server locks its RAM; beside it, keep ~$RAM_KEEP GiB for the system and your programs" \
+  echo "RAM: $total GiB${max_ram:+, at most $max_ram for the server (--max-ram)}. A server locks its RAM; beside it, keep ~$RAM_KEEP GiB for the system and your programs" \
        "($RAM_KEEP_MIN at the least; docs/rdna3/limits.md#how-much-ram-do-i-need)"
-  kind=""
-  [ -z "$model" ] || kind="$(ckpt_kind "$model")"
   [ -z "$kind" ] || [ -n "$(ram_core 2 "$kind")" ] || warn "$(ckpt_label "$kind"): its RAM use is not known here"
-  # with a checkpoint given and no profile asked for: the most specific profile whose RAM fits (two cards, else one)
-  if [ -z "$profile" ] && [ -n "$kind" ] && [ -n "$(ram_core 2 "$kind")" ] && [ "${#fit[@]}" -gt 0 ]; then
-    for n in "${fit[@]}"; do
-      case "$n" in *-4x262k|*-1m) continue ;; esac
-      # Mistral 5 Nano runs on its own profiles only, and they run nothing else
-      case "$kind:$n" in "mistral5-nano:$best") ;; mistral5-nano:*|*:mistral5-nano-*) continue ;; esac
-      [ "$n" = "$best" ] || [ "$(pval "$HERE/profiles/$n.env" TESTED 1)" = 1 ] || continue
-      hkn="$(pval "$HERE/profiles/$n.env" FREETOKEN_HOST_KV_TOKENS 262144)"
-      [ "$(pval "$HERE/profiles/$n.env" FREETOKEN_HOST_KV 1)" = 0 ] && hkn=0
-      locked="$(ram_locked "$(pval "$HERE/profiles/$n.env" GPUS 1)" "$kind" 0 \
-                "$( [ -n "$low_ram" ] && echo 0 || echo "$hkn")")"
-      if [ "$(ram_verdict "$locked")" != over ] || { [ -n "$low_ram" ] && ram_low_fits "$locked"; }; then
-        [ "$n" = "$best" ] || printf '        for this RAM with %s: %s\n' "$(ckpt_label "$kind")" "$n"
-        best="$n"; break
-      fi
-    done
-  fi
-  base="${best:-xtx-xt}"
-  case "$base" in *-4x262k|*-1m) base=xtx-xt ;; esac   # the same cards with the K/V in VRAM
-  g="$(pval "$HERE/profiles/$base.env" GPUS 1)" hk="$(pval "$HERE/profiles/$base.env" FREETOKEN_HOST_KV_TOKENS 262144)"
-  kvhost=""
-  profile_fits "$HERE/profiles/xtx-xt-4x262k.env" && kvhost=1
-  pool="$(extra_pool)"
-  [ -z "$agents" ] || pool=$((agents * (${ctx:-262144} + 356)))
-  for v in nvfp4 exl3-3.05 nvfp4-35b mistral5-nano; do
-    if [ -z "$kind" ]; then
-      case "$v" in nvfp4-35b|mistral5-nano) continue ;; esac
-    else [ "$kind" = "$v" ] || continue; fi
-    [ -n "$(ram_core "$g" "$v")" ] || continue
-    hkv="$hk" rowbase="$base"
-    if [ "$v" = mistral5-nano ]; then hkv=0; [ "$g" != 2 ] || rowbase=mistral5-nano-xtx-xt; fi
-    locked="$(ram_locked "$g" "$v" 0 "$hkv")" n=""
-    [ "$(pval "$HERE/profiles/${rowbase}.env" TESTED 1)" = 1 ] || n=" (estimated)"
-    low="$(ram_locked "$g" "$v" 0 0)"  # --low-ram: without the RAM tier
-    [ -z "$low_ram" ] || locked="$low"
-    case "$(ram_verdict "$locked")" in
-      ok) ok "$(ckpt_label "$v"), $rowbase (K/V in VRAM${low_ram:+, --low-ram}): locks ~$(gib "$locked") GiB$n"; fits=1 ;;
-      tight) warn "$(ckpt_label "$v"), $rowbase (K/V in VRAM${low_ram:+, --low-ram}): locks ~$(gib "$locked") GiB$n: fits with little else running"; fits=1 ;;
-      *) if ram_low_fits "$low"; then
-           # a machine kept for the server holds it without the RAM tier: said, and suggested when it is the way left
-           if [ -n "$low_ram" ]; then
-             warn "$(ckpt_label "$v"), $rowbase --low-ram: locks ~$(gib "$low") GiB$n: fits a machine that runs little else (not measured on a real one)"
-           else
-             warn "$(ckpt_label "$v"), $rowbase (K/V in VRAM): locks ~$(gib "$locked") GiB$n, more than this machine can hold"
-             printf '        with --low-ram (no RAM tier, the experts loaded one file at a time): ~%s GiB, fits a machine that runs little else\n' "$(gib "$low")"
-             [ "$best" != "$base" ] || [ -z "$kind" ] || next_low=1
-           fi
-           fits=1
-         elif [ "$best" = "$base" ] && [ -n "$kind" ]; then
-           fail "$(ckpt_label "$v"), $rowbase: locks ~$(gib "$locked") GiB$n, more than this machine can hold"
-           [ "$v" = exl3-3.05 ] || ! ram_low_fits "$(ram_locked "$g" exl3-3.05 0 0)" ||
-             printf '        an EXL3 3.05 bpw checkpoint fits this machine with --low-ram (~%s GiB locked)\n' "$(gib "$(ram_locked "$g" exl3-3.05 0 0)")"
-         else warn "$(ckpt_label "$v"), $rowbase (K/V in VRAM): locks ~$(gib "$locked") GiB$n, more than this machine can hold"; fi ;;
-    esac
-    if [ "$v" = mistral5-nano ]; then
-      if profile_fits "$HERE/profiles/mistral5-nano-xtx-xt-1m.env"; then
-        locked1m="$(ram_locked 2 "$v" 1048576 0)"
-        case "$(ram_verdict "$locked1m")" in
-          ok) printf '        K/V in RAM: one conversation of 1,048,576 tokens, ~%s GiB: mistral5-nano-xtx-xt-1m\n' "$(gib "$locked1m")" ;;
-          tight) printf '        K/V in RAM: one conversation of 1,048,576 tokens, ~%s GiB: fits with little else running: mistral5-nano-xtx-xt-1m\n' "$(gib "$locked1m")" ;;
-          *) printf '        K/V in RAM: one conversation of 1,048,576 tokens, ~%s GiB, more than this machine can hold\n' "$(gib "$locked1m")" ;;
-        esac
-      fi
-      if profile_fits "$HERE/profiles/mistral5-nano-xtx-xt-4x262k.env"; then
-        locked4="$(ram_locked 2 "$v" 1050000 0)"
-        case "$(ram_verdict "$locked4")" in
-          ok) printf '        K/V in RAM: 4 conversations of 262k at once, ~%s GiB: mistral5-nano-xtx-xt-4x262k\n' "$(gib "$locked4")" ;;
-          tight) printf '        K/V in RAM: 4 conversations of 262k at once, ~%s GiB: fits with little else running: mistral5-nano-xtx-xt-4x262k\n' "$(gib "$locked4")" ;;
-          *) printf '        K/V in RAM: 4 conversations of 262k at once, ~%s GiB, more than this machine can hold\n' "$(gib "$locked4")" ;;
-        esac
-      fi
-      continue
-    fi
-    [ -n "$kvhost" ] && [ "$g" = 2 ] || continue
-    # the K/V in host RAM: as many 262k conversations (262,500 tokens of pool each, at most 4) as leave RAM_KEEP GiB,
-    # one more if it still leaves RAM_KEEP_MIN; or the longest single conversation (at most 1M)
-    p="$(ram_pool_max 2 "$v" "$RAM_KEEP")" c=0 m=0 ct=0 mt=0
-    c=$((p / 262500)) m=$((p / 1000 * 1000))
-    p="$(ram_pool_max 2 "$v" "$RAM_KEEP_MIN")"
-    ct=$((p / 262500)) mt=$((p / 1000 * 1000))
-    [ "$c" -le 4 ] || c=4; [ "$ct" -le 4 ] || ct=4
-    [ "$m" -le 1000000 ] || m=1000000; [ "$mt" -le 1000000 ] || mt=1000000
-    [ "$c" -lt 1 ] || conv_line "$v" "$c" ""
-    [ "$ct" -le "$c" ] || conv_line "$v" "$ct" ", with little else running"
-    [ "$ct" -ge 1 ] || printf '        K/V in RAM: not one 262k conversation fits\n'
-    if [ "$mt" -gt 262144 ] && profile_fits "$HERE/profiles/xtx-xt-1m.env"; then
-      t="$m"; [ "$m" -gt 262144 ] || t="$mt"
-      printf '        or one conversation of up to %s tokens, ~%s GiB%s%s: xtx-xt-1m%s\n' \
-        "$( [ "$t" = 1000000 ] && echo 1M || echo "$((t / 1000))k")" "$(gib "$(ram_locked 2 "$v" "$t")")" \
-        "$( [ "$v" = exl3-3.05 ] || echo " (untested)")" "$( [ "$t" = "$m" ] || echo ", with little else running")" \
-        "$( [ "$t" = 1000000 ] || echo " --ctx $t")"
-    fi
-    if [ "$v" = nvfp4-35b ]; then
-      # this model reads 1,048,576 positions as trained: how many conversations of a context fit at once (6 is the
-      # most run together here), then with little else running
-      printf '        how many conversations at once, by context (xtx-xt-4x262k --agents N --ctx C):\n'
-      for t in 262144 500000 1000000; do
-        c=$(( $(ram_pool_max 2 "$v" "$RAM_KEEP") / (t + 356) )) ct=$(( $(ram_pool_max 2 "$v" "$RAM_KEEP_MIN") / (t + 356) ))
-        [ "$c" -le 6 ] || c=6; [ "$ct" -le 6 ] || ct=6
-        printf '          %9s tokens: %s%s\n' "$t" "$( [ "$c" -ge 1 ] && echo "$c (~$(gib "$(ram_locked 2 "$v" $((c * (t + 356))))") GiB)" || echo none)" \
-          "$( [ "$ct" -le "$c" ] || echo ", $ct with little else running (~$(gib "$(ram_locked 2 "$v" $((ct * (t + 356))))") GiB)")"
-      done
-    fi
-    # the K/V-in-RAM profile asked for, with the checkpoint given: does its pool fit?
-    [ -n "$kind" ] || continue
-    case "$best" in
-      *-4x262k)
-        want="${pool:-$(pval "$HERE/profiles/$best.env" KV_TOKENS 1050000)}" locked="$(ram_locked 2 "$v" "$want")"
-        case "$(ram_verdict "$locked")" in
-          tight) warn "$best with $(ckpt_label "$v"): its $want-token K/V pool locks ~$(gib "$locked") GiB: fits with little else running" ;;
-          over)
-            if [ "$ct" -ge 1 ]; then
-              warn "$best with $(ckpt_label "$v"): its $want-token K/V pool locks ~$(gib "$locked") GiB, more than this machine can hold"
-              next_pool=$(( (c >= 1 ? c : ct) * 262500 ))
-            else fail "$best with $(ckpt_label "$v"): not one 262k conversation fits in RAM"; fi ;;
-        esac ;;
-      *-1m)
-        want="${pool:-${ctx:-$(pval "$HERE/profiles/$best.env" CTX 1000000)}}" locked="$(ram_locked 2 "$v" "$want")"
-        case "$(ram_verdict "$locked")" in
-          tight) warn "$best with $(ckpt_label "$v"): a $want-token context locks ~$(gib "$locked") GiB: fits with little else running" ;;
-          over)
-            if [ "$mt" -gt 262144 ]; then
-              warn "$best with $(ckpt_label "$v"): a $want-token context locks ~$(gib "$locked") GiB, more than this machine can hold"
-              next_ctx=$(( m > 262144 ? m : mt ))
-            else fail "$best with $(ckpt_label "$v"): no context past 262k fits in RAM"; fi ;;
-        esac ;;
-    esac
-  done
-  if [ -z "$kind" ] && [ "$fits" = 0 ]; then
-    fail "no checkpoint fits this machine's RAM (docs/rdna3/limits.md#how-much-ram-do-i-need)"
+  if [ -n "$best" ] && [ "${conf[ENTRY]:-engine}" = engine ]; then
+    if [ -n "$kind" ]; then check_ram "$kind" 1
+    elif [ -z "$model" ]; then for v in nvfp4 exl3-3.05; do check_ram "$v" ""; done; fi
+    if [ -z "$model" ] && [ "$fits" = 0 ]; then fail "no checkpoint fits this machine's RAM (docs/rdna3/limits.md#how-much-ram-do-i-need)"; fi
   fi
   # the running containers with /dev/kfd: a server of any image (an older one after a rebuild) holds the GPUs
-  running=""
+  holders=""
   "$DOCKER" info >/dev/null 2>&1 &&
-    running="$("$DOCKER" ps -q 2>/dev/null |
+    holders="$("$DOCKER" ps -q 2>/dev/null |
                xargs -r "$DOCKER" inspect --format '{{.Name}} {{range .HostConfig.Devices}}{{.PathOnHost}} {{end}}' 2>/dev/null |
                awk '/ \/dev\/kfd / { sub(/^\//, "", $1); print $1 }' | paste -sd, || true)"
-  if [ -n "$running" ]; then
-    warn "a container with the GPUs is running ($running): a server holds the GPUs and its RAM until it stops"
+  if [ -n "$holders" ]; then
+    warn "a container with the GPUs is running ($holders): a server holds the GPUs and its RAM until it stops"
   else
+    # the verdicts above leave RAM_KEEP_MIN GiB at least to the other programs: said when these use more right now
     n="$(awk '/^MemAvailable/ { printf "%d", $2 / 1048576 }' "$MEMINFO")"
-    [ "$(LC_ALL=C awk -v t="$total" -v a="$n" 'BEGIN { printf "%d", t - a }')" -le 15 ] ||
-      warn "only $n GiB available now: other programs hold $(LC_ALL=C awk -v t="$total" -v a="$n" 'BEGIN { printf "%d", t - a }') GiB (the desktop and system took ~15 on the reference machine)"
+    used="$(LC_ALL=C awk '/^MemTotal/ { t = $2 } /^MemAvailable/ { a = $2 } END { printf "%.0f", (t - a) / 1048576 }' "$MEMINFO")"
+    [ "$used" -le "$RAM_KEEP_MIN" ] ||
+      warn "only $n GiB of RAM free right now, your other programs use $used: close some before starting a server that needs more than $n"
   fi
 
   echo "Host settings"
@@ -550,7 +628,7 @@ check_machine() {  # --check: what this machine has, what is missing, which prof
         exl3-3.05) ok "Qwen3.8-Flash-Next EXL3 checkpoint, 3.05 bits per weight" ;;
         exl3-*) warn "EXL3 checkpoint, ${kind#exl3-} bits per weight: only 3.05 bpw is measured here, no RAM estimate for this one" ;;
         mistral5-nano) ok "Mistral 5 Nano checkpoint (consolidated params.json)" ;;
-        *) warn "not one of the checkpoints the profiles are tuned for (NVFP4, EXL3, Mistral 5 Nano)" ;;
+        *) warn "not one of the checkpoints the settings are made for (NVFP4, EXL3, Mistral 5 Nano)" ;;
       esac
       if [ -f "$model/config.json" ]; then
         grep -q -e '"qwen4_exp"' -e '"qwen4_moe"' "$model/config.json" ||
@@ -574,7 +652,7 @@ check_machine() {  # --check: what this machine has, what is missing, which prof
 
   echo
   if [ "$bad" = 0 ] && [ -n "$best" ]; then
-    echo "Next: $(next_command "$best" "$next_ctx" "$next_pool" "$next_low")"
+    echo "Next: $(next_command)"
   elif [ "$bad" != 0 ]; then
     echo "Fix the FAIL lines first (docs/rdna3/getting-started.md)."
   fi
@@ -590,12 +668,14 @@ while [ $# -gt 0 ]; do
     --host) need "$@"; host="$2"; shift 2 ;;
     --ctx) need "$@"; ctx="$2"; shift 2 ;;
     --agents) need "$@"; agents="$2"; shift 2
-      [[ "$agents" =~ ^[1-9][0-9]*$ ]] || { echo "--agents needs a whole number of conversations (see --help)" >&2; exit 2; } ;;
+      [[ "$agents" =~ ^[1-9][0-9]*$ ]] || { echo "--agents needs a whole number of requests (see --help)" >&2; exit 2; } ;;
     --gpus) need "$@"; gpus="$2"; shift 2 ;;
     --image) need "$@"; image="$2"; image_set=1; shift 2 ;;
     --name) need "$@"; name="$2"; shift 2 ;;
     --served-name) need "$@"; served="$2"; served_set=1; shift 2 ;;
     --memory) need "$@"; memory="$2"; shift 2 ;;
+    --max-ram) need "$@"; max_ram="$2"; shift 2
+      [[ "$max_ram" =~ ^[1-9][0-9]*$ ]] || { echo "--max-ram needs a whole number of GiB (see --help)" >&2; exit 2; } ;;
     --vision) mm_args=(--image-max-tokens 1024); shift ;;
     --dry-run) dry=1; shift ;;
     --no-mtp) no_mtp=1; shift ;;
@@ -603,151 +683,133 @@ while [ $# -gt 0 ]; do
     --low-ram) low_ram=1; shift ;;
     --check) check=1; shift ;;
     --list)
-      printf '%-20s %-4s %9s %9s  %-8s %s\n' profile GPUs context "K/V pool" status description
-      for f in "$HERE"/profiles/*.env; do
-        awk -v n="$(basename "$f" .env)" -F= '
-          NR == 1 { sub(/^# /, ""); d = $0 }
-          /^(GPUS|CTX|KV_TOKENS|TESTED)=/ { v = $2; sub(/[ \t]*#.*/, "", v); k[$1] = v }
-          END { c = k["CTX"] ? k["CTX"] : 131072; s = (k["TESTED"] == "0") ? "untested" : "measured"
-                printf "%-20s %-4s %9s %9s  %-8s %s\n", n, k["GPUS"] ? k["GPUS"] : 1, c, k["KV_TOKENS"] ? k["KV_TOKENS"] : c, s, d }' "$f"
+      printf '%-28s %-10s %9s %9s  %s\n' name "VRAM, GiB" context "K/V pool" "requests at once"
+      while read -r profile file v over; do
+        case "$profile" in ''|\#*) continue ;; esac
+        read -r -a vram <<< "${v//,/ }"; kind=""; setup
+        printf '%-28s %-10s %9s %9s  %s\n' "$profile" "${v//,/ + }" "$ctx" "$kv" "$running"
+      done < "$HERE/profiles/names.txt"
+      for v in "$HERE"/profiles/*.env; do
+        [ "$(pval "$v" ENTRY engine)" != pair ] ||
+          printf '%-28s %-10s %9s %9s  %s\n' "$(basename "$v" .env)" "$(pval "$v" VRAM_GIB 0 | sed 's/ / + /')" "$(pval "$v" CTX 131072)" \
+            "$(pval "$v" CTX 131072)" "$(pval "$v" PARALLEL 2)"
       done
       exit 0 ;;
     --list-gpus) while read -r v; do
         LC_ALL=C awk -v c="$(card_name "$v")" '{ printf "HIP %s  PCI %s  %.1f GiB VRAM  %s\n", $1, $3, $2 / 1073741824, c }' <<< "$v"
       done < <(list_gpus); exit 0 ;;
+    --ram-plan) ram_plan; exit 0 ;;                       # for rdna3/ui.py, as the next three
+    # rows "CHECKPOINT VRAM [VRAM]" on stdin -> the settings of that model on these cards, one line each
+    --settings) while read -r kind v; do
+        read -r -a vram <<< "$v"; setup
+        echo "$ctx $running ${conf[FREETOKEN_TP_SPLIT]:-0.5} ${conf[MEMORY_RATIO]} $tier $( [ "${conf[FREETOKEN_MTP]:-}" = 1 ] || [[ "${conf[FT_ARGS]}" == *--speculative-* ]] && echo 1 || echo 0)"
+      done; exit 0 ;;
+    --pick-gpus) while read -r v; do echo "$(cut -d' ' -f1-3 <<< "$v") $(card_name "$v")"; done < <(pick_gpus); exit 0 ;;
+    --ckpt-kind) shift; for v in "$@"; do echo "$(ckpt_kind "$v")"; done; exit 0 ;;
     -h|--help) awk 'NR > 1 && !/^#/ { exit } NR > 1 { sub(/^# ?/, ""); print }' "$0"; exit 0 ;;
     --) shift; extra=("$@"); break ;;
     -*) echo "unknown option $1 (see --help)" >&2; exit 2 ;;
-    *) [ -z "$profile" ] || { echo "one profile only" >&2; exit 2; }; profile="$1"; shift ;;
+    *) [ -z "$profile" ] || { echo "one name only" >&2; exit 2; }; profile="$1"; shift ;;
   esac
 done
+if [ -n "$max_ram" ] && [ "$max_ram" -gt "$(max_ram="" ; ram_low_cap)" ]; then
+  echo "--max-ram $max_ram: this machine has $(ram_total) GiB and its system needs $RAM_KEEP_LOW at the least: $(max_ram="" ; ram_low_cap) at most" >&2; exit 2
+fi
 # a llama.cpp GGUF: --model names the file (the first one of a split GGUF), its folder is what gets mounted
 model_file=""
 if [ -f "$model" ] && [[ "$model" == *.gguf ]]; then model_file="$(basename "$model")" model="$(dirname "$model")"; fi
+user_ctx="$ctx" gpus_set="$gpus"
+[ -z "$model" ] || kind="$(ckpt_kind "$model")"
 if [ -n "$check" ]; then check_machine; exit $?; fi
-[ -n "$profile" ] || { echo "usage: rdna3/serve.sh <profile> --model DIR   (rdna3/serve.sh --check suggests a profile for this machine)" >&2; exit 2; }
-pfile="$HERE/profiles/$profile.env"
-[ -f "$pfile" ] || { echo "no profile '$profile' (rdna3/serve.sh --list)" >&2; exit 2; }
+[ -n "$model" ] || { echo "usage: rdna3/serve.sh --model DIR   (rdna3/serve.sh --check says what this machine can run)" >&2; exit 2; }
+[ -n "$profile" ] || [[ "${model_file,,}" != *ernie* ]] ||
+  { echo "ERNIE 5.5 Flash has a server of its own: name its setup (rdna3/serve.sh --list; docs/rdna3/ernie55.md)" >&2; exit 2; }
+choose_cards || { echo "$why" >&2; exit 2; }
 [ -d "$model" ] || { echo "--model must be the checkpoint directory, or the .gguf file of a GGUF checkpoint" >&2; exit 2; }
 model="$(cd "$model" && pwd)"
+if [ "$(pval "$file" ENTRY engine)" = pair ]; then
+  [ -z "$agents" ] || { echo "--agents: $profile runs a server of its own, with its own layout" >&2; exit 2; }
+  [ -z "$max_ram" ] || { echo "--max-ram: $profile runs a server of its own, whose RAM is not computed here" >&2; exit 2; }
+fi
+if [ -n "$agents" ]; then
+  [[ " ${extra[*]} " != *" --kv-reserve-tokens "* ]] || { echo "--agents sizes the K/V pool: leave '-- --kv-reserve-tokens' out" >&2; exit 2; }
+  [ "${ctx:-0}" -le 1048576 ] || { echo "--agents with --ctx $ctx: 1,048,576 positions at most" >&2; exit 2; }
+fi
+setup
 
-# the profile: GPUS / VRAM_GIB / CTX / KV_TOKENS / MEMORY / TESTED / FT_ARGS drive this script, every other KEY=value
-# is container env. ENTRY=pair runs a family's own server instead of `ft serve` (SLOTS / PARALLEL / GPU_ORDER size it:
-# models/ernie55/pair_server.py, the two-process layer split the engine cannot express)
-envs=() ft_args=() p_gpus=1 p_vram="" p_ctx=131072 p_kv="" p_memory=110g p_tested=1 p_exl3=0.77 p_entry=engine p_slots="" p_chunk="" p_parallel="" p_gpu_order="" p_image="" p_served=""
-while IFS= read -r line || [ -n "$line" ]; do
-  case "$line" in ''|\#*) continue ;; esac
-  key="${line%%=*}" val="${line#*=}"
-  case "$val" in  # a quoted value ends at its closing quote; an unquoted one at a " # comment"
-    \"*) val="${val#\"}" val="${val%%\"*}" ;;
-    *) val="${val%%[[:space:]]#*}" val="${val%"${val##*[![:space:]]}"}" ;;
-  esac
-  case "$key" in
-    GPUS) p_gpus="$val" ;;
-    VRAM_GIB) p_vram="$val" ;;
-    TESTED) p_tested="$val" ;;
-    CTX) p_ctx="$val" ;;
-    KV_TOKENS) p_kv="$val" ;;
-    MEMORY) p_memory="$val" ;;
-    EXL3_RATIO) p_exl3="$val" ;;
-    ENTRY) p_entry="$val" ;;
-    SLOTS) p_slots="$val" ;;
-    CHUNK) p_chunk="$val" ;;
-    PARALLEL) p_parallel="$val" ;;
-    GPU_ORDER) p_gpu_order="$val" ;;
-    IMAGE) p_image="$val" ;;
-    SERVED_NAME) p_served="$val" ;;
-    FT_ARGS) read -r -a ft_args <<< "$val" ;;
-    FREETOKEN_MTP|FREETOKEN_SPEC_*) [ -n "$no_mtp" ] || envs+=(-e "$key=$val") ;;  # --no-mtp drops the head's settings
-    *) envs+=(-e "$key=$val") ;;
-  esac
-done < "$pfile"
-if [ -n "$no_mtp" ]; then  # a profile may turn the head on with the engine's flags (Mistral 5 Nano)
-  kept=()
+envs=() ft_args=()
+drop() {  # leaves the flags of ft_args that match $1 out, each with its value
+  local i kept=()
   for ((i = 0; i < ${#ft_args[@]}; i++)); do
-    case "${ft_args[i]}" in --speculative-*) i=$((i + 1)) ;; *) kept+=("${ft_args[i]}") ;; esac
+    # shellcheck disable=SC2254  # a pattern on purpose
+    case "${ft_args[i]}" in $1) i=$((i + 1)) ;; *) kept+=("${ft_args[i]}") ;; esac
   done
   ft_args=("${kept[@]}")
+}
+for key in "${keys[@]}"; do
+  [ -n "${conf[$key]}" ] || continue
+  case "$key" in
+    GPUS|VRAM_GIB|TESTED|CTX|REQUESTS|KV|KV_TOKENS|MEMORY|MEMORY_RATIO|EXL3_RATIO|PREFILL|ENTRY|SLOTS|CHUNK|PARALLEL|GPU_ORDER|IMAGE|SERVED_NAME|FT_ARGS) ;;
+    FREETOKEN_MTP|FREETOKEN_SPEC_*) [ -n "$no_mtp" ] || envs+=(-e "$key=${conf[$key]}") ;;  # --no-mtp drops the head's settings
+    *) envs+=(-e "$key=${conf[$key]}") ;;
+  esac
+done
+read -r -a ft_args <<< "${conf[FT_ARGS]:-}"
+if [ "${conf[ENTRY]:-engine}" = engine ]; then
+  if [ "$running" -gt 1 ]; then drop --cuda-graph-max-bs; ft_args+=(--cuda-graph-max-bs "$running"); fi
+  ft_args+=(--max-running-requests "$running" --max-prefill-length "${conf[PREFILL]}" --memory-ratio "${conf[MEMORY_RATIO]}")
 fi
-user_ctx="$ctx" ctx="${ctx:-$p_ctx}" user_memory="$memory" memory="${memory:-$p_memory}"
-# the K/V pool the requests share: the profile's KV_TOKENS, never less than one request's context
-kv="${p_kv:-$ctx}"
-[ "$kv" -ge "$ctx" ] || kv="$ctx"
-if [ -n "$agents" ]; then
-  # N conversations of the context at once: each takes its context plus the decode's spare page in the pool the
-  # requests share (262,500 tokens for 262,144), and past the profile's four requests the server is told to run N
-  [ -n "$p_kv" ] && [ "$p_entry" = engine ] || { echo "--agents needs a profile with the K/V in host RAM (xtx-xt-4x262k): profile $profile has its own layout" >&2; exit 2; }
-  if [ "$ctx" -gt 262144 ] && [ "$(ckpt_kind "$model")" != nvfp4-35b ] && [ "$(ckpt_kind "$model")" != mistral5-nano ]; then
-    echo "--agents with --ctx $ctx: this checkpoint reads 262,144 positions as trained; one longer conversation is profile xtx-xt-1m (docs/rdna3/long-context.md)" >&2; exit 2
-  fi
-  [ "$ctx" -le 1048576 ] || { echo "--agents with --ctx $ctx: the model reads 1,048,576 positions at most" >&2; exit 2; }
-  [[ " ${extra[*]} " != *" --kv-reserve-tokens "* ]] || { echo "--agents sizes the K/V pool: leave '-- --kv-reserve-tokens' out" >&2; exit 2; }
-  kv=$((agents * (ctx + 356)))
-  if [ "$agents" -gt 4 ]; then
-    for i in "${!ft_args[@]}"; do
-      case "${ft_args[$i]}" in --max-running-requests|--cuda-graph-max-bs) ft_args[$((i + 1))]="$agents" ;; esac
-    done
-  fi
+[ -z "$no_mtp" ] || drop '--speculative-*'  # the head of Mistral 5 Nano, turned on with the engine's flags
+user_memory="$memory" memory="${memory:-${conf[MEMORY]:-110g}}"
+# a context past the positions the checkpoint declares: its rope table runs further, unchanged below them
+# (docs/rdna3/long-context.md)
+declared="$({ cat "$model/config.json" "$model/params.json" 2>/dev/null || true; } | tr -d ' \t\n' | { grep -o '"max_position_embeddings":[0-9]*' || true; } | cut -d: -f2 | sort -n | tail -1)"
+if [ -n "$declared" ] && [ "${conf[ENTRY]:-engine}" = engine ] && [ "$ctx" -gt "$declared" ] && [ -z "${conf[FREETOKEN_ROPE_MAX_POSITION]:-}" ]; then
+  envs+=(-e FREETOKEN_ROPE_MAX_POSITION=1048576)
+  echo "note: --ctx $ctx is past the $declared positions this checkpoint declares: its rope table is extended" >&2
 fi
-if [ "${mm_args[0]}" != --text-model-only ] && [ "$(ckpt_kind "$model")" = mistral5-nano ]; then
+if [ "${mm_args[0]}" != --text-model-only ] && [ "$kind" = mistral5-nano ]; then
   echo "--vision: this build serves the text of Mistral 5 Nano only (docs/rdna3/mistral5-nano.md)" >&2; exit 2
 fi
-if [ -z "${image_set:-}" ] && [ -n "$p_image" ]; then image="$p_image"; fi
-if [ -z "${served_set:-}" ] && [ -n "$p_served" ]; then served="$p_served"; fi
-if [ -z "${served_set:-}" ] && [ -z "$p_served" ] && [ "$(ckpt_kind "$model")" = nvfp4-35b ]; then served="qwen4-35b-a3b"; fi
-if [ "$profile" = xtx-xt-4x262k ] && [ "$(ckpt_kind "$model")" = nvfp4-35b ]; then
-  # Qwen4-35B-A3B on the two cards: a step of this model costs ~8 ms plus ~1 ms a row (Flash-Next: more a row), so
-  # every running request verifies drafts at full depth and the rows a step takes are chosen from its measured times
-  # (FREETOKEN_SPEC_STEP_COSTS, ms by requests x rows); the int8 projections take up to 16 rows as GEMVs. Measured at
-  # temperature 0.6 on six conversations' server against the profile's settings: 3 requests +18 % each, 4 +7 %,
-  # 6 +44 %; six tool agents +14 to +27 % tokens a second while three to six of them write.
-  running=4; [ "${agents:-0}" -le 4 ] || running="$agents"
-  kept=()
-  for ((i = 0; i < ${#envs[@]}; i += 2)); do
-    [[ "${envs[i + 1]}" == FREETOKEN_SPEC_BS_MAX=* || "${envs[i + 1]}" == FREETOKEN_SPEC_BS_DEEP=* ]] || kept+=("${envs[i]}" "${envs[i + 1]}")
-  done
-  # A long read beside writing requests: eight decode steps after each chunk that leaves prompt to read (three writers
-  # beside a cold 105k-token read: silent 15.4 s -> 2.7 s at most, the read 15.7 -> 16.6 s; agent turns as without).
-  envs=("${kept[@]}" -e FREETOKEN_INT8_ROWS_MAX=16 -e FREETOKEN_DECODE_INTERLEAVE=8 -e FREETOKEN_DECODE_INTERLEAVE_LONG=1)
-  [ -n "$no_mtp" ] || envs+=(-e "FREETOKEN_SPEC_BS_MAX=$running" -e "FREETOKEN_SPEC_BS_DEEP=$running"
-    -e FREETOKEN_SPEC_STEP_COSTS=1x2:10.0,1x3:10.9,1x4:12.5,2x2:13.3,2x3:14.1,2x4:16.7,3x2:15.2,3x3:20.1,3x4:23.3,4x2:17.0,4x3:23.0,4x4:28.4,5x2:21.0,5x3:27.8,5x4:32.6,6x2:24.7,6x3:30.5,6x4:34.6)
+[ -n "${image_set:-}" ] || image="${conf[IMAGE]:-$image}"
+if [ -z "${served_set:-}" ]; then
+  if [ -n "${conf[SERVED_NAME]:-}" ]; then served="${conf[SERVED_NAME]}"
+  elif [ "$kind" = nvfp4-35b ] || [[ "$model_file" == Qwen4-35B-A3B* ]]; then served="qwen4-35b-a3b"; fi
 fi
 if [ -n "$model_file" ]; then
-  if [ -z "${served_set:-}" ] && [ -z "$p_served" ] && [[ "$model_file" == Qwen4-35B-A3B* ]]; then served="qwen4-35b-a3b"; fi
   # the GGUF's dense tensors in bf16 through the checkpoints' own loader (tensor parallelism, the int8 dense kernels);
   # the experts keep their packed rows (docs/rdna3/options.md)
   envs+=(-e FREETOKEN_GGUF_DENSE_BF16=1)
   # a Q8_0 GGUF's experts do not all fit in VRAM as the NVFP4 ones do, so the expert cache takes whatever the ratio
-  # gives it: at the profile's 0.81 the 7900 XTX ended a 247k-token conversation 0.3 GiB under full VRAM, at 0.68 it
-  # keeps 3.6 GiB for a desktop and decode loses ~5 %. `-- --memory-ratio X` wins.
+  # gives it: at 0.81 the 7900 XTX ended a 247k-token conversation 0.3 GiB under full VRAM, at 0.68 it keeps 3.6 GiB for
+  # a desktop and decode loses ~5 %. `-- --memory-ratio X` wins.
   if [ "$p_gpus" = 2 ]; then
-    ft_args+=(--memory-ratio 0.68)
-    echo "note: GGUF checkpoint on two cards: --memory-ratio 0.68 instead of the profile's ('-- --memory-ratio X' overrides)" >&2
+    drop --memory-ratio; ft_args+=(--memory-ratio 0.68)
+    echo "note: GGUF checkpoint on two cards: --memory-ratio 0.68 instead of ${conf[MEMORY_RATIO]:-the usual one} ('-- --memory-ratio X' overrides)" >&2
   fi
 fi
-[ "$p_tested" = 1 ] || echo "note: profile $profile is UNTESTED (derived from measured profiles, see its header); please report what you measure" >&2
+[ "${conf[TESTED]:-1}" = 1 ] || echo "note: UNTESTED on these cards: the settings are estimated from those of an RX 7900 XTX and XT; please report what you measure" >&2
 
 # EXL3 checkpoints on two cards: the expert slices round to 384 / 256, so the card holding 384 bounds the
-# expert cache, and at the profiles' 0.80 the 7900 XTX peaked 200 MiB under full VRAM; 0.77 keeps ~0.5 GiB free
-# (xtx-xt). A profile's EXL3_RATIO replaces the 0.77 (xtx-xt-4x262k: 0.78, measured with 3.05 bpw). A checkpoint
-# heavier than the measured 3.05 bpw (4 bits per weight or more) gets 0.76 whatever the profile says: its experts
-# leave less room. `-- --memory-ratio X` wins.
+# expert cache, and at 0.80 the 7900 XTX peaked 200 MiB under full VRAM; 0.77 keeps ~0.5 GiB free
+# with the K/V in VRAM. The settings' EXL3_RATIO replaces the 0.77 (K/V in RAM: 0.78, measured with 3.05 bpw). A checkpoint
+# heavier than the measured 3.05 bpw (4 bits per weight or more) gets 0.76 whatever they say: its experts leave less room. `-- --memory-ratio X` wins.
 cfg=""
 if [ -f "$model/config.json" ]; then cfg="$(tr -d ' \t\n' < "$model/config.json" 2>/dev/null || true)"; fi
 if [[ "$cfg" == *'"quant_method":"exl3"'* ]] && [ "$p_gpus" = 2 ]; then
   bits="$(grep -o '"bits":[0-9.]*' <<< "$cfg" | head -1 | cut -d: -f2)"
-  ratio="$p_exl3"
+  ratio="${conf[EXL3_RATIO]:-0.77}"
   awk -v b="${bits:-0}" 'BEGIN { exit !(b >= 4) }' && ratio=0.76
-  ft_args+=(--memory-ratio "$ratio")
-  echo "note: EXL3 checkpoint (${bits:-?} bpw) on two cards: --memory-ratio $ratio instead of the profile's ('-- --memory-ratio X' overrides)" >&2
-  # the experts' intermediate is five 128-wide Hadamard blocks: two ranks hold 3 and 2 of them, never 2.5 each, so a
-  # profile with an even split (identical cards) gets the 0.6 the server would otherwise refuse to start without, and
+  drop --memory-ratio; ft_args+=(--memory-ratio "$ratio")
+  echo "note: EXL3 checkpoint (${bits:-?} bpw) on two cards: --memory-ratio $ratio instead of ${conf[MEMORY_RATIO]} ('-- --memory-ratio X' overrides)" >&2
+  # the experts' intermediate is five 128-wide Hadamard blocks: two ranks hold 3 and 2 of them, never 2.5 each, so
+  # an even split (identical cards) becomes the 0.6 the server would otherwise refuse to start without, and
   # the other layers the other way round (0.4): rank 1's free VRAM takes them, rank 0's goes to the expert cache
   # (reported from two RX 7900 XTX: 10,332 expert slots instead of 9,190, decode +7 %)
   if [[ " ${envs[*]} " != *" FREETOKEN_TP_SPLIT="* ]]; then
     envs+=(-e FREETOKEN_TP_SPLIT=0.6)
     [[ " ${envs[*]} " == *" FREETOKEN_TP_SPLIT_DENSE="* ]] || envs+=(-e FREETOKEN_TP_SPLIT_DENSE=0.4)
-    echo "note: EXL3 experts split in whole 128-wide blocks: FREETOKEN_TP_SPLIT=0.6 added to this even-split profile (rank 0 holds 384 of 640, rank 1 256), the other layers at 0.4 (FREETOKEN_TP_SPLIT_DENSE)" >&2
+    echo "note: EXL3 experts split in whole 128-wide blocks: FREETOKEN_TP_SPLIT=0.6 instead of an even split (rank 0 holds 384 of 640, rank 1 256), the other layers at 0.4 (FREETOKEN_TP_SPLIT_DENSE)" >&2
   fi
 fi
 
@@ -770,48 +832,54 @@ fi
 # one file at a time (the parallel loader's peak was killed under a 52 GiB limit), and a container limit that leaves
 # RAM_KEEP_LOW GiB to the system unless --memory says otherwise
 if [ -n "$low_ram" ]; then
-  for e in "${envs[@]}"; do
-    [ "$e" != FREETOKEN_QSA_KV_HOST=1 ] ||
-      { echo "--low-ram is for the profiles that keep the K/V in VRAM (xtx-xt, xtx, xt): $profile keeps it in RAM" >&2; exit 2; }
-  done
+  [ -z "${conf[FREETOKEN_QSA_KV_HOST]:-}" ] || { echo "--low-ram keeps the K/V in VRAM: $(what); fewer --agents or a shorter --ctx (262,144 tokens in all at most)" >&2; exit 2; }
   kept=()
-  for ((i = 0; i < ${#envs[@]}; i += 2)); do  # the profile's own setting of the RAM tier leaves the command
-    # ... nor the GatedDeltaNet states it keeps in RAM (2.2 GiB on two cards, 0.8 on one)
+  for ((i = 0; i < ${#envs[@]}; i += 2)); do  # the setting of the RAM tier leaves the command
+    # ... and that of the GatedDeltaNet states kept in RAM (2.2 GiB on two cards, 0.8 on one)
     [[ "${envs[i + 1]}" == FREETOKEN_HOST_KV=* || "${envs[i + 1]}" == FREETOKEN_GDN_SNAP_HOST=* ]] ||
       kept+=("${envs[i]}" "${envs[i + 1]}")
   done
-  envs=("${kept[@]}" -e FREETOKEN_HOST_KV=0)
-  kept=()
-  for ((i = 0; i < ${#ft_args[@]}; i++)); do
-    if [ "${ft_args[i]}" = --expert-load ]; then i=$((i + 1)); else kept+=("${ft_args[i]}"); fi
-  done
-  ft_args=("${kept[@]}" --expert-load serial)
+  envs=("${kept[@]}" -e FREETOKEN_HOST_KV=0) tier=0
+  drop --expert-load; ft_args+=(--expert-load serial)
   if [ -z "$user_memory" ]; then
     cap="$(ram_low_cap)"
-    [ "$cap" -lt "${p_memory%g}" ] || cap="${p_memory%g}"
+    [ "$cap" -lt "${conf[MEMORY]%g}" ] || cap="${conf[MEMORY]%g}"
     memory="${cap}g"
   fi
 fi
 
+# --max-ram: the serial loader as with --low-ram (the parallel one took 76 GiB for a server of 61), and the container's
+# limit; whether the server fits in it is judged below, before anything starts
+if [ -n "$max_ram" ]; then
+  [ -z "$user_memory" ] || { echo "--max-ram sets the container's limit: leave --memory out" >&2; exit 2; }
+  drop --expert-load; ft_args+=(--expert-load serial)
+  memory="${max_ram}g"  # also above the settings' MEMORY: a machine kept for the server gives it more than those leave a desktop
+fi
+
 # the RAM this server will lock (ram_locked) against what the machine can spare: a warning, `--check` says what fits
-kind="$(ckpt_kind "$model")" kvpool=0 tier_tokens=262144
-for e in "${envs[@]}"; do
-  case "$e" in
-    FREETOKEN_QSA_KV_HOST=1|FREETOKEN_SDSA_KV_HOST=1) kvpool="$(extra_pool)"; kvpool="${kvpool:-$kv}" ;;
-    FREETOKEN_HOST_KV=0) tier_tokens=0 ;;
-    FREETOKEN_HOST_KV_TOKENS=*) [ "$tier_tokens" = 0 ] || tier_tokens="${e#*=}" ;;
-  esac
-done
-locked="$(ram_locked "$p_gpus" "$kind" "$kvpool" "$tier_tokens")"
-[ -z "$agents" ] || echo "note: $agents conversations of $ctx tokens at once: a K/V pool of $kv tokens${locked:+, ~$(gib "$locked") GiB of RAM locked}" >&2
+kvpool=0
+if [ -n "$in_ram" ]; then kvpool="$(extra_pool)"; kvpool="${kvpool:-$kv}"; fi
+locked="$(ram_locked "$p_gpus" "$kind" "$kvpool" "$tier" "$running")"
+[ -z "$agents" ] || echo "note: $(what)${locked:+, ~$(gib "$locked") GiB of RAM locked}" >&2
 if [ -n "$locked" ]; then
+  if [ -n "$agents" ] && [ -z "$user_memory$max_ram$low_ram" ]; then
+    # the limit follows the requests asked for: MEMORY is meant for the four of the measured setups
+    memory="$(LC_ALL=C awk -v l="$locked" -v g="$RAM_GROWTH" -v m="${memory%g}" -v c="$(ram_low_cap)" 'BEGIN { n = int(l + g + 1); if (n > c) n = c; print (n > m ? n : m) }')g"
+  fi
   chk=(rdna3/serve.sh --check --model "$model")  # the check of this very server: its --ctx and K/V pool
   [ -z "$user_ctx" ] || chk+=(--ctx "$user_ctx")
-  chk+=("$profile")
+  [ -z "$profile" ] || chk+=("$profile")
+  [ -z "$gpus_set" ] || chk+=(--gpus "$gpus")
   [ -z "$agents" ] || chk+=(--agents "$agents")
   [ -z "$low_ram" ] || chk+=(--low-ram)
+  [ -z "$max_ram" ] || chk+=(--max-ram "$max_ram")
   [ -z "$(extra_pool)" ] || chk+=(-- --kv-reserve-tokens "$(extra_pool)")
   chk="$(printf '%q ' "${chk[@]}")" chk="${chk% }"
+  if ! ram_max_fits "$locked"; then
+    echo "--max-ram $max_ram: this server locks ~$(gib "$locked") GiB and grows by ~$RAM_GROWTH in use: fewer --agents, a shorter --ctx" \
+         "or a smaller checkpoint ('$chk' shows what fits)" >&2
+    exit 2
+  fi
   case "$(ram_verdict "$locked")" in
     over) if [ -n "$low_ram" ] && ram_low_fits "$locked"; then
             echo "note: --low-ram: this server will lock ~$(gib "$locked") GiB of this $(ram_total) GiB machine (container limit" \
@@ -825,32 +893,8 @@ if [ -n "$locked" ]; then
   esac
 fi
 
-if [ -z "$gpus" ] && [ -n "$p_gpu_order" ]; then
-  # a profile that pins the order instead of trusting the automatic pick: the ERNIE pair runs a process a card, and the
-  # follower -- which carries the 3.07 GiB head as well as its 21 layers -- wants the larger card. --gpus still wins.
-  gpus="$p_gpu_order"
-  echo "GPUs: $gpus (order pinned by the profile's GPU_ORDER)" >&2
-fi
-if [ -z "$gpus" ]; then
-  # one GPU: the smallest card with the profile's VRAM (keeps a bigger card free); several: the largest ones, largest
-  # first (the uneven split gives rank 0 the bigger share)
-  read -r -a need <<< "${p_vram:-0}"
-  mapfile -t found < <(pick_gpus | sort -k2,2nr)
-  skipped=$(( $(list_gpus | wc -l) - ${#found[@]} ))
-  [ "$skipped" = 0 ] || echo "note: $skipped GPU(s) of another architecture than the largest card's left out of the automatic choice (an integrated GPU; --gpus picks any card, rdna3/serve.sh --list-gpus)" >&2
-  if [ "$p_gpus" = 1 ]; then
-    mapfile -t found < <(printf '%s\n' "${found[@]}" | awk -v m="${need[0]}" '$2 >= m * 1073741824 * 0.97' | sort -k2,2n)
-  fi
-  [ "${#found[@]}" -ge "$p_gpus" ] || { echo "profile $profile needs $p_gpus GPU(s) with ${p_vram:-any} GiB; found: $(list_gpus | wc -l) GPU(s) (rdna3/serve.sh --list-gpus)" >&2; exit 2; }
-  pick=("${found[@]:0:$p_gpus}")
-  for r in "${!pick[@]}"; do
-    m="${need[$r]:-${need[0]}}"
-    awk -v v="$(echo "${pick[$r]}" | cut -d' ' -f2)" -v m="$m" 'BEGIN { exit !(v < m * 1073741824 * 0.97) }' &&
-      echo "warning: rank $r has less than the profile's $m GiB; lower --ctx or pick the cards with --gpus" >&2
-  done
-  gpus="$(printf '%s\n' "${pick[@]}" | cut -d' ' -f1 | paste -sd,)"
-  echo "GPUs: $(printf '%s\n' "${pick[@]}" | LC_ALL=C awk '{printf "%sHIP %s (PCI %s, %.0f GiB)", (NR > 1 ? ", " : ""), $1, $3, $2 / 1073741824}')" >&2
-fi
+[ "${#notes[@]}" = 0 ] || printf '%s\n' "${notes[@]}" >&2
+[ -z "$picked" ] || echo "GPUs: $picked" >&2
 mounts=(-v "$model:/models/m:ro")
 if [ -z "$dry" ] && ! "$DOCKER" info >/dev/null 2>&1; then
   echo "cannot reach the Docker daemon: is it running, and is your user in the 'docker' group (log in again after adding it)?" >&2
@@ -899,7 +943,7 @@ cmd=("$DOCKER" run --rm --init --name "$name" --network host --ipc=host "${gpu_f
      "${envs[@]}" "${mounts[@]}"
      "$image_id" ft serve --model "/models/m${model_file:+/$model_file}" --host "$host" --port "$port" --served-model-name "$served" "${mm_args[@]}"
      --max-seq-len-override "$ctx" --kv-reserve-tokens "$kv" "${temp_args[@]}" "${ft_args[@]}" "${extra[@]}")
-if [ "$p_entry" = pair ]; then
+if [ "${conf[ENTRY]:-engine}" = pair ]; then
   # A family's own server instead of `ft serve`. ERNIE 5.5 Flash needs it: the engine's multi-GPU is TP-only (no
   # pipeline mode) and the layout that fits the RAM budget is a two-process layer split, one card a process
   # (models/ernie55/pair_server.py; work/ernie55/NOTES-s2-pipelined-pair.md). The profile's SLOTS is the expert pool a
@@ -910,8 +954,8 @@ if [ "$p_entry" = pair ]; then
        -e PYTORCH_ALLOC_CONF=expandable_segments:True -e OMP_WAIT_POLICY=PASSIVE -e "HIP_VISIBLE_DEVICES=$gpus"
        "${envs[@]}" "${mounts[@]}" --entrypoint python3 "$image_id"
        -m freetoken.models.ernie55.pair_server --model /models/m --host "$host" --port "$port"
-       --served-name "$served" --ctx "$ctx" --slots "${p_slots:-1800}" --chunk "${p_chunk:-1024}" \
-       --parallel "${p_parallel:-2}"
+       --served-name "$served" --ctx "$ctx" --slots "${conf[SLOTS]:-1800}" --chunk "${conf[CHUNK]:-1024}" \
+       --parallel "${conf[PARALLEL]:-2}"
        "${ft_args[@]}" "${extra[@]}")
 fi
 if [ -n "$dry" ]; then

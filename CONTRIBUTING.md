@@ -2,10 +2,11 @@
 
 Thanks for helping! The most useful contributions right now:
 
-1. **Numbers from other hardware.** Run a profile (the `TESTED=0` ones especially: `xtx-xtx`, `xt-xt`, `gre`), then
+1. **Numbers from other hardware.** Start a model (cards other than an RX 7900 XTX and XT especially: two identical ones,
+   a 16 GB one), then
    `python3 rdna3/bench/quick_bench.py --label "<your cards>"`, and open an issue with the table, your GPUs
-   (`rdna3/serve.sh --list-gpus`), RAM, and the profile. A setup that works deserves a measured profile.
-2. **Bug reports** with what [troubleshooting.md](docs/rdna3/troubleshooting.md#reporting-a-problem) lists: profile,
+   (`rdna3/serve.sh --list-gpus`), RAM, and the command. Cards that work deserve measured settings.
+2. **Bug reports** with what [troubleshooting.md](docs/rdna3/troubleshooting.md#reporting-a-problem) lists: the command,
    `serve.sh --dry-run` output, GPUs, host kernel version, image commit, server log.
 3. **Fixes and optimizations**, following the rules below.
 

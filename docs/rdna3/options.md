@@ -41,19 +41,19 @@ The switches a user is likely to touch, and where their memory goes. Two things 
 The figures are Qwen3.8-Flash-Next's on the RX 7900 XTX + RX 7900 XT unless a cell names Qwen4-35B-A3B; the rows of
 the reference tables further down, and of [options-internals.md](options-internals.md), give how each was measured.
 
-**The base: one model on one profile** (RAM locked after the start, to the whole GiB:
+**The base: one model on your cards** (RAM locked after the start, to the whole GiB:
 [how it is counted](limits.md#how-the-ram-figures-are-taken); the VRAM is the cards', full):
 
-| | `xtx-xt` | `xtx` or `xt` | `xtx-xt-4x262k` |
+| | Two cards | One card | Two cards, `--agents N` |
 |---|---:|---:|---:|
-| Qwen3.8-Flash-Next NVFP4 | 85 GiB | 74 GiB | 97 GiB with three conversations (four do not fit 128 GB) |
+| Qwen3.8-Flash-Next NVFP4 | 85 GiB | 74 GiB | 97 GiB with three requests of 262k (four do not fit 128 GB) |
 | Qwen3.8-Flash-Next EXL3 3.05 bpw | 63 GiB | 53 GiB | 82 GiB with four |
 | Qwen4-35B-A3B NVFP4 ([qwen4-35b.md](qwen4-35b.md)) | 32 GiB | 26 GiB | 47 GiB with four |
 
-ERNIE 5.5 Flash Preview has its own profiles and server: 105 to 113 GiB of RAM in the container and both cards full
+ERNIE 5.5 Flash Preview has its own settings and server: 105 to 113 GiB of RAM in the container and both cards full
 ([ernie55.md](ernie55.md)).
 
-**Launcher flags** (`rdna3/serve.sh <profile> --model DIR ...`):
+**Launcher flags** (`rdna3/serve.sh --model DIR ...`; the setups measured go by their [names](profiles.md#names)):
 
 | Flag | What it does | System RAM | VRAM | Speed, and what else it changes |
 |---|---|---|---|---|
@@ -61,11 +61,12 @@ ERNIE 5.5 Flash Preview has its own profiles and server: 105 to 113 GiB of RAM i
 | `--no-mtp` | serves without the MTP draft head | 0.9-1.3 GiB less (the head's experts) and a RAM tier of 9.0 GiB instead of 9.5 | the head's experts leave the cache to the model's (an earlier build: 7,268 experts per card instead of 6,990) | a request alone loses the head's +55 % on `xtx-xt` (+14-19 % on one card); prompts read up to 5 % faster ([limits.md](limits.md#speculative-decoding-mtp)) |
 | `--hybrid` | the CPU computes part of the experts missing from VRAM | none: it reads the experts already in RAM | none | NVFP4 decode +46 % on `xtx`, +51 % on `xt`, +2 % on `xtx-xt`; 31 of 32 cores busy while generating on one card; answers not reproducible from one run to the next, not agent-validated ([cpu-experts.md](cpu-experts.md)) |
 | `--low-ram` | a 64 GB machine with EXL3 3.05 bpw: no RAM tier, the experts loaded one file at a time | 11 GiB less: 52 GiB locked instead of 63 on `xtx-xt` | the saved GatedDeltaNet states stay in VRAM | the same speeds and answers; a conversation pushed off the GPUs is read again when it comes back (31-56 s instead of 0.3 s at 116k-205k tokens) ([limits.md](limits.md#can-it-run-with-64-gb-of-ram)) |
-| `--ctx N` | a shorter context for one request | on `xtx-xt-1m`, a smaller K/V pool: 14,144 bytes less per token and card | where the K/V is in VRAM, its room goes to the expert cache: 250,000 instead of 262,144 gives back 134-152 expert slots per card | 0.2-1.7 % of agent-turn decode at 250,000 |
-| `--agents N` | on `xtx-xt-4x262k`: N conversations of `--ctx` tokens at once (the pool, and N requests run together past four) | the pool: per conversation of 262,144 tokens on two cards 6.9 GiB (Qwen4-35B-A3B: 5.5 GiB; 10.5 GiB at 500,000, 21 GiB at 1,000,000) | Qwen4-35B-A3B on the XTX after the start: 17.5 GiB with a 1.6M-token pool, 20.0 GiB with 3.0M | past four requests decoding together, no drafts with Qwen3.8-Flash-Next (with Qwen4-35B-A3B every request keeps its drafts); `--check` lists what fits ([long-context.md](long-context.md#how-many-conversations-at-which-context)) |
-| `-- --kv-reserve-tokens N` | the K/V pool of `xtx-xt-4x262k`, shared by the requests | 6.9 GiB per conversation of 262,500 tokens on two cards (Qwen4-35B-A3B: 5.5 GiB) | none | `787500` holds three conversations, `525000` two ([long-context.md](long-context.md)) |
-| `-- --memory-ratio X` | the share of each card's free VRAM the engine plans on | none | higher: more expert slots and less room for a prefill's working memory. The profiles use 0.80 (0.81 in `xtx-xt-4x262k`; EXL3 on two cards 0.77, 0.78 in `xtx-xt-4x262k`, 0.76 at 4 bpw and more; a GGUF on two cards 0.68) | too high and a long prompt runs out of VRAM ([troubleshooting.md](troubleshooting.md#out-of-memory-at-start-up-or-on-long-prompts)) |
-| `--memory SIZE` | the container's RAM limit | a ceiling, not a use: 110g in the profiles, 104g with the K/V in RAM, 115g for ERNIE 5.5 Flash Preview's two and three 262k requests | none | a server that passes it is killed |
+| `--ctx N` | the longest context of a request: 262,144 tokens by default on two cards, 131,072 on one | past 262,144, the K/V pool: 14,144 bytes per token and card (Qwen4-35B-A3B: 11,267) | up to 262,144 the K/V is in VRAM and a shorter context gives its room to the expert cache: 250,000 instead of 262,144 gives back 134-152 expert slots per card | 0.2-1.7 % of agent-turn decode at 250,000 |
+| `--agents N` | N concurrent requests, each with room for `--ctx` tokens | past 262,144 tokens in all, the pool: per request of 262,144 tokens on two cards 6.9 GiB (Qwen4-35B-A3B: 5.5 GiB; 10.5 GiB at 500,000, 21 GiB at 1,000,000) | Qwen4-35B-A3B on the XTX after the start: 17.5 GiB with a 1.6M-token pool, 20.0 GiB with 3.0M | past four requests decoding together, no drafts with Qwen3.8-Flash-Next (with Qwen4-35B-A3B every request keeps its drafts); `--check` lists what fits ([long-context.md](long-context.md#how-many-requests-at-which-context)) |
+| `--max-ram GIB` | the most RAM the server may take: a setup that needs more is refused | the container is limited to it | none | the experts are loaded one file at a time: a slower start |
+| `-- --kv-reserve-tokens N` | the pool by hand, in tokens (`--agents` sizes it for you) | 6.9 GiB per 262,500 tokens on two cards (Qwen4-35B-A3B: 5.5 GiB) | none | `787500` holds three requests of 262,144, `525000` two |
+| `-- --memory-ratio X` | the share of each card's free VRAM the engine plans on | none | higher: more expert slots and less room for a prefill's working memory. The profiles use 0.80 (0.81 with the K/V in RAM on two cards; EXL3 on two cards 0.77, 0.78 with the K/V in RAM, 0.76 at 4 bpw and more; a GGUF on two cards 0.68) | too high and a long prompt runs out of VRAM ([troubleshooting.md](troubleshooting.md#out-of-memory-at-start-up-or-on-long-prompts)) |
+| `--memory SIZE` | the container's RAM limit | a ceiling, not a use: 110g in the profiles, 104g with the K/V in RAM (more when `--agents` needs it), 115g for ERNIE 5.5 Flash Preview's two and three 262k requests | none | a server that passes it is killed |
 
 **What the profiles already set** (an environment variable or an `ft serve` flag in `rdna3/profiles/*.env`):
 
@@ -73,15 +74,15 @@ ERNIE 5.5 Flash Preview has its own profiles and server: 105 to 113 GiB of RAM i
 |---|---|---|---|---|
 | `--moe-strategy offload --moe-cache-auto` | every expert in pinned RAM, the most used ones cached in VRAM | the bulk of the server: ~63 GiB of experts in NVFP4, ~43 in EXL3 3.05 bpw | everything the rest leaves free | decode speed follows the number of cached experts |
 | `--ple-backend disk` | the n-gram embedding tables read from the checkpoint on demand | 176 MiB for a cache of rows (`FREETOKEN_PLE_ROW_CACHE_ROWS`); the tables' 51 GB (33 in EXL3 3.05 bpw) stay on disk, without page cache | none | the rows a prompt needs are read from the drive as it is processed |
-| `FREETOKEN_HOST_KV=1`, the RAM tier (`xtx-xt`, `xtx`, `xt`) | conversations pushed off the GPUs are kept in RAM | 9.5 GiB on two cards, ~5 on one (estimated; Qwen4-35B-A3B on two cards: 7.3) | none | a returning conversation resumes in ~2 s instead of being read again |
-| `FREETOKEN_QSA_KV_HOST=1`, the K/V in RAM (`xtx-xt-4x262k`, `xtx-xt-1m`) | the attention K/V of every conversation lives in RAM | 6.9 GiB per 262k conversation on two cards, 26 GiB for 1M tokens, in place of the RAM tier's 9.5 | the K/V's VRAM goes to the expert cache (earlier builds: ~11.3k experts per card instead of 9.8k) | four full contexts at once, or one of 1M; a request alone a few percent slower on an earlier build ([long-context.md](long-context.md)) |
+| `FREETOKEN_HOST_KV=1`, the RAM tier (with the K/V in VRAM) | conversations pushed off the GPUs are kept in RAM | 9.5 GiB on two cards, ~5 on one (estimated; Qwen4-35B-A3B on two cards: 7.3) | none | a returning conversation resumes in ~2 s instead of being read again |
+| `FREETOKEN_QSA_KV_HOST=1`, the K/V in RAM (past 262,144 tokens in all) | the attention K/V of every request lives in RAM | 6.9 GiB per 262k conversation on two cards, 26 GiB for 1M tokens, in place of the RAM tier's 9.5 | the K/V's VRAM goes to the expert cache (earlier builds: ~11.3k experts per card instead of 9.8k) | four full contexts at once, or one of 1M; a request alone a few percent slower on an earlier build ([long-context.md](long-context.md)) |
 | `FREETOKEN_GDN_SNAP_HOST=1` | the saved GatedDeltaNet states of the cached conversations in RAM | 2.2 GiB on two cards, 0.8 on one (Qwen4-35B-A3B on two cards: 1.2) | frees 1,214 MiB on the XTX and 944 on the XT at four requests | NVFP4 on `xtx-xt-4x262k`: +3.5 % for one request, +7.6 % for three |
 | `FREETOKEN_EMBED_HOST=1` (the default on ROCm) | the input embedding in RAM | 1.2 GiB with the cache of PLE rows | frees 606 MiB per card on two cards, 1.18 GiB on one | the same answers |
 | `FREETOKEN_INT8_DENSE=1` | the dense layers in int8 | none | frees ~2.4 GiB per card | +28 % decode; lossy, agent-validated |
 | `FREETOKEN_MTP=1` | the MTP draft head | see `--no-mtp` above | see `--no-mtp` above | see `--no-mtp` above |
-| `FREETOKEN_DMA_ALLREDUCE=1` (`xtx-xt`, `xtx-xt-4x262k`, `xtx-xt-1m`) | a long read's large exchanges through the copy engines | 160 MiB | a 32 MiB ring per card | a 96k-token read 1.5-3 % shorter |
-| `FREETOKEN_NVFP4_PREFILL_BLOCK=8192` (`xtx-xt`, `xtx-xt-4x262k`) | the NVFP4 experts of a prompt 8192 tokens at a time | none | ~600 MiB of working memory on the XTX while a prompt is read | cold reads +7.9 % |
-| `--max-running-requests 4` (two cards) | four requests decoded together | none | each request's live states and graphs; the one-card profiles keep 1 (four would take ~2 GiB more, estimated) | a fifth request waits |
+| `FREETOKEN_DMA_ALLREDUCE=1` (XTX + XT) | a long read's large exchanges through the copy engines | 160 MiB | a 32 MiB ring per card | a 96k-token read 1.5-3 % shorter |
+| `FREETOKEN_NVFP4_PREFILL_BLOCK=8192` (XTX + XT) | the NVFP4 experts of a prompt 8192 tokens at a time | none | ~600 MiB of working memory on the XTX while a prompt is read | cold reads +7.9 % |
+| `--max-running-requests 4` (two cards) | four requests decoded together | none | each request's live states and graphs; one card runs 1 by default (four would take ~2 GiB more, estimated) | a fifth request waits; `--agents N` raises it |
 | `FREETOKEN_VRAM_MARGIN_MIB` (`512` on ROCm) | keeps the torch allocator this far from a full card | none | 512 MiB per card that only the driver and the desktop use | protects from the faults of a full card |
 | `FREETOKEN_MLOCK=1` (the default) | locks the server's memory | makes all of the above unswappable | none | avoids pauses of several seconds |
 

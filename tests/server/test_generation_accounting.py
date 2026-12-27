@@ -121,6 +121,32 @@ def test_stats_reports_backend_page_size(pools, expected):
     assert doc["kv"] == {"used_pages": 0, "total_pages": 130, "page_size": expected}
 
 
+def test_stats_list_the_requests_in_flight_with_their_tokens():
+    from freetoken.server.stats import StatsTracker
+
+    tracker = StatsTracker()
+    tracker.on_new_user(42)
+    at = tracker._live[42][0]
+    tracker.observe(UserReply(uid=42, incremental_output="", finished=False, prompt_tokens_delta=100, cached_tokens=64), now=at)
+    (row,) = tracker.running(at + 1.0)
+    assert row == {"age_ms": 1000, "ttft_ms": None, "prompt_tokens": 100, "cached_tokens": 64, "completion_tokens": 0}
+    tracker.observe(_ack(completion=2, out="ab"), now=at + 1.5)
+    tracker.observe(_ack(completion=1, out="c"), now=at + 1.6)
+    (row,) = tracker.running(at + 2.0)
+    assert (row["ttft_ms"], row["completion_tokens"]) == (1500, 3)
+    tracker.observe(_ack(finished=True), now=at + 2.1)
+    assert tracker.running() == []
+
+
+def test_the_row_says_how_much_of_the_prompt_was_cached():
+    request_ring.reset()
+    done = _ack(completion=1, out="a", finished=True)
+    done.cached_tokens = 4
+    done.prompt_tokens_delta = 5
+    asyncio.run(generate_full(42, _spec(), FakeState([done]), source="/v1/chat/completions"))
+    assert _last_row()["cached_tokens"] == 4
+
+
 def test_non_stream_records_the_request_with_real_token_totals():
     request_ring.reset()
     st = FakeState([_ack(prompt=5, completion=1, out="a"), _ack(completion=2, out="bc", finished=True)])

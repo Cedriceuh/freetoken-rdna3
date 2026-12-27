@@ -27,7 +27,7 @@ optimization.
   whole GiB (`rdna3/tools/ram-locked.sh`); a documented figure is replaced only when a new reading differs from it by
   more than 1 GiB ([limits.md](docs/rdna3/limits.md#how-the-ram-figures-are-taken)).
 - **Report only what was run.** Never state a test or benchmark result that was not produced on real hardware in this
-  session; say "untested" otherwise, as the `TESTED=0` profiles do.
+  session; say "untested" otherwise, as the settings marked `TESTED=0` do.
 - **Do not push, open pull requests or issues, or publish anything on the user's behalf.** The human owns every line
   and must be able to explain it.
 - **No AI attribution lines** in commits (`Co-authored-by`, `Assisted-by`): the user is the author.
@@ -44,7 +44,7 @@ python/freetoken/      the engine (upstream layout: server/, scheduler/, kvcache
   models/mistral5_nano/       Mistral 5 Nano (its fused kernels: kernel/triton/mistral5_fused.py, mistral5_prefill.py, kernel/mistral5_*.py)
   models/ernie55/             ERNIE 5.5 Flash Preview and its own server (a layer split, one process a card)
 tests/                 CPU tests, mirroring python/freetoken/
-rdna3/                 profiles, serve.sh, GPU checks (tests/), micro-benchmarks (bench/), tools/
+rdna3/                 serve.sh and the settings it picks (profiles/), ui.py (the same choices on a local page), GPU checks (tests/), micro-benchmarks (bench/), tools/
 docs/rdna3/            this repository's documentation; docs/*.md is upstream's
 Dockerfile.rdna3       the ROCm image
 ```

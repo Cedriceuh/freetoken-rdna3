@@ -4,24 +4,23 @@ Qwen4-35B-A3B ([RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qw
 35B-parameter mixture of experts with about 3B active per token. It has the architecture of Qwen3.8-Flash-Next at a
 smaller size: 40 layers (30 GatedDeltaNet, 10 sparse attention), 256 experts per layer with 8 picked per token, four
 residual streams, the n-gram embedding tables read from disk, an MTP draft head and a vision tower. The checkpoint is
-47 GB on disk. The same `ft serve`, the same profiles and the same options serve it; nothing is tuned for it yet.
+47 GB on disk. The same `ft serve`, the same settings files and the same options serve it.
 
-Everything on this page was measured on an RX 7900 XTX + RX 7900 XT machine, MTP head on, with the profiles as shipped:
-`xtx-xt-4x262k` (K/V in host RAM), `xtx-xt`, `xtx` and `xt`. `xtx-xt-1m`, `--hybrid` and `--low-ram` have not been run
-with this model; its contexts past 262,144 tokens run on `xtx-xt-4x262k` with `--ctx`
-([below](#contexts-and-conversations-at-once)).
+Everything on this page was measured on an RX 7900 XTX + RX 7900 XT machine, MTP head on. The tables call the
+setups by their [names](profiles.md#names): `xtx-xt` is the two cards with the K/V in VRAM, `xtx-xt-4x262k` the two
+with the K/V in host RAM (`--agents 4`), `xtx` and `xt` one card. `--hybrid` and `--low-ram` have not been run with this
+model.
 
 ## Running it
 
 ```bash
 rdna3/download.sh qwen4-35b                                             # 47 GB into ~/models/Qwen4-35B-A3B-NVFP4
 rdna3/serve.sh --check --model ~/models/Qwen4-35B-A3B-NVFP4             # what fits in your RAM
-rdna3/serve.sh xtx-xt-4x262k --model ~/models/Qwen4-35B-A3B-NVFP4       # four conversations of 262,144 tokens
-rdna3/serve.sh xtx-xt-4x262k --model ~/models/Qwen4-35B-A3B-NVFP4 --vision   # the same, with image input
-rdna3/serve.sh xtx-xt-4x262k --model ~/models/Qwen4-35B-A3B-NVFP4 --agents 6                  # six of 262,144
-rdna3/serve.sh xtx-xt-4x262k --model ~/models/Qwen4-35B-A3B-NVFP4 --agents 3 --ctx 1000000   # three of 1M
-rdna3/serve.sh xtx --model ~/models/Qwen4-35B-A3B-NVFP4                 # one card (or xt), 131,072 tokens
-rdna3/serve.sh xtx --model ~/models/Qwen4-35B-A3B-NVFP4 --ctx 262144    # one card, the full 262,144
+rdna3/serve.sh --model ~/models/Qwen4-35B-A3B-NVFP4                     # two cards: up to four requests sharing 262,144 tokens
+rdna3/serve.sh --model ~/models/Qwen4-35B-A3B-NVFP4 --agents 4          # four concurrent requests of 262,144 tokens each
+rdna3/serve.sh --model ~/models/Qwen4-35B-A3B-NVFP4 --agents 4 --vision # the same, with image input
+rdna3/serve.sh --model ~/models/Qwen4-35B-A3B-NVFP4 --agents 3 --ctx 1000000    # three of 1M
+rdna3/serve.sh --model ~/models/Qwen4-35B-A3B-NVFP4 --gpus 1 --ctx 262144       # one card of two, the full 262,144
 ```
 
 The API reports the model as `qwen4-35b-a3b` (`--served-name` changes it). Tool calls and thinking use the parsers of
@@ -30,26 +29,26 @@ Qwen3.8-Flash-Next (`qwen3_coder`, `qwen3`), picked automatically; `reasoning_ef
 whose `chat_template_kwargs` already names a thinking setting (`enable_thinking`, as some clients always send) is
 rendered with those alone: its effort then goes inside them, `"reasoning_effort": "low"` beside `enable_thinking`.
 
-## Contexts and conversations at once
+## Contexts and concurrent requests
 
 The model is trained to 1,048,576 positions, so `--ctx` goes past 262,144 with nothing else changed, and `--agents N`
-sizes the K/V pool in RAM for N conversations of that context
-([how the context, the pool and the requests fit together](long-context.md#how-many-conversations-at-which-context)).
+gives N requests that context each
+([how the context, the pool and the requests fit together](long-context.md#how-many-requests-at-which-context)).
 On the 128 GB reference machine; RAM is what the server locks after its start, without `--vision` (+2 GiB):
 
-| Cards | Start with | Holds | RAM locked |
+| Cards | Options | Holds | RAM locked |
 |---|---|---|---:|
-| one XTX or XT | `xtx` / `xt` | 1 conversation of 131,072 tokens | 26 GiB |
-| one XTX or XT | `xtx --ctx 262144` / `xt --ctx 262144` | 1 conversation of 262,144 tokens, decode 5-9 % slower ([measured](benchmarks.md#one-card-with-the-full-262144-tokens---ctx-262144)) | 26 GiB |
-| XTX + XT | `xtx-xt` | 4 requests sharing 262,144 tokens | 32 GiB |
-| XTX + XT | `xtx-xt-4x262k` | 4 conversations of 262,144 each | 47 GiB |
-| XTX + XT | `xtx-xt-4x262k --agents 6` | 6 conversations of 262,144 each | 58 GiB |
-| XTX + XT | `xtx-xt-4x262k --agents 6 --ctx 500000` | 6 conversations of 500,000 each | 88 GiB |
-| XTX + XT | `xtx-xt-4x262k --agents 3 --ctx 1000000` | 3 conversations of 1,000,000 each | 88 GiB |
-| XTX + XT | `xtx-xt-4x262k --ctx 1000000` | 1 conversation of 1,000,000 (or several within the profile's 1,050,000-token pool) | 47 GiB |
+| one XTX or XT | | 1 request of 131,072 tokens | 26 GiB |
+| one XTX or XT | `--ctx 262144` | 1 request of 262,144 tokens, decode 5-9 % slower ([measured](benchmarks.md#one-card-with-the-full-262144-tokens---ctx-262144)) | 26 GiB |
+| XTX + XT | | 4 requests sharing 262,144 tokens | 32 GiB |
+| XTX + XT | `--agents 4` | 4 requests of 262,144 each | 47 GiB |
+| XTX + XT | `--agents 6` | 6 requests of 262,144 each | 58 GiB |
+| XTX + XT | `--agents 6 --ctx 500000` | 6 requests of 500,000 each | 88 GiB |
+| XTX + XT | `--agents 3 --ctx 1000000` | 3 requests of 1,000,000 each | 88 GiB |
+| XTX + XT | `--ctx 1000000` | 1 request of 1,000,000, or several sharing them | 47 GiB |
 
-`rdna3/serve.sh --check --model DIR` lists how many conversations of 262,144, 500,000 and 1,000,000 tokens your
-machine's RAM holds; a conversation of 262,144 tokens costs 5.5 GiB, one of 1,000,000 21 GiB. Six is the most run
+`rdna3/serve.sh --check --model DIR` lists how many requests of 262,144, 500,000 and 1,000,000 tokens your
+machine's RAM holds; room for 262,144 tokens costs 5.5 GiB, one of 1,000,000 21 GiB. Six is the most run
 together, and the two 88 GiB rows leave a 128 GB machine little room (below).
 
 Measured (the runs of several conversations with `--vision`), each conversation grown by blocks of this repository's
@@ -57,7 +56,7 @@ source and documentation, with a value planted in each block and asked back at e
 
 | `xtx-xt-4x262k` with | RAM locked | VRAM peak, XTX / XT | Run | Result |
 |---|---:|---:|---|---|
-| `--ctx 1000000` (the profile's pool) | 46.9 GiB | 17.4 / 13.9 GiB | one conversation to 983,685 tokens | 7 of 7 values; blocks read at 6,144 tok/s at the start, 4,035 at the end |
+| `--ctx 1000000` (a pool of 1,050,000) | 46.9 GiB | 17.4 / 13.9 GiB | one conversation to 983,685 tokens | 7 of 7 values; blocks read at 6,144 tok/s at the start, 4,035 at the end |
 | `--agents 6` | 60-62 GiB | 19.0 / 14.7 GiB | six conversations at once to 230k-251k | 12 of 12 values |
 | `--agents 6 --ctx 500000` | 90-91 GiB | 21.2 / 17.0 GiB (six short requests) | six requests of 3k tokens at once; six conversations at once to ~250k on a pool of 3,150,000 | all answered; 12 of 12 values |
 | `--agents 3 --ctx 1000000` | 93 GiB with a pool of 3,150,000 | 21.7 GiB on the XTX | three conversations at once to 976k-993k, three times | 7 of 7 values in each |
@@ -187,7 +186,7 @@ most):
 
 ## Depth sweep, two cards and one
 
-One conversation grown to the profile's maximum context, as in [benchmarks.md](benchmarks.md#how-the-numbers-are-taken)
+One conversation grown to the setup's maximum context, as in [benchmarks.md](benchmarks.md#how-the-numbers-are-taken)
 (`rdna3/bench/depth_sweep.py`, median of two passes, on a second server once the kernels are compiled): TG is greedy
 decode over 256 tokens, PP the speed of reading the new block, the turn the time to the first token of a following
 ~1k-token turn.

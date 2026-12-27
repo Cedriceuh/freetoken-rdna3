@@ -8,6 +8,14 @@ What each change measured, and how it was found: [docs/rdna3/journey.md](docs/rd
 
 ### New
 
+- A start needs only the model: `rdna3/serve.sh --model DIR` finds the cards, and `--agents N --ctx C` give N concurrent
+  requests C tokens each, the K/V going to host RAM past 262,144 tokens in all. The fifteen profiles are four settings
+  files (one card or two, the Qwen models or Mistral 5 Nano); their names still work and give the same command
+  ([profiles.md](docs/rdna3/profiles.md)).
+- `rdna3/ui.py`: a local web page (Python alone) that checks the machine, shows the RAM and the VRAM a setup takes before
+  it starts, starts it with `serve.sh` and follows the server.
+- `rdna3/serve.sh --max-ram GIB`: the most RAM the server may take, less to keep room for other programs, more on a
+  machine kept for it. `--check` lists how many requests fit, by context.
 - Mistral 5 Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, 95B, text only), on two cards or on one, with five profiles
   of its own, its MTP draft head on: 138-150 tok/s decode and 5,870-8,220 tok/s of prompt from 9k to 260k tokens on the
   XTX + XT, 54 GiB of RAM; four conversations of 262k in 63 GiB; up to 1M tokens. Agentic benchmark: 18 of 29 in one run

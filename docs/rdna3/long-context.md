@@ -2,65 +2,63 @@
 
 Two independent things decide how much context a server holds:
 
-1. **Where the attention K/V lives** sets how many tokens all the requests hold together. In VRAM (`xtx-xt`) the pool
-   is 262,144 tokens, shared by every request running. In pinned host RAM (`FREETOKEN_QSA_KV_HOST=1`) it is as large
-   as your RAM allows.
+1. **Where the attention K/V lives** sets how many tokens all the requests hold together. In VRAM the pool is one
+   context, up to 262,144 tokens, shared by every request running. In pinned host RAM (`FREETOKEN_QSA_KV_HOST=1`) it is
+   as large as your RAM allows. `rdna3/serve.sh` keeps it in VRAM up to 262,144 tokens in all and moves it to RAM past
+   that.
 2. **How far the positions go** sets how long one request can be: a longer prompt is refused. Qwen4-35B-A3B is trained
    to 1,048,576 positions, as is Mistral 5 Nano, and needs nothing more. Qwen3.8-Flash-Next is trained to 262,144;
-   `FREETOKEN_ROPE_MAX_POSITION=1048576` (profile `xtx-xt-1m`) extends its rope table to 1,048,576 positions, the same
+   past them `serve.sh` extends its rope table to 1,048,576 positions (`FREETOKEN_ROPE_MAX_POSITION=1048576`), the same
    table below 262,144, so shorter contexts are unchanged.
 
-| Profile | K/V | Pool, all requests together | One request, up to | Positions |
-|---|---|---:|---:|---|
-| `xtx`, `xt` | VRAM | 131,072, or `--ctx` | 131,072, or `--ctx` up to 262,144 | native |
-| `xtx-xt` | VRAM | 262,144 | 262,144 | native |
-| `xtx-xt-4x262k` | host RAM | 1,050,000 (4 x 262,144 and a spare page each), or what `--agents` sizes | 262,144, or `--ctx` up to the model's positions | native |
-| `xtx-xt-1m` | host RAM | 1,000,000 | 1,000,000 | extended to 1,048,576 (Qwen3.8-Flash-Next) |
+| Start with | K/V | Pool, all requests together | One request, up to |
+|---|---|---:|---:|
+| one card | VRAM | 131,072 | 131,072 |
+| one card, `--ctx 262144` | VRAM | 262,144 | 262,144 |
+| two cards | VRAM | 262,144 | 262,144 |
+| two cards, `--agents 4` | host RAM | 1,050,000 (4 x 262,144 and a spare page each) | 262,144 |
+| two cards, `--ctx 1000000` | host RAM | 1,000,000 | 1,000,000 |
+| two cards, `--agents 3 --ctx 1000000` | host RAM | 3,001,068 | 1,000,000 |
 
 This page is the mechanism. What each model holds, in how much RAM, and what was measured:
-[Qwen4-35B-A3B](qwen4-35b.md#contexts-and-conversations-at-once),
-[Qwen3.8-Flash-Next](qwen3.8-flash-next.md#contexts-and-conversations-at-once),
-[Mistral 5 Nano](mistral5-nano.md#contexts-prefix-cache-and-memory) (its own `mistral5-nano-xtx-xt-4x262k` and
-`-1m` profiles).
+[Qwen4-35B-A3B](qwen4-35b.md#contexts-and-concurrent-requests),
+[Qwen3.8-Flash-Next](qwen3.8-flash-next.md#contexts-and-concurrent-requests),
+[Mistral 5 Nano](mistral5-nano.md#contexts-prefix-cache-and-memory).
 
-## How many conversations, at which context
+## How many requests, at which context
 
-Three numbers describe a server with the K/V in RAM, and `rdna3/serve.sh` sets them together:
+A **concurrent request** is a prompt being read or an answer being written. A conversation at rest is not one: its K/V
+stays in the prefix cache as long as nothing needs the room, and is read again otherwise. So N is the number of agents
+or users that work at the same time, not the number of conversations open.
 
 | | Set by | What it bounds |
 |---|---|---|
-| the context of one conversation | `--ctx C` | a longer prompt is refused |
-| the pool | `--agents N`: N x (C + a spare page of 356 tokens) | the tokens all the conversations being read or answered hold together; this is what takes RAM |
-| the requests run together | `--agents N` past the profile's 4 | one more request waits for its turn |
+| the context of one request | `--ctx C` | a longer prompt is refused |
+| the pool | `--agents N`: N x (C + a spare page of 356 tokens) | the tokens all the requests being read or answered hold together; past 262,144 this is what takes RAM |
+| the requests run together | `--agents N`; four at least on two cards, and on one card past a single request | one more request waits for its turn |
 
 ```bash
-rdna3/serve.sh --check --model DIR                                  # what this machine's RAM holds, by context
-rdna3/serve.sh xtx-xt-4x262k --model DIR --agents 2                 # two conversations of 262,144 tokens
-rdna3/serve.sh xtx-xt-4x262k --model DIR --agents 6 --ctx 500000    # six of 500,000 (a model trained that far)
-rdna3/serve.sh --check --model DIR xtx-xt-4x262k --agents 6 --ctx 500000   # does that one fit here?
+rdna3/serve.sh --check --model DIR                              # what this machine's RAM holds, by context
+rdna3/serve.sh --model DIR --agents 2                           # two requests of 262,144 tokens each
+rdna3/serve.sh --model DIR --agents 6 --ctx 500000              # six of 500,000
+rdna3/serve.sh --check --model DIR --agents 6 --ctx 500000      # does that one fit here?
 ```
 
-- **RAM** is the server without a pool plus the pool: bytes per token and card x cards x pool tokens (14,144 bytes
-  for Qwen3.8-Flash-Next, 11,267 for Qwen4-35B-A3B). The start prints the pool and the RAM it locks, and warns when
-  that leaves too little for the rest of the machine. A pool larger than the conversations really use still costs its RAM,
-  and some VRAM (Qwen4-35B-A3B on the XTX after the start: 17.5 GiB with a 1.6M-token pool, 20.0 GiB with 3.0M).
-- **A context past 262,144 tokens** needs a checkpoint trained that far: Qwen4-35B-A3B reads 1,048,576 positions and
-  `--check` lists what fits at 262,144, 500,000 and 1,000,000 tokens
-  ([measured](qwen4-35b.md#contexts-and-conversations-at-once)). With Qwen3.8-Flash-Next `--agents` refuses it: one longer
-  conversation is `xtx-xt-1m`.
+- **RAM** is the server without a pool, plus the pool (bytes per token and card x cards x pool tokens: 14,144 bytes for
+  Qwen3.8-Flash-Next, 11,267 for Qwen4-35B-A3B), plus the GatedDeltaNet states of the two Qwen models, which grow with
+  the requests run together (20 states for four requests, 80 for sixteen, of 0.11 GiB each for Qwen3.8-Flash-Next and
+  0.06 for Qwen4-35B-A3B). The start prints the RAM it locks and warns when that leaves too little for the rest of the
+  machine. A pool larger than the requests really use still costs its RAM, and some VRAM (Qwen4-35B-A3B on the XTX after
+  the start: 17.5 GiB with a 1.6M-token pool, 20.0 GiB with 3.0M).
 - **More than four requests together**: with Qwen3.8-Flash-Next each one decodes without drafts while five or six
-  decode at once (the MTP head verifies up to four, `FREETOKEN_SPEC_BS_MAX`); with Qwen4-35B-A3B `rdna3/serve.sh`
-  raises that to N and every request keeps its drafts. Six is the most run here.
+  decode at once (the MTP head verifies up to four, `FREETOKEN_SPEC_BS_MAX`); with Qwen4-35B-A3B on an uneven pair
+  `serve.sh` raises that to N and every request keeps its drafts. Six is the most run here.
 - **Your client** takes the same context (`--ctx`) as its window, and can run N agents at once.
 
-`--agents N` is `-- --kv-reserve-tokens` of N x (C + 356) and, past four, `--max-running-requests N
---cuda-graph-max-bs N`; the profile's own pool is `--agents 4`.
-
-`rdna3/serve.sh` passes a profile's `CTX` as the cap of one request (`--max-seq-len-override`) and its `KV_TOKENS` as the
-pool (`--kv-reserve-tokens`; `CTX` when unset). A request is admitted when the pool can take its prompt plus its
-`max_tokens`, which the server lowers to what is left under the cap, so no request reserves more than its
-context and N of them fit a pool sized for N. On `xtx-xt` the pool is one context, and the conversations that leave it
-go to the RAM tier.
+`--ctx` is the cap of one request (`--max-seq-len-override`) and the pool is `--kv-reserve-tokens`; `--agents N` also
+sets `--max-running-requests` and `--cuda-graph-max-bs`. A request is admitted when the pool can take its prompt plus its
+`max_tokens`, which the server lowers to what is left under the cap, so no request reserves more than its context and N
+of them fit a pool sized for N. With the K/V in VRAM, the conversations that leave the pool go to the RAM tier.
 
 ## What it costs
 

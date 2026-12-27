@@ -12,8 +12,8 @@ What runs where, from the files on your disk to a token of the answer. The numbe
 
 1. **`docker build` makes the image**, once per update: ROCm, PyTorch, Triton and the engine at the commit of your
    clone. Nothing of ROCm is installed on the PC itself: it only needs the kernel's `amdgpu` driver and Docker.
-2. **`rdna3/serve.sh <profile>` starts the container.** It reads the profile in your clone and turns it into one
-   `docker run`: which cards (`/dev/kfd`, `/dev/dri`), which checkpoint, the context, the port.
+2. **`rdna3/serve.sh --model DIR` starts the container.** It reads the settings for your cards in your clone
+   ([profiles.md](profiles.md)) and turns them into one `docker run`: which cards (`/dev/kfd`, `/dev/dri`), which checkpoint, the context, the port.
 3. **The model is loaded.** The checkpoint directory is mounted read-only, never copied into the image. Every expert
    goes into system RAM and is locked there; the dense weights go to the cards. The n-gram tables stay on the disk
    and are read row by row.
@@ -26,7 +26,7 @@ starts are shorter; a new image compiles them once more.
 
 | You changed | What to do |
 |---|---|
-| a profile, or `rdna3/serve.sh` | start the server again |
+| a file of `rdna3/profiles/`, or `rdna3/serve.sh` | start the server again |
 | the engine's code (`git pull`) | build the image again, then start the server ([updating](getting-started.md#updating)) |
 | the checkpoint | start the server again with `--model` on the new directory |
 
@@ -262,7 +262,7 @@ branch `3.05bpw_h5_ng5` (routed experts at 3 bits per weight, most other linears
 - **The MTP head's experts** are EXL3 too and join the bank as they are.
 - A card's slice of the 640-wide expert intermediate must be whole 128-wide Hadamard blocks: two cards get 384 / 256
   (`FREETOKEN_TP_SPLIT=0.55` rounds to that), the shared expert too; an even split (320 / 320) is refused at start, so
-  the profiles of two equal cards (`xtx-xtx`, `xt-xt`) get `FREETOKEN_TP_SPLIT=0.6` from `rdna3/serve.sh` (untested).
+  two equal cards get `FREETOKEN_TP_SPLIT=0.6` from `rdna3/serve.sh` (untested).
 - Prefill rotates the inputs in one kernel, runs the gate|up GEMM, the step between the products, then the down GEMM
   with the rotation out, the scales and the router weight as its epilogue (a program owns a 128-column block), and a
   plain per-token sum.
@@ -271,7 +271,7 @@ branch `3.05bpw_h5_ng5` (routed experts at 3 bits per weight, most other linears
   16k-token chunk, more than the generic `(1 - memory_ratio)` headroom absorbs. The expert kernel declares them
   (`prefill_workspace_bytes`) and the cache planner leaves them free (`MoE prefill temporaries` in the start log; 5 %
   fewer cached experts). Without that, the first 16k-token prefill after a start filled the 7900 XTX; on two cards
-  `rdna3/serve.sh` also lowers `--memory-ratio` to 0.77 (0.78 in `xtx-xt-4x262k`): see
+  `rdna3/serve.sh` also lowers `--memory-ratio` to 0.77 (0.78 with the K/V in RAM): see
   [journey.md](journey.md#16-exl3-checkpoints-2026-10-04).
 - Not supported: half-integer bitrates, mixed expert bitrates across layers, the pinned PLE backend, the encoder-only
   weight reader (the CPU expert executor of `--hybrid` does read EXL3 experts: [cpu-experts.md](cpu-experts.md)). FTW conversion is untested. The vision tower reads the checkpoint's bf16

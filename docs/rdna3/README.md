@@ -8,9 +8,9 @@ connected to it.
 | install it, run it, connect a client, run it as a service, update it | [getting-started.md](getting-started.md) |
 | fix something that goes wrong, report a bug | [troubleshooting.md](troubleshooting.md) |
 | know if my RAM, GPUs or model will work (FAQ) | [limits.md](limits.md) |
-| understand or adapt a hardware profile | [profiles.md](profiles.md) |
-| run one model: how to start it, its contexts and conversations at once, speeds, memory, limits | [qwen4-35b.md](qwen4-35b.md) (35B), [qwen3.8-flash-next.md](qwen3.8-flash-next.md) (125B), [mistral5-nano.md](mistral5-nano.md) (Mistral 5 Nano) |
-| know how several long conversations are kept in RAM (`--agents`, `--ctx`) | [long-context.md](long-context.md) |
+| know which settings a start gets, adapt them to other cards | [profiles.md](profiles.md) |
+| run one model: how to start it, its contexts and concurrent requests, speeds, memory, limits | [qwen4-35b.md](qwen4-35b.md) (35B), [qwen3.8-flash-next.md](qwen3.8-flash-next.md) (125B), [mistral5-nano.md](mistral5-nano.md) (Mistral 5 Nano) |
+| run several long requests at once (`--agents`, `--ctx`) | [long-context.md](long-context.md) |
 | let the CPU compute part of the experts (`--hybrid`, off by default) | [cpu-experts.md](cpu-experts.md) |
 | know what an option costs in RAM and VRAM | [options.md](options.md#at-a-glance-what-each-choice-costs-in-ram-and-vram) |
 | look up an environment variable this build adds | [options.md](options.md) (the ones you or a profile set), [options-internals.md](options-internals.md) (the switches on by default) |
@@ -32,7 +32,8 @@ a smaller size ([qwen4-35b.md](qwen4-35b.md)), Mistral 5 Nano its own ([mistral5
 
 | Term | Meaning |
 |---|---|
-| profile | one file in `rdna3/profiles/` with every setting for one GPU setup (`xtx-xt`, `xtx`, ...) |
+| profile, setup name | the settings of one fixed setup, by its [name](profiles.md#names): `xtx-xt` is the RX 7900 XTX + RX 7900 XT with the K/V in VRAM, `xtx-xt-4x262k` and `xtx-xt-1m` the same cards with the K/V in RAM, `xtx` and `xt` one card. The pages of measurements use these names; none is needed to start a server |
+| concurrent request | a prompt being read or an answer being written (`--agents N`); a conversation at rest is not one |
 | checkpoint | one quantized version of a model's weights: NVFP4 or EXL3 3.05 bpw for Qwen3.8-Flash-Next, NVFP4 for Qwen4-35B-A3B, BF16 dense weights with MXFP4 experts for Mistral 5 Nano |
 | TP | tensor parallelism: every layer split over the GPUs, which work on every token together |
 | TG / decode | generating tokens, in tokens/s |
@@ -46,13 +47,13 @@ a smaller size ([qwen4-35b.md](qwen4-35b.md)), Mistral 5 Nano its own ([mistral5
 | PLE | per-layer n-gram embeddings: big lookup tables (51 GB; 33 GB in EXL3 3.05 bpw) read from disk |
 | NVFP4 | 4-bit floating-point weights with shared scales, the experts' format in the RadixArk checkpoint |
 | EXL3 | exllamav3's trellis format (3.05 bits per weight here), read by this build for the EXL3 checkpoint ([how-it-works.md](how-it-works.md#exl3-checkpoints)) |
-| MTP | multi-token prediction, the model's speculative-decoding head: it drafts tokens that one step checks (on in the profiles except `gre`, `rdna3/serve.sh --no-mtp` turns it off: [options.md](options.md#speculative-decoding-with-the-mtp-head-qwen38-flash-next)) |
+| MTP | multi-token prediction, the model's speculative-decoding head: it drafts tokens that one step checks (on, except on a card under 20 GB; `rdna3/serve.sh --no-mtp` turns it off: [options.md](options.md#speculative-decoding-with-the-mtp-head-qwen38-flash-next)) |
 | greedy | decoding that always takes the most likely token (temperature 0): a request alone gives the same answer to the same prompt, which is how exactness is checked |
 | bit-exact | a change that gives the same greedy answers as without it |
 | agentic benchmark | the maintainers' private test: 29 planted bugs an agent must fix in long sessions; the reference for changes that are not bit-exact |
 | LDS | the GPU's on-chip shared memory (64 KiB per work group on RDNA3) |
 | FTW | FreeToken's own weight format |
 | RAM tier | this build's copy of evicted conversations in system RAM (`FREETOKEN_HOST_KV`) |
-| K/V in RAM | the profiles that keep the attention K/V of every conversation in system RAM instead of VRAM (`xtx-xt-4x262k`, `xtx-xt-1m`; `FREETOKEN_QSA_KV_HOST`), so several full contexts fit at once ([long-context.md](long-context.md)) |
+| K/V in RAM | the attention K/V of every request in system RAM instead of VRAM (`FREETOKEN_QSA_KV_HOST`), past 262,144 tokens in all, so several full contexts fit at once ([long-context.md](long-context.md)) |
 | locked RAM | RAM the server holds for good: it cannot be swapped or given back while the server runs |
 | rank | one of the two processes of a two-card server, one per card; rank 0 is the larger card |

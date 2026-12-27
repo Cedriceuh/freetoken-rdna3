@@ -77,9 +77,10 @@ def machine(tmp_path):
     model.mkdir()
     (model / "config.json").write_text(
         '{"model_type": "qwen4_exp", "quantization_config": {"quant_algo": "NVFP4"}}')
+    (model / "model.safetensors.index.json").write_text("{}")  # a finished download, as --check sees one
     meminfo = tmp_path / "meminfo"
 
-    def run(args, ram_gib=125.7, cards=("xt", "xtx"), serve=SERVE, **stub):
+    def run(args, ram_gib=125.7, cards=("xt", "xtx"), serve=SERVE, used_gib=10, **stub):
         nodes = tmp_path / ("kfd-" + "-".join(cards))
         if not nodes.exists():
             (nodes / "0").mkdir(parents=True)
@@ -87,7 +88,7 @@ def machine(tmp_path):
             for i, c in enumerate(cards, 1):  # buses no real device uses
                 _gpu_node(nodes, i, *CARDS[c], 0xF0 + i, GFX.get(c, 110000))
         kib = int(ram_gib * (1 << 20))
-        meminfo.write_text(f"MemTotal: {kib} kB\nMemAvailable: {kib - 10 * (1 << 20)} kB\n")
+        meminfo.write_text(f"MemTotal: {kib} kB\nMemAvailable: {kib - used_gib * (1 << 20)} kB\n")
         env = {k: v for k, v in os.environ.items() if not k.startswith("STUB_")}
         env.update(PATH=f"{bin_dir}:{env['PATH']}", SERVE_SH_MEMINFO=str(meminfo), SERVE_SH_KFD_NODES=str(nodes),
                    SERVE_SH_KFD_DEV=str(meminfo))  # the compute driver's device node: any file that exists
@@ -100,36 +101,60 @@ def machine(tmp_path):
 
 
 @pytest.mark.parametrize("ram", [125.7, 133.2, 140.0, 160.3])
-def test_offered_pools_are_judged_the_same(machine, ram):
-    # every pool --check offers without a condition must not turn "tight" or "over" when asked for
-    out = machine(["--check", "--model", "MODEL"], ram_gib=ram)
-    offers = 0
-    m = re.search(r"or one conversation of up to \d+k tokens, ~\d+ GiB[^:\n]*: xtx-xt-1m --ctx (\d+)", out)
-    if m and "little else" not in m.group(0):
-        offers += 1
-        again = machine(["--check", "--model", "MODEL", "--ctx", m.group(1), "xtx-xt-1m"], ram_gib=ram)
-        assert "xtx-xt-1m with NVFP4" not in again, again
-    for m in re.finditer(r"K/V in RAM: (\d) conversations? of 262k[^\n]*: xtx-xt-4x262k([^\n]*)", out):
-        if "little else" in m.group(0):
-            continue
-        offers += 1
-        pool = str(int(m.group(1)) * 262500)
-        again = machine(["--check", "--model", "MODEL", "xtx-xt-4x262k", "--", "--kv-reserve-tokens", pool], ram_gib=ram)
-        assert "xtx-xt-4x262k with NVFP4" not in again, again
-    assert offers, out
+def test_offered_setups_are_judged_the_same(machine, ram):
+    # what --check offers without a condition must not turn "tight" or "over" when asked for, nor one request more fit
+    def verdict(n, ctx):
+        out = machine(["--check", "--model", "MODEL", "--agents", str(n), "--ctx", ctx], ram_gib=ram)
+        return re.search(r"^  (ok|warn|FAIL) +NVFP4, %d x %s tokens" % (n, ctx), out, re.M)[1]
+
+    offers = re.findall(r"^ +(\d+) tokens: (\d+) \(~", machine(["--check", "--model", "MODEL"], ram_gib=ram), re.M)
+    assert offers
+    for ctx, n in offers:
+        assert verdict(int(n), ctx) == "ok" and verdict(int(n) + 1, ctx) != "ok"
 
 
-def test_ram_fallback_skips_untested_profiles(machine):
-    # 100 GiB: no measured profile keeps 25 GiB free with NVFP4; gre (a 16 GB card's) must not be offered instead
-    out = machine(["--check", "--model", "MODEL"], ram_gib=100)
-    assert "for this RAM with NVFP4: gre" not in out, out
-    assert not re.search(r"^Next: rdna3/serve.sh gre ", out, re.M), out
+def test_one_card_when_the_ram_holds_no_more(machine):
+    # NVFP4 locks ~85 GiB on two cards and ~75 on one: at 105 GiB of RAM the larger card alone is suggested
+    out = machine(["--check", "--model", "MODEL"], ram_gib=105, image_id=IMG)
+    assert "on two cards: locks ~85 GiB, more than this machine can hold; one card takes less" in out, out
+    assert "one request of 131072 tokens on one card, K/V in VRAM: locks ~75 GiB: fits with little else" in out, out
+    assert re.search(r"^Next: rdna3/serve.sh --model \S.* --gpus 1$", out, re.M), out
+    # the cards chosen by hand are not changed
+    assert "one card takes less" not in machine(["--check", "--model", "MODEL", "--gpus", "1,0"], ram_gib=105, image_id=IMG)
 
 
-def test_two_xt_keep_their_two_card_profile(machine):
-    # xt-xt is untested but the only two-card profile there: the RAM fallback must not swap it for one card
-    out = machine(["--check", "--model", "MODEL"], cards=("xt", "xt"))
-    assert "suggested: xt-xt" in out and "for this RAM" not in out, out
+def test_no_name_is_needed(machine):
+    def cmd(args, **more):
+        out = machine([*args, "--model", "MODEL", "--dry-run"], image_id=IMG, **more)
+        return next(line for line in out.splitlines() if " ft serve " in line), out
+
+    # the two largest cards, larger one first; the same server as by its name
+    assert cmd([])[0] == cmd(["xtx-xt"])[0]
+    # one of them, or the only one there
+    assert cmd(["--gpus", "1"])[0] == cmd(["xtx", "--gpus", "1"])[0]
+    assert cmd([], cards=("xtx",))[0] == cmd(["xtx"], cards=("xtx",))[0]
+    # identical cards: an even split, and said not to be measured
+    even, out = cmd([], cards=("xt", "xt"))
+    assert even == cmd(["xt-xt"], cards=("xt", "xt"))[0] and "FREETOKEN_TP_SPLIT" not in even, even
+    assert "UNTESTED on these cards" in out and "UNTESTED" not in cmd([])[1], out
+    out = machine(["--model", "MODEL", "--gpus", "5", "--dry-run"], image_id=IMG)
+    assert "no GPU 5 here" in out and "docker run" not in out, out
+    out = machine(["nonsense", "--model", "MODEL", "--dry-run"], image_id=IMG)
+    assert "no setup named 'nonsense'" in out and "docker run" not in out, out
+    assert "usage: " in machine(["xtx-xt"], image_id=IMG)
+
+
+def test_every_name_has_its_settings(machine):
+    # a line of names.txt: the name, a file of rdna3/profiles, the cards, then KEY=value
+    folder = ROOT / "rdna3" / "profiles"
+    rows = [line.split() for line in (folder / "names.txt").read_text().splitlines() if line and line[0] != "#"]
+    listed = machine(["--list"])
+    for name, file, cards, *sets in rows:
+        assert (folder / (file + ".env")).is_file() and all(re.fullmatch(r"[A-Z0-9_]+=\S*", s) for s in sets), name
+        assert re.search(r"^%s +%s " % (name, re.escape(cards.replace(",", " + "))), listed, re.M), listed
+    # every section is made of words serve.sh knows
+    words = set(re.findall(r"^\[(.*)\]$", "\n".join(f.read_text() for f in folder.glob("*.env")), re.M))
+    assert {w for s in words for w in s.split()} <= {"even", "uneven", "16gib", "several", "ram", "35b"}, words
 
 
 def test_running_server_of_an_older_image_is_seen(machine):
@@ -138,7 +163,7 @@ def test_running_server_of_an_older_image_is_seen(machine):
 
 
 def test_start_note_checks_the_pool_asked_for(machine):
-    # 3 x 262k with NVFP4 on 125.7 GiB is "tight": the note must suggest the check of that pool, not the profile's 4
+    # 3 x 262k with NVFP4 on 125.7 GiB is "tight": the note must suggest the check of that pool, not the name's 4
     out = machine(["xtx-xt-4x262k", "--model", "MODEL", "--dry-run", "--", "--kv-reserve-tokens", "787500"],
                   image_id="sha256:" + "1" * 64)
     note = next(line for line in out.splitlines() if line.startswith("note: this server will lock"))
@@ -192,6 +217,7 @@ def test_the_pair_entry_runs_the_family_server(machine):
     assert "--slots 1950,2500" in out and "--ctx 32768" in out and "--chunk 4096" in out, out
     assert "FREETOKEN_ERNIE_RESIDENT=1" in out, "the profile's own keys reach the container: no expert is read from the drive after the load"
     assert "--parallel 2" in out, out
+    assert "picked" not in out and "GPUs: 0,1 (order pinned by the profile's GPU_ORDER)" in out, out
     assert "HIP_VISIBLE_DEVICES=0,1" in out, "GPU_ORDER pins the order: the follower carries the 3.07 GiB head"
     assert "ft serve" not in out and "--default-temperature" not in out, "the engine's flags do not reach this server"
     assert "--entrypoint python3" in out, "the image's command is `ft`; this entrypoint replaces it"
@@ -203,69 +229,44 @@ def test_a_pinned_order_still_yields_to_gpus(machine):
 
 
 def test_mistral_consolidated_checkpoint_is_recognized(machine, tmp_path):
-    """Mistral 5 Nano ships params.json + consolidated index (no config.json): --check recognizes it and
-    the mistral5-nano profile is listed for the two cards."""
+    """Mistral 5 Nano ships params.json + consolidated index (no config.json): its settings are its own, with or without
+    a name."""
     model = tmp_path / "mistral"
     model.mkdir()
     (model / "params.json").write_text('{"hybrid_layer_pattern": "M-M", "layer_naming_convention": "megatron"}')
     (model / "consolidated.safetensors.index.json").write_text(
         '{"weight_map": {"tok_embeddings.weight": "consolidated-00001-of-00001.safetensors"}}')
-    (model / "consolidated-00001-of-00001.safetensors").write_bytes(b"")
-    lst = machine(["--list"])
-    assert re.search(r"^mistral5-nano-xtx-xt\s+2\s+262144\s+262144\s+measured ", lst, re.M), lst
-    assert re.search(r"^mistral5-nano-xtx\s+1\s+131072\s+131072\s+measured ", lst, re.M), lst
-    assert re.search(r"^mistral5-nano-xt\s+1\s+131072\s+131072\s+measured ", lst, re.M), lst
-    assert re.search(r"^mistral5-nano-xtx-xt-1m\s+2\s+1048576\s+1048576\s+measured ", lst, re.M), lst
-    assert re.search(r"^mistral5-nano-xtx-xt-4x262k\s+2\s+262144\s+1050000\s+measured ", lst, re.M), lst
-    out = machine(["--check", "--model", str(model), "mistral5-nano-xtx-xt"], image_id=IMG)
-    assert "Mistral 5 Nano checkpoint (consolidated params.json)" in out, out
-    assert "RAM use is not known" not in out, out
-    assert "Mistral 5 Nano, mistral5-nano-xtx-xt (K/V in VRAM): locks ~54 GiB" in out, out
-    assert re.search(r"one conversation of 1,048,576 tokens, ~63 GiB: mistral5-nano-xtx-xt-1m", out), out
-    assert re.search(r"4 conversations of 262k at once, ~63 GiB: mistral5-nano-xtx-xt-4x262k", out), out
-    assert "Next: rdna3/serve.sh mistral5-nano-xtx-xt --model" in out, out
-    out = machine(["--check", "--model", str(model)], image_id=IMG)
-    assert "Next: rdna3/serve.sh mistral5-nano-xtx-xt --model" in out, out
-    out = machine(["--check", "--model", str(model), "mistral5-nano-xtx-xt-1m"], image_id=IMG)
-    assert "mistral5-nano-xtx-xt-1m with Mistral 5 Nano" not in out, out
-    assert "Next: rdna3/serve.sh mistral5-nano-xtx-xt-1m --model" in out, out
-    # one card: its own profile, the K/V in VRAM
+    weights = model / "consolidated-00001-of-00001.safetensors"
+    weights.write_bytes(b"")
+    m = ["--model", str(model)]
+    out = machine(["--check", *m], image_id=IMG)
+    assert "Mistral 5 Nano checkpoint (consolidated params.json)" in out and "RAM use is not known" not in out, out
+    assert "Mistral 5 Nano, up to 4 requests sharing 262144 tokens on two cards, K/V in VRAM: locks ~54 GiB" in out, out
+    assert "Next: rdna3/serve.sh --model" in out, out
+    out = machine(["--check", *m, "mistral5-nano-xtx-xt-1m"], image_id=IMG)
+    assert "sharing 1048576 tokens on two cards, K/V in RAM: locks ~63 GiB" in out, out
+    assert "Next: rdna3/serve.sh --model" in out and "mistral5-nano-xtx-xt-1m\n" in out, out
     for card in ("xtx", "xt"):
-        out = machine(["--check", "--model", str(model)], cards=(card,), image_id=IMG)
-        assert f"Mistral 5 Nano, mistral5-nano-{card} (K/V in VRAM): locks ~52 GiB" in out, out
-        assert f"Next: rdna3/serve.sh mistral5-nano-{card} --model" in out, out
-    # Mistral reads its native 1M positions: --agents allows contexts past 262k with its host-K/V profile
-    out = machine(["--check", "--model", str(model), "mistral5-nano-xtx-xt-1m", "--agents", "2", "--ctx", "524288"],
-                  image_id=IMG)
-    assert "reads 262,144 positions as trained" not in out, out
-    assert "Next: rdna3/serve.sh mistral5-nano-xtx-xt-1m --model" in out and "--agents 2 --ctx 524288" in out, out
-    (model / "consolidated-00001-of-00001.safetensors").unlink()
-    out = machine(["--check", "--model", str(model)], image_id=IMG)
+        out = machine(["--check", *m], cards=(card,), image_id=IMG)
+        assert "Mistral 5 Nano, one request of 131072 tokens on one card, K/V in VRAM: locks ~52 GiB" in out, out
+    weights.unlink()
+    out = machine(["--check", *m], image_id=IMG)
     assert "Mistral 5 Nano checkpoint" in out and "download not finished (1 weight files missing)" in out, out
-    out = machine(["mistral5-nano-xtx-xt", "--model", str(model), "--dry-run"], image_id=IMG)
+    out = machine([*m, "--dry-run"], image_id=IMG)
     assert "--served-model-name mistral5-nano " in out and "--cuda-graph-max-bs 4 " in out, out
     assert "FREETOKEN_TP_SPLIT=0.55" in out and "FREETOKEN_HOST_ALLREDUCE=1" in out, out
     assert "FREETOKEN_HOST_KV=0" in out and "--expert-load serial" in out, out
     assert "--speculative-algorithm mtp --speculative-num-steps 2 " in out, out
-    out = machine(["mistral5-nano-xtx-xt", "--model", str(model), "--no-mtp", "--dry-run"], image_id=IMG)
+    out = machine([*m, "--no-mtp", "--dry-run"], image_id=IMG)
     assert "--speculative" not in out and "--memory-ratio 0.81" in out, out
-    # text only: --vision is refused, and --check without a checkpoint names the family's profile beside Qwen's
-    out = machine(["mistral5-nano-xtx-xt", "--model", str(model), "--vision", "--dry-run"], image_id=IMG)
+    out = machine([*m, "--vision", "--dry-run"], image_id=IMG)  # text only
     assert "serves the text of Mistral 5 Nano only" in out and "ft serve" not in out, out
-    out = machine(["--check"], image_id=IMG)
-    assert "suggested: xtx-xt\n" in out and "for Mistral 5 Nano: mistral5-nano-xtx-xt\n" in out, out
-    out = machine(["mistral5-nano-xtx-xt-1m", "--model", str(model), "--dry-run"], image_id=IMG)
-    assert "--max-seq-len-override 1048576 --kv-reserve-tokens 1048576" in out, out
-    assert "FREETOKEN_SDSA_KV_HOST=1" in out and "--served-model-name mistral5-nano " in out, out
-    (model / "consolidated-00001-of-00001.safetensors").write_bytes(b"")
-    out = machine(["--check", "--model", str(model), "mistral5-nano-xtx-xt-4x262k"], image_id=IMG)
-    assert "Next: rdna3/serve.sh mistral5-nano-xtx-xt-4x262k --model" in out, out
-    out = machine(["mistral5-nano-xtx-xt-4x262k", "--model", str(model), "--dry-run"], image_id=IMG)
-    assert "--max-seq-len-override 262144 --kv-reserve-tokens 1050000" in out, out
-    assert "FREETOKEN_SDSA_KV_HOST=1" in out and "--max-running-requests 4 " in out, out
-    out = machine(["mistral5-nano-xtx-xt-4x262k", "--model", str(model), "--agents", "4", "--ctx", "262144",
-                   "--dry-run"], image_id=IMG)
-    assert "--kv-reserve-tokens 1050000" in out, out
+    # one long context, or several: the K/V in RAM
+    for args, sizes in ((["mistral5-nano-xtx-xt-1m"], "1048576 --kv-reserve-tokens 1048576"), (["--ctx", "1048576"], "1048576 --kv-reserve-tokens 1048576"),
+                        (["mistral5-nano-xtx-xt-4x262k"], "262144 --kv-reserve-tokens 1050000"), (["--agents", "4"], "262144 --kv-reserve-tokens 1050000")):
+        out = machine([*args, *m, "--dry-run"], image_id=IMG)
+        assert "--max-seq-len-override " + sizes in out and "FREETOKEN_SDSA_KV_HOST=1" in out, out
+        assert "--max-running-requests 4 " in out and "--served-model-name mistral5-nano " in out, out
 
 
 def _exl3(tmp_path, bits):
@@ -282,30 +283,30 @@ def test_check_offers_low_ram_on_64_gb(machine, tmp_path):
     # it the server fits a machine kept for it: --check says so and its command carries --low-ram
     model, img = _exl3(tmp_path, 3.05), "sha256:" + "1" * 64
     out = machine(["--check", "--model", model], ram_gib=62.7, image_id=img)
-    assert "EXL3 3.05 bpw, xtx-xt (K/V in VRAM): locks ~63 GiB, more than this machine can hold" in out, out
+    assert "EXL3 3.05 bpw, up to 4 requests sharing 262144 tokens on two cards, K/V in VRAM: locks ~63 GiB, more than this machine can hold" in out, out
     assert "with --low-ram (no RAM tier, the experts loaded one file at a time): ~52 GiB" in out, out
     nxt = next(line for line in out.splitlines() if line.startswith("Next: "))
-    assert nxt.startswith("Next: rdna3/serve.sh xtx-xt --model ") and nxt.endswith(" --low-ram"), nxt
+    assert nxt.startswith("Next: rdna3/serve.sh --model ") and nxt.endswith(" --low-ram"), nxt
     again = machine(["--check", "--low-ram", "--model", model], ram_gib=62.7, image_id=img)
-    assert "EXL3 3.05 bpw, xtx-xt --low-ram: locks ~52 GiB" in again, again
+    assert "K/V in VRAM, --low-ram: locks ~52 GiB: fits a machine that runs little else" in again, again
     assert " --low-ram" in next(line for line in again.splitlines() if line.startswith("Next: ")), again
     # one card: ~47 GiB
     one = machine(["--check", "--model", model], ram_gib=62.7, cards=("xtx",), image_id=img)
     assert "with --low-ram (no RAM tier, the experts loaded one file at a time): ~47 GiB" in one, one
     # NVFP4's experts alone outgrow the machine: no --low-ram command, the EXL3 checkpoint named instead
     out = machine(["--check", "--model", "MODEL"], ram_gib=62.7, image_id=img)
-    assert "FAIL  NVFP4, xtx-xt: locks ~85 GiB" in out, out
+    assert re.search(r"FAIL  NVFP4, .* on two cards, K/V in VRAM: locks ~85 GiB", out), out
     assert "an EXL3 3.05 bpw checkpoint fits this machine with --low-ram (~52 GiB locked)" in out, out
     assert not any(line.startswith("Next: ") and "--low-ram" in line for line in out.splitlines()), out
     # an EXL3 checkpoint of another size has no measured figures: said, and no RAM verdict for it
     out = machine(["--check", "--model", _exl3(tmp_path, 5.0)], ram_gib=62.7, image_id=img)
     assert "only 3.05 bpw is measured here" in out and "with --low-ram (no RAM tier" not in out, out
-    assert "EXL3 5.0 bpw, xtx-xt" not in out, out
+    assert "EXL3 5.0 bpw, up to" not in out, out
     # the container's limit (whole GiB, the machine's RAM minus 6) must hold the ~52 GiB locked plus 3 of growth
     out = machine(["--check", "--model", model], ram_gib=61.0, image_id=img)
     assert "with --low-ram (no RAM tier" in out, out
     out = machine(["--check", "--model", model], ram_gib=60.9, image_id=img)
-    assert "FAIL  EXL3 3.05 bpw, xtx-xt" in out and "--low-ram" not in out, out
+    assert "FAIL  EXL3 3.05 bpw, up to 4 requests" in out and "--low-ram" not in out, out
     # the reference machine is told nothing about it
     out = machine(["--check", "--model", model], image_id=img)
     assert "--low-ram" not in out, out
@@ -338,7 +339,7 @@ def test_low_ram_sets_the_server_up(machine, tmp_path):
     assert " --memory 56g " in cmd(out) and "will lock ~47 GiB" in out, out
     # the profiles with the K/V in RAM have no RAM tier to drop
     out = machine(["xtx-xt-4x262k", "--model", model, "--low-ram", "--dry-run"], ram_gib=62.7, image_id=img)
-    assert "--low-ram is for the profiles that keep the K/V in VRAM" in out and " ft serve " not in out, out
+    assert "--low-ram keeps the K/V in VRAM" in out and " ft serve " not in out, out
 
 
 @pytest.fixture
@@ -384,7 +385,7 @@ def test_image_with_files_not_in_a_clean_head_is_flagged(machine, repo):
 def test_dirty_checkout_built_from_its_head_is_not_told_to_rebuild(machine, repo):
     # an image built from these very local changes records another tree than HEAD's: only the note
     serve, head, _ = repo
-    (serve.parent / "profiles" / "xtx.env").write_text("# a local change\n", encoding="utf-8")
+    (serve.parent / "profiles" / "one-card.env").write_text("# a local change\n", encoding="utf-8")
     out = machine(["--check"], serve=serve, image_id=IMG, prov=f"commit {head}\ntree   {'0' * 40}\n")
     assert "the checkout has local changes" in out and "rebuild" not in out, out
 
@@ -397,7 +398,7 @@ def test_provenance_without_a_tree_compares_the_commit(machine, repo):
 
 def test_exl3_ratio_follows_the_profile(machine, tmp_path):
     # an EXL3 checkpoint on two cards gets serve.sh's own --memory-ratio after the profile's: 0.77 unless
-    # the profile sets EXL3_RATIO (xtx-xt-4x262k: 0.78); a heavier checkpoint than the measured one, 0.76 whatever it says
+    # the settings have an EXL3_RATIO (K/V in RAM: 0.78); a heavier checkpoint than the measured one, 0.76 whatever it says
     def last_ratio(profile, bits=None):
         model = "MODEL"
         if bits is not None:
@@ -443,7 +444,7 @@ def test_an_integrated_gpu_is_not_picked(machine):
     out = machine(["xtx", "--model", "MODEL", "--dry-run"], cards=("igpu", "xtx"))
     assert "HIP_VISIBLE_DEVICES=1 " in out, out
     out = machine(["--check", "--model", "MODEL"], cards=("igpu", "xtx"))
-    assert "suggested: xtx\n" in out or "suggested: xtx " in out, out
+    assert "the server takes HIP 1\n" in out, out
     out = machine(["xtx-xt", "--model", "MODEL", "--dry-run"])  # no such GPU: nothing left out, nothing said
     assert "left out" not in out, out
 
@@ -471,10 +472,11 @@ def test_qwen4_35b_checkpoint_has_its_own_ram_figures(machine, tmp_path):
         '{"model_type": "qwen4_moe", "quantization_config": {"quant_algo": "NVFP4"}}')
     out = machine(["--check", "--model", str(model)])
     assert "Qwen4-35B-A3B NVFP4 checkpoint" in out and "untested here" not in out, out
-    assert "Qwen4-35B-A3B NVFP4, xtx-xt (K/V in VRAM): locks ~32 GiB" in out, out
-    assert "K/V in RAM: 4 conversations of 262k at once, ~47 GiB" in out, out
+    assert "Qwen4-35B-A3B NVFP4, up to 4 requests sharing 262144 tokens on two cards, K/V in VRAM: locks ~32 GiB" in out, out
+    out = machine(["--check", "--model", str(model), "--agents", "4"])
+    assert "4 x 262144 tokens on two cards, K/V in RAM: locks ~47 GiB" in out, out
     out = machine(["--check", "--model", str(model)], cards=("xtx",))
-    assert "Qwen4-35B-A3B NVFP4, xtx (K/V in VRAM): locks ~26 GiB" in out, out
+    assert "Qwen4-35B-A3B NVFP4, one request of 131072 tokens on one card, K/V in VRAM: locks ~26 GiB" in out, out
     out = machine(["xtx-xt-4x262k", "--model", str(model), "--dry-run"], image_id="sha256:" + "1" * 64)
     assert "--served-model-name qwen4-35b-a3b " in out and "more than this" not in out, out
     out = machine(["xtx-xt-4x262k", "--model", str(model), "--served-name", "mine", "--dry-run"], image_id="sha256:" + "1" * 64)
@@ -484,36 +486,78 @@ def test_qwen4_35b_checkpoint_has_its_own_ram_figures(machine, tmp_path):
 
 
 def test_agents_size_the_pool(machine, tmp_path):
-    # --agents N: N conversations of --ctx tokens in the shared pool (the context and a spare page each), N requests
-    # run together past the profile's four, and --check counts what this machine's RAM holds
+    # --agents N: N requests of --ctx tokens in the shared pool (the context and a spare page each), N of them run at
+    # once past four, and --check counts what this machine's RAM holds
     model = tmp_path / "Qwen4-35B-A3B-NVFP4"
     model.mkdir()
     (model / "config.json").write_text(
         '{"model_type": "qwen4_moe", "quantization_config": {"quant_algo": "NVFP4"}}')
-    img = "sha256:" + "1" * 64
-    out = machine(["xtx-xt-4x262k", "--model", str(model), "--agents", "6", "--ctx", "500000", "--dry-run"], image_id=img)
-    assert "note: 6 conversations of 500000 tokens at once: a K/V pool of 3002136 tokens, ~88 GiB of RAM locked" in out, out
-    assert "--max-seq-len-override 500000 --kv-reserve-tokens 3002136 " in out, out
-    assert "--max-running-requests 6 --cuda-graph-max-bs 6 " in out and "--max-running-requests 4" not in out, out
-    out = machine(["xtx-xt-4x262k", "--model", str(model), "--agents", "2", "--dry-run"], image_id=img)
-    assert "--kv-reserve-tokens 525000 " in out and "--max-running-requests 4 --cuda-graph-max-bs 4 " in out, out
-    out = machine(["--check", "--model", str(model)])
-    assert re.search(r"262144 tokens: 6 \(~58 GiB\)\n\s+500000 tokens: 6 \(~88 GiB\)\n\s+1000000 tokens: 3 \(~88 GiB\)", out), out
-    out = machine(["--check", "--model", str(model)], ram_gib=62.5)
-    assert re.search(r"262144 tokens: none, 1 with little else running \(~31 GiB\)\n\s+500000 tokens: none\n", out), out
-    # a pool this machine cannot hold: the warning names the check of that very server
-    out = machine(["xtx-xt-4x262k", "--model", str(model), "--agents", "6", "--ctx", "500000", "--dry-run"], ram_gib=96, image_id=img)
-    assert "more than this 96.0 GiB machine can hold" in out and "--ctx 500000 xtx-xt-4x262k --agents 6'" in out, out
-    out = machine(["--check", "--model", str(model), "xtx-xt-4x262k", "--agents", "6", "--ctx", "500000"], ram_gib=96)
-    assert "its 3002136-token K/V pool locks ~88 GiB, more than this machine can hold" in out, out
-    # the pool given twice, a context past the model's positions
-    out = machine(["xtx-xt-4x262k", "--model", str(model), "--agents", "3", "--dry-run", "--", "--kv-reserve-tokens", "500000"], image_id=img)
+    (model / "model.safetensors.index.json").write_text("{}")
+    m = ["--model", str(model)]
+    six = [*m, "--agents", "6", "--ctx", "500000"]
+    for name in ([], ["xtx-xt-4x262k"]):
+        out = machine([*name, *six, "--dry-run"], image_id=IMG)
+        assert "note: 6 x 500000 tokens on two cards, K/V in RAM, ~89 GiB of RAM locked" in out, out
+        assert "--max-seq-len-override 500000 --kv-reserve-tokens 3002136 " in out, out
+        assert "--max-running-requests 6 " in out and "--cuda-graph-max-bs 6 " in out and "--max-running-requests 4" not in out, out
+    out = machine([*m, "--agents", "2", "--ctx", "262144", "--dry-run"], image_id=IMG)
+    assert "--kv-reserve-tokens 525000 " in out and "--max-running-requests 4 " in out, out
+    # many short requests: as many as asked for, each with its states in RAM (five of 0.06 GiB), and a container limit
+    # that follows
+    out = machine([*m, "--agents", "40", "--ctx", "65536", "--dry-run"], image_id=IMG)
+    assert "--max-running-requests 40 " in out and "note: 40 x 65536 tokens on two cards, K/V in RAM, ~91 GiB" in out, out
+    out = machine(["--model", "MODEL", "--agents", "4", "--dry-run"], ram_gib=250, image_id=IMG)
+    assert "~104 GiB of RAM locked" in out and "--memory 107g" in out, out
+    out = machine(["--check", *m])
+    assert re.search(r"262144 tokens: 11 \(~88 GiB\), 12 with little else running \(~94 GiB\)\n\s+500000 tokens: 6 \(~89 GiB\)\n\s+1000000 tokens: 3 \(~88 GiB\)", out), out
+    out = machine(["--check", *m], ram_gib=62.5)
+    assert re.search(r"262144 tokens: none, 1 with little else running \(~32 GiB\)\n\s+500000 tokens: none", out), out
+    # a pool this machine cannot hold: the warning names the check of that very server, which offers what fits
+    out = machine([*six, "--dry-run"], ram_gib=96, image_id=IMG)
+    assert "more than this 96.0 GiB machine can hold" in out and "--ctx 500000 --agents 6'" in out, out
+    out = machine(["--check", *six], ram_gib=96, image_id=IMG)
+    assert "6 x 500000 tokens on two cards, K/V in RAM: locks ~89 GiB, more than this machine can hold" in out, out
+    assert re.search(r"^Next: rdna3/serve.sh --model \S+ --ctx 500000 --agents 4$", out, re.M), out
+    # the pool given twice, a context past what the engine numbers
+    out = machine([*m, "--agents", "3", "--dry-run", "--", "--kv-reserve-tokens", "500000"], image_id=IMG)
     assert "--agents sizes the K/V pool" in out and "docker run" not in out, out
-    out = machine(["xtx-xt-4x262k", "--model", str(model), "--agents", "2", "--ctx", "2000000", "--dry-run"], image_id=img)
+    out = machine([*m, "--agents", "2", "--ctx", "2000000", "--dry-run"], image_id=IMG)
     assert "1,048,576 positions at most" in out and "docker run" not in out, out
-    # a profile whose pool is one conversation, and a checkpoint trained to 262,144 positions
-    for other in ("xtx", "xtx-xt-1m", "ernie55-q3km-2x262k"):
-        out = machine([other, "--model", str(model), "--agents", "3", "--dry-run"], image_id=img)
-        assert "--agents needs a profile with the K/V in host RAM" in out and "docker run" not in out, out
-    out = machine(["xtx-xt-4x262k", "--model", "MODEL", "--agents", "2", "--ctx", "500000", "--dry-run"], image_id=img)
-    assert "reads 262,144 positions as trained" in out and "docker run" not in out, out
+    out = machine(["ernie55-q3km-2x262k", *m, "--agents", "3", "--dry-run"], image_id=IMG)
+    assert "runs a server of its own" in out and "docker run" not in out, out
+
+
+def test_check_says_when_other_programs_take_more_than_their_share(machine):
+    # the verdicts leave 25 GiB to the other programs: nothing to say up to there
+    assert "free right now" not in machine(["--check"], used_gib=25)
+    out = machine(["--check"], used_gib=30)
+    assert "only 95 GiB of RAM free right now, your other programs use 30: close some before" in out, out
+
+
+def test_the_context_goes_to_ram_past_what_the_cards_keep(machine, tmp_path):
+    # up to 262,144 tokens in all stay in VRAM, whatever the number of requests; more goes to host RAM, on any cards
+    model = tmp_path / "Qwen4-35B-A3B-NVFP4"
+    model.mkdir()
+    cfg = '{"model_type": "%s", "text_config": {"max_position_embeddings": %d}, "quantization_config": {"quant_algo": "NVFP4"}}'
+    (model / "config.json").write_text(cfg % ("qwen4_moe", 1048576))
+    m = ["--model", str(model)]
+    out = machine([*m, "--gpus", "1", "--agents", "2", "--ctx", "65536", "--dry-run"], image_id=IMG)
+    assert "KV_HOST=1" not in out and "-e FREETOKEN_HOST_KV=1" in out and "--kv-reserve-tokens 131784 " in out, out
+    assert "--max-running-requests 4 " in out and "-e FREETOKEN_SPEC_BS_MAX=4" in out, out  # drafts for all of them
+    out = machine([*m, "--ctx", "500000", "--dry-run"], image_id=IMG)  # one context the requests share
+    assert "-e FREETOKEN_QSA_KV_HOST=1" in out and "--kv-reserve-tokens 500000 " in out, out
+    # a machine kept for the server: the container may take more than the usual limit
+    out = machine([*m, "--agents", "8", "--ctx", "500000", "--max-ram", "119", "--dry-run"], image_id=IMG)
+    assert "--memory 119g" in out, out
+    one = [*m, "--gpus", "1", "--ctx", "1000000", "--agents", "1"]
+    out = machine([*one, "--dry-run"], image_id=IMG)
+    assert "-e FREETOKEN_QSA_KV_HOST=1" in out and "-e FREETOKEN_HOST_KV=0" in out and "FREETOKEN_HOST_KV_TOKENS" not in out, out
+    # one card holds both K/V heads: 19.8 GiB, 0.8 of states and 22,534 bytes a token
+    assert "1 x 1000000 tokens on one card, K/V in RAM, ~42 GiB of RAM locked" in out and "FREETOKEN_ROPE_MAX_POSITION" not in out, out
+    out = machine(["--check", *one], ram_gib=64, image_id=IMG)
+    assert "1 x 1000000 tokens on one card, K/V in RAM: locks ~42 GiB, more than this machine can hold" in out, out
+    # past the positions a checkpoint declares its rope table is extended, and said
+    (model / "config.json").write_text(cfg % ("qwen4_exp", 262144))
+    out = machine([*m, "--agents", "2", "--ctx", "500000", "--dry-run"], image_id=IMG)
+    assert "past the 262144 positions this checkpoint declares" in out and "-e FREETOKEN_ROPE_MAX_POSITION=1048576" in out, out
+    assert "FREETOKEN_ROPE_MAX_POSITION" not in machine([*m, "--agents", "2", "--dry-run"], image_id=IMG)

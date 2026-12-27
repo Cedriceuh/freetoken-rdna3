@@ -1,6 +1,6 @@
 # Troubleshooting
 
-First run `rdna3/serve.sh --check` (with `--model DIR` and your profile): it catches a missing driver, Docker
+First run `rdna3/serve.sh --check` (with `--model DIR` and your options): it catches a missing driver, Docker
 permissions, an image built from another commit than the checkout, too little free RAM, a server already running and the host settings
 below, and prints the fix for each.
 
@@ -28,13 +28,14 @@ measure. If it stays slow, check that the kernel-cache volume is mounted (`serve
 ## My desktop session closed, or the screen went black
 
 A GPU kernel faulted hard on the card that drives your monitor: the driver resets that card and the desktop dies with
-it. Check with `journalctl -k | grep -i "device coredump"`. With this build's profiles this should not happen: report
+it. Check with `journalctl -k | grep -i "device coredump"`. With this build's settings this should not happen: report
 the fault.
 
-## `profile ... needs N GPU(s)` or the wrong card is picked
+## `no card with 16 GiB of VRAM`, `needs N GPU(s)`, or the wrong card is picked
 
-`rdna3/serve.sh --list-gpus` shows what HIP sees (index, PCI address, VRAM, model). Two-card profiles put the largest
-card first; one-card profiles take the smallest card with enough VRAM. Only the cards of the architecture of the one
+`rdna3/serve.sh --list-gpus` shows what HIP sees (index, PCI address, VRAM, model). `serve.sh` takes the two largest
+cards with 16 GB or more, the largest first, or the only one; a [name](profiles.md#names) takes the cards it was made
+for (a one-card name, the smallest card with enough VRAM). Only the cards of the architecture of the one
 with the most compute units are picked: an integrated GPU, which reports a share of the system's RAM as its memory,
 is left out (a note says so). Force a choice with `--gpus 1,0` (rank 0 first).
 
@@ -49,7 +50,7 @@ dividing by zero in the hash or reading wrong table rows.
 
 The warning was reported at every start on two RX 7900 XTX with a 7.2 kernel; it does not happen on the reference
 machine (XTX + XT, kernel 7.0). There, copies into VRAM allocated right after a release are lost for a fraction of a
-second: `FREETOKEN_VRAM_RELEASE_SETTLE=0.5` in the profile file makes every release wait half a second and the warning
+second: `FREETOKEN_VRAM_RELEASE_SETTLE=0.5` in the settings file makes every release wait half a second and the warning
 goes away. `FREETOKEN_INT8_COMPACT=0` skips the round trip altogether (a smaller expert cache). If you see the
 warning, report the machine: kernel version, cards, the lines from the log.
 
@@ -73,9 +74,9 @@ warning, report the machine: kernel version, cards, the lines from the log.
   driver evicts memory and stops the process's GPU queues for seconds, and a rank has died on an illegal memory access
   that way. `/sys/class/drm/card*/device/mem_info_vram_used`
   sampled during the first long prompt shows how close the peak comes; the card driving the display also holds the
-  desktop's buffers. On `xtx-xt`, `--memory-ratio` 0.80 -> 0.78 lowered the 7900 XTX's peak by 350 MiB.
+  desktop's buffers. On the XTX + XT, `--memory-ratio` 0.80 -> 0.78 lowered the 7900 XTX's peak by 350 MiB.
 - The container needs `--ulimit memlock=-1` (pinned RAM for the experts and the RAM tier) and enough RAM under its
-  `--memory` limit (the profile's `MEMORY`: 110g, 104g with the K/V in RAM, 115g for ERNIE's two and three 262k conversations); an OOM kill shows as exit code 137.
+  `--memory` limit (the settings' `MEMORY`: 110g, 104g with the K/V in RAM, more when `--agents` needs it, 115g for ERNIE's two and three 262k requests); an OOM kill shows as exit code 137.
 
 ## Long pauses in the middle of a run
 
@@ -160,7 +161,7 @@ the engine only when nothing else is left (the container's own `--memory` limit,
 API server stops the surviving ranks (SIGKILL after 5 s) and exits with code 1, streams still open included, so a
 service with `Restart=on-failure` starts it again: with a rank 0 killed under a stream on `xtx-xt-4x262k`, the container
 had exited 37 s later and both cards were free. Close what holds the RAM (`ps -eo rss,comm --sort=-rss | head`) or lower
-the K/V kept in RAM (`--kv-reserve-tokens`). The kernel's report (`journalctl -k`, the table after "Tasks state") lists
+the K/V kept in RAM (`--agents`, `--ctx`). The kernel's report (`journalctl -k`, the table after "Tasks state") lists
 every process at that moment: on the reference machine each out-of-memory event came right after 63-66 Node.js
 workers started at once (12-17 GiB, within seconds, so a memory monitor never shows them), one of them under
 `npm exec jest`, whose default pool is one worker per core but one; cap such pools (Jest: `maxWorkers`) on a machine
@@ -201,7 +202,7 @@ decoding never reaches the sampler.
 
 ## `FREETOKEN_NVFP4_DECODE_TUNED: no tuned tiles for (N, K) = ...` in the log
 
-Expected with a split or card combination other than `xtx-xt` (one card included): those shapes use the default
+Expected with a split or card combination other than the XTX + XT (one card included): those shapes use the default
 tiles. Harmless.
 
 ## `TP ranks sampled different tokens in ... row(s)` in the log
@@ -211,7 +212,7 @@ report the lines with your setup.
 
 ## `image input is disabled on this server (--text-model-only)`
 
-The server was started without `--vision`: `rdna3/serve.sh <profile> --model DIR --vision`. On one card, `--vision`
+The server was started without `--vision`: `rdna3/serve.sh --model DIR --vision`. On one card, `--vision`
 costs ~1.5-2 % of decode even without images ([limits.md](limits.md#images-vision)).
 
 ## Many `sem.mp-*` files in `/dev/shm`
@@ -223,7 +224,7 @@ root -delete`.
 
 ## Reporting a problem
 
-Open an issue with: the output of `rdna3/serve.sh --check --model DIR <profile>`, the profile and any changed option
-(`rdna3/serve.sh ... --dry-run` prints everything), the host kernel version, the image's commit (`docker run --rm
+Open an issue with: the output of `rdna3/serve.sh --check --model DIR`, the command you started the server with and what it
+prints with `--dry-run`, the host kernel version, the image's commit (`docker run --rm
 --entrypoint cat freetoken-rdna3:latest /opt/FreeToken-BUILD-PROVENANCE.txt`), and the server log (`docker logs
 freetoken-rdna3`).

@@ -24,6 +24,8 @@ class StatsTracker:
         # acknowledgement has not arrived yet. They remain active until that barrier, while
         # any sampled tokens racing the abort continue to count toward lifetime totals.
         self._aborting: set[int] = set()
+        # uid -> [accepted at, first token at, prompt, cached, completion tokens] of the requests in flight
+        self._live: dict[int, list] = {}
         self.completed = 0
         # Cumulative prompt/completion tokens since this process started (lifetime for THIS served
         # model). Exposed in /v1/stats so the desktop can diff consecutive polls into per-model
@@ -47,8 +49,18 @@ class StatsTracker:
         """Stable snapshot used by prepare-stop to abort every still-admitted request."""
         return tuple(sorted(self._inflight))
 
+    def running(self, now: float | None = None) -> list[dict]:
+        """The requests in flight, oldest first; ttft_ms is None until the first token."""
+        t = time.monotonic() if now is None else now
+        return [
+            {"age_ms": int((t - at) * 1000), "ttft_ms": None if first is None else int((first - at) * 1000),
+             "prompt_tokens": prompt, "cached_tokens": cached, "completion_tokens": out}
+            for at, first, prompt, cached, out in self._live.values()
+        ]
+
     def on_new_user(self, uid: int) -> None:
         self._inflight.add(uid)
+        self._live[uid] = [time.monotonic(), None, 0, 0, 0]
         self._aborting.discard(uid)
 
     def on_abort(self, uid: int) -> None:
@@ -57,6 +69,13 @@ class StatsTracker:
 
     def observe(self, reply: Any, now: float | None = None) -> None:
         t = time.monotonic() if now is None else now
+        live = self._live.get(getattr(reply, "uid", None))
+        if live is not None:
+            live[2] += getattr(reply, "prompt_tokens_delta", 0)
+            live[3] += getattr(reply, "cached_tokens", 0)
+            live[4] += getattr(reply, "completion_tokens_delta", 0)
+            if live[1] is None and live[4] > 0:
+                live[1] = t
         if getattr(reply, "completion_tokens_delta", 0) > 0:
             self._decode.append((t, reply.completion_tokens_delta))
             self.completion_tokens_total += reply.completion_tokens_delta
@@ -76,6 +95,7 @@ class StatsTracker:
             self.vram_bytes = reply.gpu_mem_bytes
         if getattr(reply, "finished", False):
             uid = getattr(reply, "uid", None)
+            self._live.pop(uid, None)
             if uid in self._inflight:
                 self._inflight.discard(uid)
                 if uid in self._aborting:
@@ -168,6 +188,7 @@ def build_stats(state: Any, p95_ms: int, ttft_mean_ms: int) -> dict:
         "requests": {
             "active": tr.active,
             "completed": tr.completed,
+            "running": tr.running(),
             "p95_ms": p95_ms,
             "ttft_mean_ms": ttft_mean_ms,
             "prompt_tokens_total": tr.prompt_tokens_total,

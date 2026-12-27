@@ -3,8 +3,8 @@
 ![freetoken-rdna3: Qwen4-35B-A3B, Mistral 5 Nano and Qwen3.8-Flash-Next on RX 7900 XTX / XT](docs/rdna3/assets/social-preview.png)
 
 **Run big Mixture-of-Experts models on your own PC with one or two AMD Radeon RX 7900 XTX / XT cards.** You get a local server with an OpenAI- and Anthropic-compatible API: chat apps, coding agents
-(OpenCode, Claude Code) and your own scripts use it like a cloud API, with 262k tokens of context per conversation (up
-to 1M, and several conversations at once: [by model](#contexts-and-conversations-at-once)), while the model runs on
+(OpenCode, Claude Code) and your own scripts use it like a cloud API, with 262k tokens of context per request (up
+to 1M, and several requests at once: [by model](#contexts-and-concurrent-requests)), while the model runs on
 your hardware.
 
 It is a tuned build of the [FreeToken](https://github.com/FlashML-org/FreeToken) MoE engine for RDNA3 (ROCm). These
@@ -37,7 +37,7 @@ running together share the cards, and each one is slower.
 - **Reading**: the speed at which a new part of the prompt is processed.
 - **Agent turn**: the wait before the first token when ~1k tokens (a tool result) are added to a conversation.
 
-**RX 7900 XTX + RX 7900 XT** (profile `xtx-xt`: up to 4 requests at once, sharing 262k tokens of context)
+**RX 7900 XTX + RX 7900 XT** (up to 4 requests at once, sharing 262k tokens of context)
 
 | Model | RAM locked | Writing | Reading | Agent turn |
 |---|---:|---:|---:|---:|
@@ -46,10 +46,7 @@ running together share the cards, and each one is slower.
 | Qwen3.8-Flash-Next, EXL3 3.05 bpw | 63 GiB | 135-172 tok/s | 3490-3770 tok/s | 0.45-0.46 s |
 | Qwen3.8-Flash-Next, NVFP4 | 85 GiB | 115-142 tok/s | 3160-4030 tok/s | 0.55-0.65 s |
 
-Mistral 5 Nano has profiles of its own, `mistral5-nano-xtx-xt`, `mistral5-nano-xtx` and `mistral5-nano-xt`, with the same
-contexts and requests at once.
-
-**One RX 7900 XTX** (profile `xtx`: 1 request, 131k tokens of context; 262k with `--ctx 262144`, at a lower decode speed)
+**One RX 7900 XTX** (1 request, 131k tokens of context; 262k with `--ctx 262144`, at a lower decode speed)
 
 | Model | RAM locked | Writing | Reading | Agent turn |
 |---|---:|---:|---:|---:|
@@ -58,7 +55,7 @@ contexts and requests at once.
 | Qwen3.8-Flash-Next, EXL3 3.05 bpw | 53 GiB | 68-75 tok/s | 2380-2680 tok/s | 0.79-0.91 s |
 | Qwen3.8-Flash-Next, NVFP4 | 74 GiB | 46-55 tok/s | 2350-2900 tok/s | 1.18-1.28 s |
 
-**One RX 7900 XT** (profile `xt`: 1 request, 131k tokens of context; 262k with `--ctx 262144`, at a lower decode speed)
+**One RX 7900 XT** (1 request, 131k tokens of context; 262k with `--ctx 262144`, at a lower decode speed)
 
 | Model | RAM locked | Writing | Reading | Agent turn |
 |---|---:|---:|---:|---:|
@@ -72,8 +69,8 @@ Every measurement, by model: [Qwen4-35B-A3B](docs/rdna3/qwen4-35b.md), [Qwen3.8-
 ## How much RAM
 
 The server keeps its RAM for as long as it runs, and the system and your programs need ~30 GiB beside it (25 at the
-least). For the profiles `xtx-xt`, `xtx` and `xt`, whatever the number of requests (several conversations of 262k
-tokens each: [by model](#contexts-and-conversations-at-once)):
+least). With the default context (several requests of 262k tokens each take more:
+[by model](#contexts-and-concurrent-requests)):
 
 | | With 64 GB of RAM | With 128 GB of RAM |
 |---|---|---|
@@ -94,24 +91,21 @@ limit on the 128 GB reference machine. No 64 GB machine was tried
 | Disk | the model (47 to 139 GB, [above](#models)) and ~27 GB for the image (~29 GB more while it builds) |
 | System | Linux x86_64 with the in-kernel `amdgpu` driver, and Docker. ROCm, PyTorch and the rest come inside the image |
 
-`rdna3/serve.sh --check` looks at your machine, says what is missing, which profile fits your GPUs and what fits in your
-RAM. It changes nothing.
+`rdna3/serve.sh --check` looks at your machine, says what is missing and what fits in your RAM. It changes nothing.
 
 ## Quick start
 
 ```bash
 git clone https://github.com/Cedriceuh/freetoken-rdna3 && cd freetoken-rdna3
-rdna3/serve.sh --check                                   # what this machine has, which profile fits (no image yet: expected)
+rdna3/serve.sh --check                                   # what this machine has, what fits (no image yet: expected)
 docker build -f Dockerfile.rdna3 -t freetoken-rdna3:latest .    # once; pulls a 25 GB ROCm base image
 rdna3/download.sh qwen4-35b                              # 47 GB into ~/models: Qwen4-35B-A3B, the smallest model
-rdna3/serve.sh xtx-xt --model ~/models/Qwen4-35B-A3B-NVFP4      # use the profile --check suggests
+rdna3/serve.sh --model ~/models/Qwen4-35B-A3B-NVFP4      # on the two largest cards, or the only one
 ```
 
 For Qwen3.8-Flash-Next: `rdna3/download.sh nvfp4` or `rdna3/download.sh exl3-3.05`, then `--model` with the directory
 the download prints (its NVFP4 checkpoint loads in ~1.5 minutes on the reference machine). For Mistral 5 Nano:
-`rdna3/download.sh mistral5-nano` (63 GB into `~/models/NemoChonk-Nano-95B-A7B-Preview`), then
-`rdna3/serve.sh mistral5-nano-xtx-xt --model ~/models/NemoChonk-Nano-95B-A7B-Preview` (or `mistral5-nano-xtx`,
-`mistral5-nano-xt` on one card).
+`rdna3/download.sh mistral5-nano` (63 GB into `~/models/NemoChonk-Nano-95B-A7B-Preview`), the same way.
 The first start of a new image also compiles GPU kernels for a few minutes. The server is ready when `curl -s http://127.0.0.1:1919/health` answers `"ok"`. Then, from another terminal:
 
 ```bash
@@ -119,6 +113,10 @@ curl -s http://127.0.0.1:1919/v1/chat/completions -H 'Content-Type: application/
   "model": "qwen4-35b-a3b", "messages": [{"role": "user", "content": "Hello! Who are you?"}],
   "chat_template_kwargs": {"enable_thinking": false}}'
 ```
+
+**The same on a web page**: `rdna3/ui.py` opens a local page (Python alone, nothing to install) that checks the machine,
+lets you choose the model, the cards, the context and the number of concurrent requests with the RAM and VRAM they
+take, starts the server and shows it running.
 
 Every step explained, with client set-ups and running it as a service:
 [docs/rdna3/getting-started.md](docs/rdna3/getting-started.md).
@@ -129,62 +127,51 @@ Every step explained, with client set-ups and running it as a service:
   `qwen3.8-flash-next` (the server answers whatever name a request carries), any API key.
 - **Run coding agents**: OpenCode through the OpenAI API (the client every agent measurement here used), or a client
   of the Anthropic API such as Claude Code (`ANTHROPIC_BASE_URL=http://127.0.0.1:1919`; not measured here). Tool calls
-  and thinking are supported. On two cards four requests run at once (six with `xtx-xt-4x262k --agents 6`), so sub-agents work
-  in parallel. Set-ups:
+  and thinking are supported. On two cards four requests run at once, more with `--agents N`, so sub-agents work in parallel. Set-ups:
   [connect a client](docs/rdna3/getting-started.md#7-connect-a-client).
-- **Work on long inputs**: 262,144 tokens per conversation on two cards; on one card 131,072 by default and 262,144
+- **Work on long inputs**: 262,144 tokens per request on two cards; on one card 131,072 by default and 262,144
   with `--ctx 262144`, which trades decode speed for it
-  ([measured](docs/rdna3/benchmarks.md#one-card-with-the-full-262144-tokens---ctx-262144)). With the attention K/V moved
-  to RAM, several such conversations are held at once, and one can reach 1M tokens
-  ([by model](#contexts-and-conversations-at-once)).
+  ([measured](docs/rdna3/benchmarks.md#one-card-with-the-full-262144-tokens---ctx-262144)). `--agents N`
+  gives N requests a full context each, and `--ctx` goes up to 1M tokens
+  ([by model](#contexts-and-concurrent-requests)).
 - **Switch between conversations**: one pushed off the GPUs is kept in system RAM and resumes in ~2 s instead of being
   read again.
 - **Send images** with `rdna3/serve.sh ... --vision`, the two Qwen models only ([images](docs/rdna3/limits.md#images-vision)).
 - **Script it** with any OpenAI or Anthropic SDK, or serve your network (`--host 0.0.0.0`, add an API key:
   [security](docs/rdna3/limits.md#anything-else-to-know)).
 
-## Which profile?
+## Contexts and concurrent requests
 
-A profile holds every setting for one set of cards; `rdna3/serve.sh <profile>` picks the cards by itself and
-`rdna3/serve.sh --check` names the one for your machine.
+`rdna3/serve.sh --model DIR` picks the cards and their settings by itself. Three options change what the server holds:
 
-| Your cards | Profile | Context | Requests at once | Status |
-|---|---|---:|---:|---|
-| RX 7900 XTX + RX 7900 XT | `xtx-xt` | 262k, shared by the requests | 4 | measured |
-| one RX 7900 XTX | `xtx` | 131k (262k with `--ctx 262144`) | 1 | measured |
-| one RX 7900 XT | `xt` | 131k (262k with `--ctx 262144`) | 1 | measured |
-| two RX 7900 XTX | `xtx-xtx` | 262k | 4 | untested |
-| two RX 7900 XT | `xt-xt` | 262k | 4 | untested |
-| one RX 7900 GRE | `gre` | 65k | 1 | untested |
+| Option | Default on two cards | Default on one card |
+|---|---|---|
+| `--gpus`: which cards | the two largest | the only one (`--gpus 1` to use one of two) |
+| `--ctx`: the longest context of a request | 262,144 tokens | 131,072 tokens |
+| `--agents`: requests at once, each with a full context | four sharing one context | one |
 
-Mistral 5 Nano has profiles of its own with the same contexts, `mistral5-nano-xtx-xt`, `mistral5-nano-xtx` and
-`mistral5-nano-xt`, and two with the conversations in RAM, `mistral5-nano-xtx-xt-4x262k` and `mistral5-nano-xtx-xt-1m`
-([its page](docs/rdna3/mistral5-nano.md)).
+A conversation nobody is writing in costs nothing here: what counts is how many requests are read or answered at the same
+time. Past 262,144 tokens in all, the attention data moves from VRAM to system RAM, at the price of RAM;
+`rdna3/serve.sh --check --model DIR` lists what yours holds. On the 128 GB reference machine:
 
-An untested profile is derived from the measured ones, and the script says so when you start one. If you measure one,
-please open an issue with your numbers. Details and other cards: [profiles](docs/rdna3/profiles.md).
-
-## Contexts and conversations at once
-
-On `xtx-xt` the four requests share one context of 262k tokens. For each request to get a full context, the XTX + XT
-pair keeps the conversations' attention data in system RAM instead of VRAM (profile `xtx-xt-4x262k`), at the price of
-RAM: `--agents N` says how many conversations, `--ctx C` how long each can be, and
-`rdna3/serve.sh --check --model DIR` lists what your RAM holds. On the 128 GB reference machine:
-
-| Model | One card | Two cards, `xtx-xt` | Two cards, conversations in RAM | Longest conversation |
+| Model | One card | Two cards | Two cards, `--agents` | Longest context |
 |---|---|---|---|---|
-| [Qwen4-35B-A3B](docs/rdna3/qwen4-35b.md#contexts-and-conversations-at-once), NVFP4 | 1 of 131k, or of 262k with `--ctx 262144` | 4 sharing 262k | 4 of 262k in 47 GiB, 6 of 262k in 58 GiB, 6 of 500k or 3 of 1M in 88 GiB | 1M, as trained |
-| [Qwen3.8-Flash-Next](docs/rdna3/qwen3.8-flash-next.md#contexts-and-conversations-at-once), EXL3 3.05 bpw | 1 of 131k, or of 262k with `--ctx 262144` | 4 sharing 262k | 4 of 262k in 82 GiB | 1M with `xtx-xt-1m` (~80 GiB), past the 262k it was trained to |
-| [Qwen3.8-Flash-Next](docs/rdna3/qwen3.8-flash-next.md#contexts-and-conversations-at-once), NVFP4 | 1 of 131k, or of 262k with `--ctx 262144` | 4 sharing 262k | 3 of 262k in 97 GiB (four do not fit 128 GB) | 262k |
+| [Qwen4-35B-A3B](docs/rdna3/qwen4-35b.md#contexts-and-concurrent-requests), NVFP4 | 1 of 131k, or of 262k with `--ctx 262144` | 4 sharing 262k | 4 of 262k in 47 GiB, 6 of 262k in 58 GiB, 6 of 500k or 3 of 1M in 88 GiB | 1M, as trained |
+| [Qwen3.8-Flash-Next](docs/rdna3/qwen3.8-flash-next.md#contexts-and-concurrent-requests), EXL3 3.05 bpw | 1 of 131k, or of 262k with `--ctx 262144` | 4 sharing 262k | 4 of 262k in 82 GiB | 1M (~80 GiB), past the 262k it was trained to |
+| [Qwen3.8-Flash-Next](docs/rdna3/qwen3.8-flash-next.md#contexts-and-concurrent-requests), NVFP4 | 1 of 131k, or of 262k with `--ctx 262144` | 4 sharing 262k | 3 of 262k in 97 GiB (four do not fit 128 GB) | 262k measured |
 | [Mistral 5 Nano](docs/rdna3/mistral5-nano.md#contexts-prefix-cache-and-memory), MXFP4 experts | 1 of 131k, or of 262k with `--ctx 262144` | 4 sharing 262k | 4 of 262k in 63 GiB | 1M, as trained (63 GiB) |
 
 With four agents at 257-260k tokens each, Qwen3.8-Flash-Next EXL3 3.05 bpw writes 29.6-31.6 tok/s for each of them
-(an earlier build); with four conversations of 223-240k tokens, Qwen4-35B-A3B writes 88-98 tok/s for each. How the
-conversations live in RAM: [long context](docs/rdna3/long-context.md).
+(an earlier build); with four conversations of 223-240k tokens, Qwen4-35B-A3B writes 88-98 tok/s for each. How it works:
+[long context](docs/rdna3/long-context.md).
+
+The settings were measured on an RX 7900 XTX, an RX 7900 XT and the two together. Two identical cards or a 16 GB card
+start with estimated ones, and the script says so. If you run such cards, please open an issue with your numbers. Every
+setting, other cards, and names for fixed setups: [profiles](docs/rdna3/profiles.md).
 
 ## Options and what they cost
 
-The figures above are for a profile started as it is. These options of `rdna3/serve.sh` change them:
+The figures above are for a server started without other options. These options of `rdna3/serve.sh` change them:
 
 | Option | Use it when | System RAM | VRAM | Speed |
 |---|---|---|---|---|
@@ -194,7 +181,7 @@ The figures above are for a profile started as it is. These options of `rdna3/se
 | `--no-mtp` | you want to turn off the draft head, which is on by default and only makes writing faster | -1 to -2 GiB | unchanged | writing falls from 122 to 79 tok/s on two cards, from 55 to 46 on an XTX |
 
 Measured with: `--vision`, Qwen4-35B-A3B for the memory and Qwen3.8-Flash-Next for the speed; `--low-ram`, on two
-cards; `--hybrid`, an earlier build; `--no-mtp`, Qwen3.8-Flash-Next NVFP4. Every setting, including what the profiles already set for you:
+cards; `--hybrid`, an earlier build; `--no-mtp`, Qwen3.8-Flash-Next NVFP4. Every setting, including the ones already chosen for you:
 [options](docs/rdna3/options.md#at-a-glance-what-each-choice-costs-in-ram-and-vram).
 
 ## Documentation
@@ -206,8 +193,8 @@ cards; `--hybrid`, an earlier build; `--no-mtp`, Qwen3.8-Flash-Next NVFP4. Every
 | know if my RAM, GPUs or model will work | [limits and FAQ](docs/rdna3/limits.md) |
 | run one model: how to start it, its contexts, speeds, memory and limits | [Qwen4-35B-A3B](docs/rdna3/qwen4-35b.md), [Qwen3.8-Flash-Next](docs/rdna3/qwen3.8-flash-next.md), [Mistral 5 Nano](docs/rdna3/mistral5-nano.md) |
 | know what an option costs in RAM and VRAM | [options at a glance](docs/rdna3/options.md#at-a-glance-what-each-choice-costs-in-ram-and-vram) |
-| change or adapt a profile | [profiles](docs/rdna3/profiles.md), [options](docs/rdna3/options.md) (the settings you or a profile choose; the switches on by default: [internals](docs/rdna3/options-internals.md)) |
-| know how several long conversations are kept in RAM (`--agents`, `--ctx`) | [long context](docs/rdna3/long-context.md) |
+| see the settings a start gets, or adapt them to other cards | [profiles](docs/rdna3/profiles.md), [options](docs/rdna3/options.md) (the settings you or a profile choose; the switches on by default: [internals](docs/rdna3/options-internals.md)) |
+| run several long requests at once (`--agents`, `--ctx`) | [long context](docs/rdna3/long-context.md) |
 | use the CPU for part of the experts (`--hybrid`) | [CPU experts](docs/rdna3/cpu-experts.md) |
 | see every measurement | [benchmarks](docs/rdna3/benchmarks.md) |
 | understand the engine | [how it works](docs/rdna3/how-it-works.md), [decisions](docs/rdna3/decisions.md), [the journey](docs/rdna3/journey.md) (what was tried, kept and dropped) |

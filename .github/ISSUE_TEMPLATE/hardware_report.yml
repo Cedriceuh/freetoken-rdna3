@@ -1,5 +1,5 @@
 name: Hardware report
-description: Numbers from your setup (especially for the untested profiles), so it can get a measured profile
+description: Numbers from your setup (especially cards other than an RX 7900 XTX and XT), so it can get measured settings
 labels: [hardware-report]
 body:
   - type: input
@@ -10,10 +10,10 @@ body:
     validations:
       required: true
   - type: input
-    id: profile
+    id: command
     attributes:
-      label: Profile (and changes to it)
-      placeholder: xt-xt, unchanged
+      label: The command you started the server with
+      placeholder: rdna3/serve.sh --model DIR --agents 2
     validations:
       required: true
   - type: textarea

@@ -14,7 +14,8 @@ the two says so.
 
 ## How the numbers are taken
 
-- **Servers**: one server per row, started by `rdna3/serve.sh`, each profile as shipped (MTP head on) and NVFP4 again
+- **Servers**: one server per row, started by `rdna3/serve.sh`, each setup as shipped, by its [name](profiles.md#names)
+  (`xtx-xt`: the two cards, `xtx` and `xt`: one card; MTP head on), and NVFP4 again
   with `--no-mtp`, with the host settings of
   [troubleshooting.md](troubleshooting.md#long-pauses-in-the-middle-of-a-run). The first server of each checkpoint and
   card count runs a second time once the image's kernel cache is warm, and that run is the one shown: in the first, the
@@ -135,7 +136,7 @@ measured apart).
 ## One card with the full 262,144 tokens (`--ctx 262144`)
 
 The one-card profiles start with 131,072 tokens of context because a longer context's K/V takes VRAM from the expert
-cache, which slows decode down; it is not a limit. `rdna3/serve.sh xtx --model DIR --ctx 262144` (or `xt`) serves
+cache, which slows decode down; it is not a limit. `rdna3/serve.sh --model DIR --gpus 1 --ctx 262144` serves
 the full 262,144 tokens with each of the three checkpoints. One server per row, MTP head on, one pass of the depth
 sweep to 260k once the kernels are compiled; RAM locked is the profile's, the K/V being in VRAM:
 

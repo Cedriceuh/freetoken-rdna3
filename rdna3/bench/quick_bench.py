@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Quick end-to-end measurement of a running server, to compare setups or report numbers for an untested profile.
+"""Quick end-to-end measurement of a running server, to compare setups or report numbers for cards not measured yet.
 
     python3 rdna3/bench/quick_bench.py [--url http://127.0.0.1:1919] [--model qwen3.8-flash-next] [--label my-setup]
 

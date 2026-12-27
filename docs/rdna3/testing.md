@@ -5,14 +5,14 @@ your monitor when you experiment: a hard kernel fault resets the card, and the d
 
 ## Report numbers for your setup
 
-With a server running (any profile):
+With a server running:
 
 ```bash
-python3 rdna3/bench/quick_bench.py --label "2x RX 7900 XT, xt-xt"
+python3 rdna3/bench/quick_bench.py --label "2x RX 7900 XT"
 ```
 
 About a minute; it measures decode speed, a cold ~8.3k-token read, an agent turn on the cached conversation and a
-tool call, on text the server has never seen, and prints a Markdown table for an issue. For comparison, `xtx-xt` with
+tool call, on text the server has never seen, and prints a Markdown table for an issue. For comparison, the XTX + XT with
 the NVFP4 checkpoint, on an earlier build than the [benchmarks.md](benchmarks.md#summary) summary, gave 70.7 and 73.5 tok/s with the MTP head in two runs (a sampled answer, so it varies),
 3.86-3.88 s for the cold read and 0.86-0.88 s for the agent turn, tool call parsed. On a fresh image the first run can
 be slower (one-time kernel preparation): run it twice.
@@ -42,7 +42,8 @@ setup.py build_ext --inplace` in the container, your tree mounted at `/opt/FreeT
 
 `tests/rdna3/test_serve_sh.py` runs `rdna3/serve.sh` on a fake machine: a KFD topology of an RX 7900 XTX + XT and a
 meminfo (`SERVE_SH_KFD_NODES`, `SERVE_SH_MEMINFO`), with `docker` and `getent` stubs first on the `PATH`; it needs
-neither Docker nor a GPU and also runs on the host (`python3 -m pytest --noconftest tests/rdna3`).
+neither Docker nor a GPU and also runs on the host (`python3 -m pytest --noconftest tests/rdna3`). `test_ui.py`, beside
+it, runs `rdna3/ui.py` on the same machine: the page's figures and commands are checked against `serve.sh`'s.
 
 ## GPU checks (`rdna3/tests/`)
 
@@ -100,7 +101,7 @@ milliseconds of idle GPU. Count gaps only between consecutive `Dispatch_Id`s.
    must also pass step 5.
 2. **Speed**: decode and 8.4k-prefill windows, sessions interleaved (A B A B); a difference counts only beyond the
    spread between sessions. Never build images or run anything else on the machine meanwhile.
-3. **Depth**: the growing-conversation sweep to the profile's maximum context ([benchmarks.md](benchmarks.md)).
+3. **Depth**: the growing-conversation sweep to the setup's maximum context ([benchmarks.md](benchmarks.md)).
 4. **Several requests and sampling**: four concurrent agents with sampling, one request per sampler path (greedy,
    top-p only, large and small top-k) alone and batched, with `FREETOKEN_TP_SYNC_TOKENS=check` (no disagreement lines
    expected), and a smoke test with a tool call. Answers under load are no bit-exactness test: four agents at

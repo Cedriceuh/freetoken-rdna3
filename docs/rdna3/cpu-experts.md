@@ -3,7 +3,7 @@
 Off by default, not agent-validated. Measured on a Threadripper 3970X (32 Zen 2 cores, AVX2, 4 x 32 GB DDR4-3200,
 STREAM read 72-74 GB/s) with an RX 7900 XTX + 7900 XT on PCIe 4.0 x16.
 
-With `--moe-strategy offload` (every profile), the experts live in RAM and the free VRAM is a cache of them; an expert
+With `--moe-strategy offload` (the setting everywhere), the experts live in RAM and the free VRAM is a cache of them; an expert
 a token routes to that is not in the cache (a miss) is copied over PCIe first (26-28 GB/s). Upstream's `hybrid`
 strategy computes part of each step's misses on the CPU instead, straight from the RAM banks: only the token's
 activation crosses PCIe, the weights do not. Each MoE layer of a decode step then splits its misses: some are fetched
@@ -18,7 +18,7 @@ median of 12 sampled 512-token answers (6 prompts x 2, as in
 [benchmarks.md](benchmarks.md#summary) summary and not re-measured: compare the two columns with each other, not
 with the summary.
 
-| Checkpoint, profile | `offload` | `--hybrid` |
+| Checkpoint, [setup](profiles.md#names) | `offload` | `--hybrid` |
 |---|---:|---:|
 | NVFP4 `xtx`, one request | 42.7 | **62.3 (+46 %)** |
 | NVFP4 `xt`, one request | 34.6 | **52.1 (+51 %)** |
@@ -58,7 +58,7 @@ does not carry over to this profile (why was not measured; the K/V's reads cross
 
 ## Using it
 
-`rdna3/serve.sh <profile> --hybrid` passes `--moe-strategy hybrid` and the share of each step's misses fetched
+`rdna3/serve.sh --model DIR --hybrid` passes `--moe-strategy hybrid` and the share of each step's misses fetched
 (`FREETOKEN_HYBRID_FETCH_FRACTION`, [options.md](options.md)) measured best here: with NVFP4 a quarter on one card (what
 `ft bench bw` picks on this machine) and 40 % on two, 60 % with EXL3 (`ft bench bw` does not bench EXL3). With EXL3
 on two cards it prints a note: measured even to 2-4 % slower than without.

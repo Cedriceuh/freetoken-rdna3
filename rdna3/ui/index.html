@@ -1,0 +1,826 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>freetoken-rdna3</title>
+<link rel="icon" href="data:,">
+<style>
+:root{
+  color-scheme:light;
+  --bg:#eceef0; --panel:#fff; --ink:#15181b; --ink2:#58616a; --line:#d3d8dc; --track:#e2e6e9;
+  --accent:#3049e8; --on-accent:#fff; --accent-soft:#e8ebff;
+  --fixed:#3a4249; --on-fixed:#fff; --cache:#a3adb5; --on-cache:#15181b;
+  --good:#0a7d1b; --warn:#8a5a00; --bad:#c22b2c; --warn-mark:#fbb315; --bad-fill:#dc3c3d;
+  --sans:"Ubuntu Sans","Adwaita Sans",Inter,Ubuntu,Cantarell,"Noto Sans",system-ui,sans-serif;
+  --mono:"Ubuntu Sans Mono","Adwaita Mono","JetBrains Mono","Ubuntu Mono","Noto Sans Mono","DejaVu Sans Mono",ui-monospace,monospace;
+}
+:root[data-theme="dark"]{
+  color-scheme:dark;
+  --bg:#0e1012; --panel:#171a1d; --ink:#e9ecee; --ink2:#9aa3ab; --line:#2b3136; --track:#22272b;
+  --accent:#7b8fff; --on-accent:#0a0d1c; --accent-soft:#1f2547;
+  --fixed:#56606a; --on-fixed:#fff; --cache:#3b434a; --on-cache:#e9ecee;
+  --good:#3ecb55; --warn:#fbb315; --bad:#ff7f7f;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 var(--sans);-webkit-font-smoothing:antialiased}
+h1,h2,p,ul,fieldset,legend{margin:0;padding:0;border:0}
+fieldset{min-width:0}
+button,input,select{font:inherit;color:inherit}
+code{font-family:var(--mono)}
+.num{font-variant-numeric:tabular-nums}
+.wrap{max-width:1160px;margin:0 auto;padding-left:24px;padding-right:24px}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+[hidden]{display:none!important}
+
+
+header .wrap{display:flex;align-items:center;gap:12px 28px;padding-top:18px;padding-bottom:18px;flex-wrap:wrap}
+.brand{font-weight:700;font-size:17px;letter-spacing:-.01em}
+.brand span{color:var(--ink2);font-weight:400}
+nav{display:flex;gap:4px;flex:1}
+nav a{color:var(--ink2);text-decoration:none;padding:6px 12px;border-radius:8px}
+nav a:hover{color:var(--ink)}
+nav a[aria-current]{background:var(--panel);color:var(--ink);font-weight:600}
+nav .count{display:inline-block;min-width:18px;margin-left:6px;padding:0 5px;border-radius:9px;background:var(--warn-mark);color:#15181b;font-size:12px;line-height:18px;text-align:center;font-weight:600}
+.state{display:flex;align-items:center;gap:8px;font-size:14px;color:var(--ink2)}
+.state i{width:9px;height:9px;border-radius:50%;border:2px solid var(--ink2)}
+.state.loading i{border-color:var(--warn-mark);background:var(--warn-mark)}
+.state.ready i{border-color:#0aac23;background:#0aac23}
+.icon-btn{background:none;border:1px solid var(--line);border-radius:8px;padding:4px 10px;cursor:pointer;color:var(--ink2);font-size:13px}
+.icon-btn:hover{color:var(--ink);border-color:var(--ink2)}
+
+main{padding-bottom:48px}
+.panel{background:var(--panel);border-radius:14px;padding:24px}
+.grid{display:grid;gap:16px;margin-top:16px}
+.gap{margin-top:16px}
+.two{grid-template-columns:minmax(0,1.05fr) minmax(0,1fr)}
+.lower{grid-template-columns:minmax(0,1.75fr) minmax(0,1fr)}
+h2{font-size:16px;font-weight:600}
+.hint{color:var(--ink2);font-size:13.5px;margin-top:4px;text-wrap:pretty}
+
+/* memory plan */
+.plan-top{display:flex;justify-content:space-between;align-items:flex-start;gap:16px 24px;flex-wrap:wrap}
+.plan h1,.lead{font-size:clamp(25px,3.2vw,36px);line-height:1.12;font-weight:700;letter-spacing:-.025em;text-wrap:balance}
+.plan h1 small{display:block;font-size:15px;font-weight:400;letter-spacing:0;color:var(--ink2);line-height:1.5;margin-top:6px}
+.locked{text-align:right;white-space:nowrap}
+.locked b{font-size:clamp(25px,3.2vw,36px);line-height:1.12;letter-spacing:-.025em}
+.locked span{display:block;color:var(--ink2);line-height:1.5;margin-top:6px}
+.totals{display:flex;gap:16px 32px;flex-wrap:wrap}
+.barbox{position:relative;margin-top:44px}
+.vram{display:flex;gap:16px;margin-top:22px;padding-top:18px;border-top:1px solid var(--line)}
+.vram>div{min-width:0}
+.vram .row{display:flex;justify-content:space-between;gap:12px;font-size:13.5px;color:var(--ink2)}
+.vram .row b{color:var(--ink);font-weight:600}
+.vram .bar{height:40px;margin-top:6px}
+.bar{display:flex;gap:2px;height:72px;position:relative}
+.bar .room{position:absolute;inset:0 auto 0 0;background:var(--track);border-radius:10px}
+.seg{position:relative;min-width:3px;flex:none;border-radius:4px;display:flex;flex-direction:column;justify-content:center;padding:0 12px;overflow:hidden;white-space:nowrap;font-size:13px;line-height:1.35}
+.room+.seg{border-radius:10px 4px 4px 10px}
+.seg b{font-weight:600}
+.seg.fixed{background:var(--fixed);color:var(--on-fixed)}
+.seg.cache{background:var(--cache);color:var(--on-cache)}
+.seg.conv{background:var(--accent);color:var(--on-accent);padding:0;align-items:center}
+.seg.conv.no{background:repeating-linear-gradient(135deg,var(--bad-fill) 0 7px,#a82a2b 7px 14px);color:#fff}
+.seg.grow{background:repeating-linear-gradient(135deg,var(--ink2) 0 1.5px,transparent 1.5px 6px);padding:0;opacity:.75}
+.mark{position:absolute;top:-26px;bottom:22px;border-left:2px solid var(--ink);font-size:12.5px;line-height:1.3;white-space:nowrap;pointer-events:none}
+.mark span{position:absolute;right:8px;top:0;color:var(--ink2)}
+.mark.end{border-left-style:dashed}
+.axis{position:relative;height:20px;margin-top:8px;font-size:12px;color:var(--ink2)}
+.axis span{position:absolute;transform:translateX(-50%)}
+.axis span:first-child{transform:none}
+.axis span:last-child{transform:translateX(-100%)}
+.legend{display:flex;flex-wrap:wrap;gap:6px 22px;margin-top:14px;font-size:13.5px;list-style:none;color:var(--ink2)}
+.legend i{display:inline-block;width:11px;height:11px;border-radius:3px;margin-right:7px;vertical-align:-1px}
+.legend b{color:var(--ink);font-weight:600}
+.verdict{display:flex;align-items:center;gap:10px 14px;flex-wrap:wrap;margin-top:18px;padding-top:16px;border-top:1px solid var(--line);min-height:51px}
+.tag{font-weight:600}
+.tag.ok{color:var(--good)} .tag.tight{color:var(--warn)} .tag.over{color:var(--bad)}
+.fix{border:1px solid var(--accent);color:var(--accent);background:none;border-radius:8px;padding:4px 12px;cursor:pointer;font-weight:600;font-size:14px}
+.fix:hover{background:var(--accent-soft)}
+
+/* choices */
+.when{font-weight:400;font-size:13px;color:var(--ink2);margin-left:8px}
+.opt.off .sw{opacity:.45}
+.models{display:grid;grid-template-columns:minmax(0,1fr);gap:8px;margin-top:14px}
+.model{display:flex;gap:2px 12px;align-items:center;padding:9px 14px;border:1px solid var(--line);border-radius:10px;cursor:pointer}
+.model:hover,.card:hover{border-color:var(--ink2)}
+.model:has(input:checked),.card:has(input:checked){border-color:var(--accent);background:var(--accent-soft)}
+.model input{accent-color:var(--accent);width:16px;height:16px;margin:0;flex:none}
+.model .name{flex:1}
+.model b{font-weight:600}
+.model b{margin-right:8px;overflow-wrap:anywhere}
+.model .sub{color:var(--ink2);font-size:13.5px;display:inline-block}
+.model .side{font-size:13px;color:var(--ink2);text-align:right}
+.model .side em{display:block;font-style:normal;color:var(--bad)}
+.more{margin-top:12px;font-size:14px}
+.more summary{cursor:pointer;color:var(--ink2);width:fit-content}
+.more summary:hover{color:var(--ink)}
+.more ul{list-style:none;margin-top:8px}
+.more li{padding:7px 0;border-top:1px solid var(--line);color:var(--ink2);font-size:13.5px}
+.more li b{color:var(--ink);font-weight:600;margin-right:6px;overflow-wrap:anywhere}
+.add{display:grid;grid-template-columns:minmax(0,1fr);gap:14px;margin-top:12px}
+.add label{font-size:13.5px;color:var(--ink2)}
+.add .line{display:flex;flex-wrap:wrap;gap:8px;margin-top:4px}
+.add input{flex:1 1 180px;min-width:0;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:6px 10px;color:var(--ink);font:13.5px var(--mono)}
+.add .ghost{padding:6px 14px;border-radius:8px;white-space:nowrap}
+.found{font-size:14px;margin-top:8px}
+.dl{border:1px solid var(--ink2);background:none;border-radius:7px;padding:3px 10px;cursor:pointer;font-size:13px;color:var(--ink)}
+.dl:hover{border-color:var(--accent);color:var(--accent)}
+.cards{display:flex;gap:8px;margin-top:14px}
+.card{border:1px solid var(--line);border-radius:10px;padding:10px 14px;cursor:pointer;min-width:0}
+.card input{accent-color:var(--accent);width:16px;height:16px;margin:0 9px 0 0;vertical-align:-3px}
+.card b{font-weight:600}
+.card div{color:var(--ink2);font-size:13.5px;margin-left:25px}
+.picks{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);gap:6px;margin-top:12px}
+.pick{position:relative}
+.pick input{position:absolute;inset:0;width:100%;height:100%;opacity:0;margin:0;cursor:pointer}
+.pick span{display:block;text-align:center;border:1px solid var(--line);border-radius:9px;padding:7px 2px 5px;font-weight:600;line-height:1.25;font-variant-numeric:tabular-nums}
+.pick small{display:block;font-weight:400;font-size:11.5px;color:var(--ink2)}
+.pick:hover span{border-color:var(--ink2)}
+.pick input:focus-visible+span{outline:2px solid var(--accent);outline-offset:2px}
+.pick.tight small{color:var(--warn)} .pick.over small{color:var(--bad)}
+.pick input:checked+span{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}
+.pick input:checked+span small{color:inherit}
+.pick input:disabled{cursor:not-allowed}
+.pick input:disabled+span{border-style:dashed;border-color:var(--line);color:var(--ink2);background:none}
+.count-in{display:flex;align-items:center;gap:16px;margin-top:12px}
+.count-in div{flex:1;min-width:0}
+.count-in input[type=range]{display:block;width:100%;margin:0;accent-color:var(--accent)}
+.count-in input[type=number]{width:76px;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:6px 10px;color:var(--ink);font-weight:600}
+.reach{height:4px;margin:5px 8px 0;border-radius:2px;background:linear-gradient(90deg,var(--good) var(--ok),var(--warn-mark) var(--ok) var(--most),var(--track) var(--most))}
+.ends{display:flex;justify-content:space-between;margin:3px 4px 0;font-size:12px;color:var(--ink2)}
+.block+.block,.more+.block{margin-top:26px}
+.opts{display:grid;gap:14px;margin-top:14px}
+.opt{display:grid;grid-template-columns:auto 1fr;gap:0 12px}
+.opt .hint{grid-column:2;margin-top:0}
+.opt label{font-weight:600}
+.sw{appearance:none;flex:none;width:34px;height:20px;border-radius:10px;background:var(--ink2);margin:1px 0 0;position:relative;cursor:pointer;transition:background .15s}
+.sw::after{content:"";position:absolute;left:3px;top:3px;width:14px;height:14px;border-radius:50%;background:var(--panel);transition:left .15s}
+.sw:checked{background:var(--accent)} .sw:checked::after{left:17px}
+.sw:disabled{opacity:.35;cursor:not-allowed}
+.opt:has(:disabled) label{color:var(--ink2)}
+.cap{margin-top:14px}
+.cap .row{display:flex;gap:4px 14px;flex-wrap:wrap;align-items:baseline;font-size:14px}
+.cap .row label{color:var(--ink2)} .cap .row b{font-weight:600}
+.cap .row button{margin-left:auto} #t-max-all:not([hidden])+button{margin-left:0}
+.cap input{display:block;width:100%;margin:6px 0 0;accent-color:var(--ink)}
+.mark.mine{border-left-color:var(--accent)} .mark.mine span{color:var(--accent);font-weight:600}
+.link{background:none;border:0;padding:0;color:var(--ink2);text-decoration:underline;text-underline-offset:3px;cursor:pointer;font-size:13.5px}
+.link:hover{color:var(--ink)}
+.err{color:var(--bad)}
+.log{margin-top:14px;background:var(--bg);border-radius:8px;padding:10px 12px;font:12.5px/1.6 var(--mono);overflow-x:auto;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--ink2)}
+.empty{color:var(--ink2);margin-top:10px;max-width:62ch}
+tr.now td{font-weight:600}
+td.wide{white-space:normal;min-width:220px}
+.fields{display:flex;gap:14px 24px;flex-wrap:wrap;margin-top:14px;align-items:end}
+.fields label{font-size:13.5px;color:var(--ink2);display:block}
+.fields input[type=number]{display:block;width:120px;margin-top:4px;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:6px 10px;color:var(--ink)}
+.fields .inline{display:flex;gap:10px;align-items:center;color:var(--ink);font-size:15px;padding-bottom:7px}
+
+/* launch bar */
+.launch{position:sticky;bottom:0;margin-top:16px;padding-bottom:16px;background:linear-gradient(transparent,var(--bg) 30%)}
+.launch .panel{display:grid;grid-template-columns:1fr auto auto;gap:12px;align-items:center;padding:14px 16px 14px 20px;border:1px solid var(--line)}
+.launch code{display:block;font-size:13px;line-height:1.5;overflow-wrap:anywhere}
+.launch .meta{font-size:13px;color:var(--ink2)}
+.go{background:var(--accent);color:var(--on-accent);border:0;border-radius:10px;padding:11px 22px;font-weight:600;cursor:pointer}
+.go:hover{filter:brightness(1.08)}
+.go:disabled{background:var(--track);color:var(--ink2);cursor:not-allowed;filter:none}
+.ghost{background:none;border:1px solid var(--line);border-radius:10px;padding:10px 16px;cursor:pointer}
+.ghost:hover{border-color:var(--ink2)}
+.ghost:disabled{color:var(--ink2);cursor:not-allowed;border-style:dashed}
+
+/* machine */
+.checks{margin-top:8px}
+.check{display:grid;grid-template-columns:62px 1fr;gap:2px 12px;padding:10px 0;border-top:1px solid var(--line);list-style:none}
+.check:first-child{border-top:0}
+.check .s{font-weight:600;font-size:13.5px;line-height:1.7}
+.check .s.ok{color:var(--good)} .check .s.warn{color:var(--warn)} .check .s.fail{color:var(--bad)}
+.cmd{grid-column:2;display:flex;gap:8px;align-items:flex-start;background:var(--bg);border-radius:8px;padding:8px 8px 8px 12px;margin-top:6px}
+.cmd code{flex:1;font-size:12.5px;line-height:1.9;overflow-wrap:anywhere}
+.lead{margin:8px 0 6px}
+
+/* monitor */
+.served{font-size:22px;line-height:1.25;letter-spacing:-.015em;font-weight:600;overflow-wrap:anywhere}
+.served+.hint{margin:4px 0 22px;overflow-wrap:anywhere}
+.live{display:flex;gap:20px 44px;flex-wrap:wrap;align-items:flex-end}
+.live .big{min-width:210px}
+.live .big b{font-size:clamp(44px,7vw,72px);line-height:.95;letter-spacing:-.045em;font-weight:700}
+.live .big small{font-size:20px;color:var(--ink2);margin-left:8px}
+.live .fig b{font-size:23px;letter-spacing:-.015em;font-weight:600;display:block;line-height:1.2}
+.live .fig span,.live .big span{color:var(--ink2);font-size:13.5px}
+.live .big span{display:block;margin-top:8px}
+.live .end{margin-left:auto}
+.curves{display:grid;gap:22px;margin-top:14px}
+.curve-head{display:flex;gap:2px 10px;flex-wrap:wrap;align-items:baseline}
+.curve-head b{font-weight:600} .curve-head span{color:var(--ink2);font-size:13.5px}
+.curve{height:156px;margin-top:6px}
+.curve svg{display:block;width:100%;height:100%;overflow:visible}
+.curve text{fill:var(--ink2);font-size:12px;font-variant-numeric:tabular-nums}
+.curve .g{stroke:var(--line);stroke-width:1} .curve .l{fill:none;stroke:var(--accent);stroke-width:2;stroke-linejoin:round}
+.curve .a{fill:var(--accent);opacity:.13} .curve .x{stroke:var(--ink2);stroke-width:1}
+.curve circle{fill:var(--accent);stroke:var(--panel);stroke-width:2}
+.scroll{overflow-x:auto;margin-top:10px}
+table{border-collapse:collapse;width:100%;font-size:14px;font-variant-numeric:tabular-nums}
+th{font-weight:400;color:var(--ink2);font-size:13px;text-align:right;padding:6px 9px;white-space:nowrap}
+td{padding:6px 9px;text-align:right;border-top:1px solid var(--line);white-space:nowrap}
+th:first-child,td:first-child{text-align:left;padding-left:0} th:last-child,td:last-child{padding-right:0}
+.meter{margin-top:16px}
+.meter .row{display:flex;justify-content:space-between;gap:2px 12px;font-size:14px;flex-wrap:wrap}
+.meter .row b{font-weight:600}
+.meter .row span{color:var(--ink2)}
+.meter .t{height:10px;border-radius:5px;background:var(--track);margin-top:6px;overflow:hidden}
+.meter .t i{display:block;height:100%;background:var(--fixed);border-radius:5px}
+.copyrow{display:flex;gap:8px;align-items:center;margin-top:10px}
+.copyrow span{color:var(--ink2);font-size:13.5px;width:62px}
+.copyrow code{flex:1;font-size:13.5px;overflow-wrap:anywhere}
+.progress{height:14px;border-radius:7px;background:var(--track);overflow:hidden;margin:20px 0 10px}
+.progress i{display:block;height:100%;background:var(--accent);width:0;transition:width .5s linear}
+.tip{position:fixed;z-index:9;pointer-events:none;background:var(--ink);color:var(--bg);border-radius:8px;padding:8px 11px;font:12.5px/1.5 var(--mono);white-space:pre}
+
+@media (max-width:860px){
+  .two,.lower{grid-template-columns:minmax(0,1fr)}
+  .launch .panel{grid-template-columns:1fr 1fr} .launch .cmdbox{grid-column:1/-1}
+  .locked{text-align:left}
+  .wrap{padding-left:14px;padding-right:14px} .panel{padding:18px 16px}
+  nav{order:3;flex-basis:100%} header .state{margin-left:auto}
+  .live .end{margin-left:0}
+}
+@media (max-width:560px){.vram{flex-direction:column}.picks{grid-auto-flow:row;grid-template-columns:repeat(4,1fr)}.launch{position:static}.check{grid-template-columns:52px 1fr}.cmd{grid-column:1/-1}.legend{gap:6px 16px}}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<header><div class="wrap">
+  <div class="brand">freetoken <span>rdna3</span></div>
+  <nav aria-label="Pages">
+    <a href="#machine">Machine<span class="count" id="m-count" hidden></span></a>
+    <a href="#tune">Tune</a>
+    <a href="#monitor">Monitor</a>
+  </nav>
+  <div class="state" id="state" role="status"><i></i><span></span></div>
+  <button class="icon-btn" id="theme" type="button"></button>
+</div></header>
+
+<main class="wrap">
+
+<section id="p-machine" hidden>
+  <div class="panel">
+    <div class="plan-top"><h2>This machine</h2><button class="icon-btn" id="m-again" type="button">Check again</button></div>
+    <p class="lead" id="m-lead">Checking</p>
+    <p class="hint" id="m-sub">This takes a few seconds.</p>
+  </div>
+  <div class="grid" id="m-groups"></div>
+</section>
+
+<section id="p-tune" hidden>
+  <div class="panel" id="t-wait"><h2 id="t-wait-title">Looking for your cards and models</h2><p class="hint" id="t-wait-text">The first time takes a few seconds.</p></div>
+  <div id="t-all" hidden>
+  <div class="panel plan">
+    <div class="plan-top">
+      <h1 id="t-title"></h1>
+      <div class="totals"><div class="locked"><b class="num" id="t-locked"></b><span id="t-of"></span></div><div class="locked" id="t-vram"><b class="num" id="t-vlocked"></b><span id="t-vof"></span></div></div>
+    </div>
+    <div class="barbox">
+      <div class="bar" id="t-bar" role="img"></div>
+      <div id="t-marks"></div>
+      <div class="axis num" id="t-axis"></div>
+    </div>
+    <ul class="legend num" id="t-legend"></ul>
+    <div class="cap">
+      <div class="row"><label for="t-max">RAM limit for the server</label><b class="num" id="t-max-out"></b><span class="hint" id="t-max-hint" style="margin:0"></span><button class="link" id="t-max-all" type="button">Use all the RAM</button><button class="link" id="t-max-off" type="button">Reset</button></div>
+      <input type="range" id="t-max" min="0" step="1">
+    </div>
+    <div class="vram num" id="t-cards-use"></div>
+    <p class="hint" id="t-vram-hint"></p>
+    <div class="verdict" id="t-verdict" role="status"></div>
+  </div>
+
+  <div class="grid two">
+    <div class="panel">
+      <fieldset class="block"><legend><h2>Model</h2></legend><div class="models" id="t-models"></div></fieldset>
+      <p class="found err" id="t-dl-err" role="alert" hidden></p>
+      <details class="more" id="t-no" hidden><summary></summary><ul></ul></details>
+      <details class="more" id="t-add"><summary>Add your own model</summary><div class="add">
+        <div><label for="a-dir">A folder on this computer</label>
+          <div class="line"><input id="a-dir" placeholder="/data/models" spellcheck="false"><button class="ghost" id="a-scan" type="button">Look in this folder</button></div>
+          <p class="found" id="a-dir-out" role="status"></p>
+          <ul id="a-dirs"></ul></div>
+        <div><label for="a-hf">A model on Hugging Face</label>
+          <div class="line"><input id="a-hf" placeholder="owner/name" spellcheck="false"><button class="ghost" id="a-check" type="button">Check before downloading</button></div>
+          <p class="found" id="a-hf-out" role="status"></p></div>
+      </div></details>
+    </div>
+    <div class="panel">
+      <fieldset class="block"><legend><h2>Cards</h2></legend><div class="cards" id="t-cards"></div></fieldset>
+      <fieldset class="block"><legend><h2>Concurrent requests</h2></legend>
+        <div class="count-in"><div><input type="range" id="t-agents" min="1" max="32" aria-label="Concurrent requests"><div class="reach" id="t-reach"></div><div class="ends num"><span>1</span><span>32+</span></div></div>
+          <input type="number" class="num" id="t-agents-n" min="1" max="256" aria-label="Concurrent requests, exact number"></div>
+        <p class="hint" id="t-agents-hint" role="status"></p></fieldset>
+      <fieldset class="block"><legend><h2>Context per request, in tokens</h2></legend>
+        <div class="picks" id="t-ctx"></div><p class="hint" id="t-ctx-hint"></p></fieldset>
+    </div>
+  </div>
+
+  <div class="grid two">
+    <div class="panel"><h2>Options</h2><div class="opts" id="t-opts"></div></div>
+    <div class="panel"><h2>Server</h2>
+      <div class="fields">
+        <label>Port<input type="number" id="s-port" min="1024" max="65535" value="1919"></label>
+        <label>Default temperature<input type="number" id="s-temp" min="0" max="2" step="0.1" value="0.6"></label>
+        <label class="inline"><input type="checkbox" class="sw" id="s-lan">Allow access from the local network</label>
+      </div>
+      <div class="copyrow gap"><span>Address</span><code id="s-url"></code><button class="icon-btn" data-copy="s-url" type="button">Copy</button></div>
+      <p class="hint" id="s-hint"></p>
+    </div>
+  </div>
+
+  <div class="panel gap"><h2>Speed on this machine</h2>
+    <p class="empty" id="t-none">Nothing measured yet. Speed depends on your cards, their PCIe link, your RAM and your CPU, so only your own figures are shown here. Start a setup, press Measure in Monitor, then compare your setups in this table.</p>
+    <div class="scroll" id="t-measures" hidden><table><thead><tr><th>Setup<th>Decode, one request<th>Decode, several<th>Prefill<th>Agent turn<th></tr></thead><tbody id="t-rows"></tbody></table></div>
+    <p class="hint" id="t-measures-hint" hidden>Decode (generating the answer) and prefill (processing the prompt) are in tokens a second. Agent turn: time to first token when a tool result comes back.</p>
+  </div>
+
+  <div class="launch"><div class="panel">
+    <div class="cmdbox"><div class="meta" id="l-meta" role="status"></div><code id="l-cmd"></code></div>
+    <button class="ghost" id="l-copy" type="button">Copy command</button>
+    <button class="go" id="l-go" type="button">Start server</button>
+  </div></div>
+  </div>
+</section>
+
+<section id="p-monitor" hidden>
+  <div id="v-off" class="panel">
+    <h2 id="v-off-title">No server running</h2>
+    <p class="hint" id="v-off-text">Start one from Tune, or watch one that something else started.</p>
+    <pre class="log" id="v-off-log" hidden></pre>
+    <div class="fields">
+      <label>Port to watch<input type="number" id="w-port" value="1919" min="1" max="65535"></label>
+      <button class="ghost" id="w-go" type="button">Watch this port</button>
+    </div>
+  </div>
+  <div id="v-load" class="panel" hidden>
+    <h1 class="served" id="v-load-title"></h1>
+    <p class="hint" id="v-load-what"></p>
+    <div class="progress"><i id="v-load-bar"></i></div>
+    <p class="num" id="v-load-text"></p>
+    <p class="hint">Stop is available once the model is loaded: a server killed while it loads can hold VRAM until a reboot.</p>
+    <pre class="log" id="v-load-log" hidden></pre>
+  </div>
+  <div id="v-on" hidden>
+    <div class="panel"><h1 class="served" id="v-model"></h1><p class="hint" id="v-what"></p>
+    <div class="live num">
+      <div class="big"><b id="v-total">0</b><small>tok/s</small><span id="v-total-sub"></span></div>
+      <div class="fig"><b id="v-each"></b><span>per request</span></div>
+      <div class="fig"><b id="v-ttft"></b><span>time to first token, median</span></div>
+      <div class="fig"><b id="v-done"></b><span>requests completed</span></div>
+      <div class="end"><button class="ghost" id="v-measure" type="button">Measure</button> <button class="ghost" id="v-stop" type="button">Stop server</button></div>
+    </div><p class="hint" id="v-note" role="status"></p></div>
+    <div class="panel gap">
+      <h2>Speed, last 5 minutes</h2>
+      <div class="curves" id="v-curves">
+        <div><p class="curve-head"><b>Decode</b><span>generating the answers, all requests together, in tokens a second</span></p><div class="curve" id="v-write" role="img"></div></div>
+        <div><p class="curve-head"><b>Prefill</b><span id="v-read-hint">processing the prompts, cached part left out, in tokens a second</span></p><div class="curve" id="v-read" role="img"></div></div>
+      </div>
+    </div>
+    <div class="grid lower">
+      <div class="panel"><h2>Requests</h2><div class="scroll"><table>
+        <thead><tr><th>Started<th>Prompt<th>Processed<th>First token<th>Generated<th>Decode<th>At once</tr></thead><tbody id="v-rows"></tbody></table></div>
+        <p class="hint" id="v-rows-hint"></p></div>
+      <div class="panel"><h2>Memory and cards</h2><div id="v-meters"></div>
+        <h2 style="margin-top:26px">Connect a tool</h2>
+        <div class="copyrow"><span>Base URL</span><code id="v-url"></code><button class="icon-btn" data-copy="v-url" type="button">Copy</button></div>
+        <div class="copyrow" id="v-net"><span>Network</span><code id="v-lan"></code><button class="icon-btn" data-copy="v-lan" type="button">Copy</button></div>
+        <div class="copyrow"><span>Model</span><code id="v-id"></code><button class="icon-btn" data-copy="v-id" type="button">Copy</button></div>
+        <p class="gap"><button class="link" id="v-other" type="button">Watch another port</button></p></div>
+    </div>
+  </div>
+</section>
+</main>
+<div class="tip" id="tip" hidden></div>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const h = (tag, at = {}, ...kids) => {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(at)) if (k !== 'style' && k in e) e[k] = v; else e.setAttribute(k, v);
+  e.append(...kids.flat().filter(x => x != null)); return e;
+};
+const n0 = x => Math.round(x).toLocaleString('en-US');
+const g0 = x => String(Math.round(x));
+const put = (id, t) => { const e = $(id); if (e.textContent !== t) e.textContent = t; };
+async function api(path, body) {
+  let r, doc;
+  try { r = await fetch('/api/' + path, body ? {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)} : {}); doc = await r.json(); }
+  catch { throw new Error('This page lost its program: start rdna3/ui.py again.'); }
+  if (!r.ok) throw new Error(doc.error || 'Error ' + r.status);
+  return doc;
+}
+
+/* ---- the choices. What a model can do comes from its file, the memory from serve.sh, both through ui.py ---- */
+const CTX = [32768, 65536, 131072, 262144, 500000, 1000000];
+const IN_VRAM = 262144; // serve.sh's KV_IN_VRAM
+const MOST = 256; // requests at once, as the engine's own default
+const states = n => Math.max(5 * n, 3 * n + 4); // what the requests at once keep in RAM: serve.sh's slots()
+const short = c => c >= 1e6 ? '1M' : Math.floor(c / 1000) + 'k';
+let SET = null, S = null, L = null;
+const model = k => SET.models.find(m => m.path === k);
+const title = m => m.family + ' ' + m.quant;
+
+/* the choices -> serve.sh's arguments and the memory they take. Nothing here depends on what was tried with a model: the
+   figures are serve.sh's (--ram-plan, --settings), and the only verdict is whether they fit this machine */
+function plan(over = {}) {
+  const s = {...S, ...over}, m = model(s.model), lim = SET.limits;
+  const cards = SET.cards.filter(c => s.cards.includes(c.hip)), g = cards.length, small = Math.min(...cards.map(c => c.gib));
+  const p = SET.settings[m.like][cards.map(c => c.hip).join(',')];
+  // up to IN_VRAM tokens in all, the context stays on the cards; more goes to RAM. One request has the whole pool; the
+  // server takes four at once as soon as it is asked for two, and always on two cards: they share the room
+  const all = s.agents * s.ctx, pool = all > IN_VRAM ? s.agents > 1 ? s.agents * (s.ctx + 356) : s.ctx : 0, run = s.agents > 1 || g > 1 ? Math.max(4, s.agents) : 1, args = [];
+  if (s.agents > 1) args.push('--agents', String(s.agents));
+  if (s.ctx !== p.ctx) args.push('--ctx', String(s.ctx));
+  const r = m.ram[g] || {pool: [0, 0], tier: [0, 0], low: [0, 0], card: 0}, image = s.vision && m.vision ? m.vision : 0;
+  // the most the server may take: the user's limit, else what leaves the system its share. The RAM cache of paused
+  // conversations is left out (--low-ram) when only that makes the setup fit
+  const cap = s.max || lim.total - lim.keep_min, inCap = x => x + image + lim.growth <= cap + .001;
+  const more = (states(run) - states(g > 1 ? 4 : 1)) * (m.state || 0);
+  const cache = !pool && p.tier, low = !!cache && !inCap(r.tier[0] + r.tier[1] + more);
+  const [base0, x] = pool ? r.pool : cache && !low ? r.tier : r.low, fixed = base0 + image + (low ? 0 : more), kv = pool ? pool * x : 0, tier = pool ? 0 : x;
+  const locked = fixed + tier + kv, left = lim.total - locked - lim.growth;
+  const mem = !inCap(locked - image) ? 'over' : s.max || left + .001 >= lim.keep ? 'ok' : 'tight'; // a limit the user chose is theirs to judge
+  // each card holds its part of the layers every token uses (and 1 GiB of the engine's, 3 with EXL3), the context, then as
+  // many experts as fit under the profile's share of the VRAM: the real starts it was checked on keep within 7 points of
+  // it. All the cards keep the same experts. The engine refuses to start with less than two layers' worth
+  const exl3 = /^exl3/.test(m.kind), parts = g === 1 ? [1] : exl3 ? [.6, .4] : [p.split, 1 - p.split], spare = (1 - p.ratio) * small;
+  // a request takes its state there and, with MTP, those a rejected draft goes back to; without the RAM cache, all of them
+  const held = (2.5 * (run - (g > 1 ? 4 : 1)) + (low ? states(run) : 0)) * (m.state || 0) / g;
+  const card = held + (pool ? pool * r.card : all * r.pool[1] / g), layers = m.dense ? m.dense / g + (exl3 ? 3 : 1) : 0, rooms = cards.map(c => c.gib - spare - layers - card), least = 2 / (m.layers || 1);
+  const kept = m.dense ? Math.max(0, Math.min(1, ...rooms.map((x, i) => x / (m.experts * parts[i])))) : 0;
+  const on = cards.map((c, i) => { const model = layers + kept * m.experts * parts[i]; return {name: c.name, gib: c.gib, model, context: !pool && kept === 1 ? c.gib - spare - model : card}; }); // in VRAM, the context takes what is left
+  const vram = card >= small || (m.dense && kept < least) ? 'over' : m.dense && rooms.some((x, i) => x < least * m.experts * parts[i] + 1) ? 'tight' : 'ok';
+  return {...s, m, g, list: cards, small, p, pool, run, args, low, tier, tierArg: low ? 'low' : cache ? (g === 2 ? 262144 : 131072) : 0,
+    fixed, kv, locked, ram: lim.total, left, mem, card, vram, kept, on, spare, fit: [mem, vram].includes('over') ? 'over' : [mem, vram].includes('tight') ? 'tight' : 'ok', cap};
+}
+
+/* ---- tune ---- */
+const OPTS = [ // key, label, what it does, plan -> why it does nothing here: what the file holds and what the engine serves of it.
+// Only options that hold for any model: one tuned for a single model stays in serve.sh's settings or options (--hybrid)
+  ['vision', 'Vision', 'Accepts images as well as text. Takes 1 to 2 GiB more RAM.', p => p.m.vision === 0 && 'Not available with this model'],
+  ['mtp', 'Speculative decoding (MTP)', 'Drafts several tokens ahead, then checks them: generation is usually faster. Turn it off to compare.', p => p.m.draft === false ? 'This file has no MTP head' : !p.p.mtp && 'Not available with this card'],
+];
+const uses = (k, p) => S[k] && !OPTS.find(o => o[0] === k)[3](p);
+function radio(box, key, items) {
+  box.replaceChildren(...items.map(([v, label]) => h('label', {className: 'pick'},
+    h('input', {type: 'radio', name: key, value: v, onchange: () => { S[key] = v; tune(); }}), h('span', {}, label, h('small')))));
+}
+function buildTune() {
+  const twice = new Set(SET.models.map(title).filter((t, i, a) => a.indexOf(t) !== i)), own = m => twice.has(title(m)) && m.folder.replace(/\W/g, '') !== title(m).replace(/\W/g, '');
+  $('t-models').replaceChildren(...SET.models.map(m => h('label', {className: 'model', title: m.show},
+    h('input', {type: 'radio', name: 'model', value: m.path, onchange: () => { S.model = m.path; tune(); }}),
+    h('span', {className: 'name'}, h('b', {}, own(m) ? m.folder : m.family), h('span', {className: 'sub'}, own(m) ? 'same settings as ' + title(m) : m.quant + (m.estimated ? ', RAM estimated' : ''))),
+    h('span', {className: 'side num'}))));
+  $('t-cards').replaceChildren(...SET.cards.map(c => h('label', {className: 'card', style: 'flex:' + Math.round(c.gib)},
+    h('input', {type: 'checkbox', checked: S.cards.includes(c.hip), onchange: e => {
+      const next = SET.cards.map(x => x.hip).filter(x => x === c.hip ? e.target.checked : S.cards.includes(x));
+      if (!next.length || next.length > 2) { e.target.checked = !e.target.checked; return; }
+      S.cards = next; tune();
+    }}), h('b', {}, c.name), h('div', {}, g0(c.gib) + ' GiB of VRAM'))));
+  radio($('t-ctx'), 'ctx', CTX.map(c => [c, short(c)]));
+  $('t-opts').replaceChildren(...OPTS.map(([k, label, text]) => h('div', {className: 'opt', id: 'ob-' + k},
+    h('input', {type: 'checkbox', className: 'sw', id: 'o-' + k, onchange: e => { S[k] = e.target.checked; tune(); }}),
+    h('label', {htmlFor: 'o-' + k}, label, h('span', {className: 'when', id: 'ow-' + k})), h('p', {className: 'hint'}, text))));
+  $('t-no').hidden = !SET.others.length;
+  $('t-no').firstChild.textContent = SET.others.length + (SET.others.length > 1 ? ' others' : ' other') + ' in your folders, not ready to start';
+  $('t-no').lastChild.replaceChildren(...SET.others.map(o => h('li', {title: o.path}, h('b', {}, o.name), o.why)));
+  $('a-dirs').replaceChildren(...SET.dirs.map((d, i) => h('li', {}, h('b', {}, d), i ? h('button', {className: 'link', type: 'button', onclick: () => act(null, async () => { await api('dir/drop', {dir: d}); await reload(); })}, 'Stop looking here') : 'always')));
+}
+function picks(box, key) {
+  for (const lab of box.children) {
+    const i = lab.firstChild, v = +i.value, p = plan({[key]: v}); i.checked = S[key] === v; lab.className = 'pick ' + p.fit;
+    i.nextSibling.lastChild.textContent = {ok: 'fits', tight: 'tight', over: 'too big'}[p.fit];
+  }
+}
+const quote = a => /^[\w./:=,@%+~-]+$/.test(a) ? a : "'" + a.replaceAll("'", "'\\''") + "'";
+function command(p) {
+  const argv = ['--model', p.m.path], port = $('s-port').value || '1919', temp = $('s-temp').value;
+  // serve.sh takes the two largest cards, or the only one of 16 GB: said when others are meant
+  const auto = SET.cards.slice(0, 2).filter(c => c.gib >= 15.5);
+  if (p.list.length !== auto.length || p.list.some((c, i) => c !== auto[i])) argv.push('--gpus', p.list.map(c => c.hip).join(','));
+  argv.push(...p.args);
+  if (uses('vision', p)) argv.push('--vision');
+  if (!S.mtp) argv.push('--no-mtp');
+  if (p.low) argv.push('--low-ram');
+  if (S.max) argv.push('--max-ram', String(S.max));
+  if (+port !== 1919) argv.push('--port', port);
+  if ($('s-lan').checked) argv.push('--host', '0.0.0.0');
+  if (temp !== '' && +temp !== 0.6) argv.push('--', '--default-temperature', String(+temp));
+  return argv;
+}
+const describe = p => (p.m.folder && SET.models.filter(m => title(m) === title(p.m)).length > 1 ? p.m.folder : title(p.m)) + ', ' + (p.agents > 1 ? p.agents + ' x ' : '') + short(p.ctx) + ' on ' + p.list.map(c => c.name.replace(/^RX /, '')).join(' + ');
+function tune() {
+  if (!SET || !S) return;
+  const p = plan(), many = p.agents > 1, lim = SET.limits, G = lim.growth;
+  $('t-title').replaceChildren((many ? p.agents + ' concurrent requests' : 'One request') + ' of ' + n0(p.ctx) + ' tokens' + (many ? ' each' : ''),
+    h('small', {}, title(p.m) + ' on ' + p.list.map(c => c.name).join(' + ')));
+  put('t-locked', (p.m.estimated ? '~' : '') + g0(p.locked) + ' GiB'); put('t-of', 'of RAM, out of ' + g0(p.ram));
+  const used = p.on.reduce((a, c) => a + c.model + c.context, 0);
+  $('t-vram').hidden = $('t-cards-use').hidden = $('t-vram-hint').hidden = !p.m.dense;
+  put('t-vlocked', '~' + g0(used) + ' GiB'); put('t-vof', 'of VRAM, out of ' + g0(p.on.reduce((a, c) => a + c.gib, 0)));
+  $('t-cards-use').replaceChildren(...p.on.map(c => { const full = Math.max(c.gib, c.model + c.context), part = (cls, x, t) => h('div', {className: 'seg ' + cls, style: 'width:calc(' + (100 * x / full).toFixed(2) + '% - 2px)'}, x / full > .2 ? t + ' ' + g0(x) + ' GiB' : '');
+    return h('div', {style: 'flex:' + Math.round(c.gib)}, h('div', {className: 'row'}, h('b', {}, c.name), h('span', {}, '~' + g0(c.model + c.context) + ' of ' + g0(c.gib) + ' GiB of VRAM')),
+      h('div', {className: 'bar', role: 'img', 'aria-label': c.name + ': model ' + g0(c.model) + ' GiB, context ' + g0(c.context) + ' GiB'}, h('div', {className: 'room', style: 'width:100%'}), part('fixed', c.model, 'Model'), part('conv' + (p.vram === 'over' ? ' no' : ''), c.context, 'Context'))); }));
+  put('t-vram-hint', (p.kept === 1 ? 'The whole model fits on the ' + (p.g > 1 ? 'cards' : 'card') + '.' : 'About ' + g0(100 * p.kept) + ' % of the model\'s experts stay on the ' + (p.g > 1 ? 'cards' : 'card') + ', the most used ones; the others are read from RAM when needed.')
+    + ' The rest of the VRAM is left to the work in progress and your screen.');
+
+  // the bar, to scale; when the plan is larger than the machine the scale grows, and the machine's end is marked
+  const scale = Math.max(p.ram, p.locked + G), w = x => 'width:' + (100 * x / scale).toFixed(3) + '%';
+  const w2 = x => 'width:calc(' + (100 * x / scale).toFixed(3) + '% - 2px)', one = p.pool ? p.kv / p.agents : 0;
+  const limit = p.cap;
+  const seg = (cls, x, min, ...t) => h('div', {className: 'seg ' + cls, style: w2(x)}, ...(x / scale > min ? t : []));
+  $('t-bar').replaceChildren(h('div', {className: 'room', style: w(Math.min(p.ram, scale))}),
+    seg('fixed', p.fixed, .07, h('b', {}, 'Model'), g0(p.fixed) + ' GiB'),
+    ...(p.tier ? [seg('cache', p.tier, .07, h('b', {}, 'Cache'), g0(p.tier) + ' GiB')] : []),
+    ...(p.pool && p.agents > 12 ? [seg('conv' + (p.mem === 'over' ? ' no' : ''), p.kv, .06, h('b', {}, p.agents + ' requests'))] : []),
+    ...Array.from({length: p.pool && p.agents <= 12 ? p.agents : 0}, (_, a) => seg('conv' + (p.fixed + (a + 1) * one + G > limit + .001 ? ' no' : ''), one, .02, h('b', {}, String(a + 1)))),
+    seg('grow', G, 1));
+  $('t-bar').setAttribute('aria-label', 'RAM: model ' + g0(p.fixed) + ' GiB, context ' + g0(p.kv) + ' GiB, ' + g0(Math.max(0, p.left)) + ' GiB left of ' + g0(p.ram));
+  const mark = (x, t, c = '') => h('div', {className: 'mark ' + c, style: 'left:' + 100 * x / scale + '%'}, h('span', {}, t));
+  $('t-marks').replaceChildren(mark(limit, (S.max ? 'your limit, ' : 'limit, ') + g0(limit) + ' GiB', S.max ? 'mine' : ''), ...(scale > p.ram + 1 ? [mark(p.ram, (p.ram - limit) / scale > .16 ? 'end of your RAM' : '', 'end')] : []));
+  const step = scale > 170 ? 64 : scale > 80 ? 32 : 16, ticks = []; for (let t = 0; t < scale - step / 3; t += step) ticks.push(t);
+  $('t-axis').replaceChildren(...[...ticks, scale].map((t, i) => h('span', {style: 'left:' + 100 * t / scale + '%'}, g0(t) + (i ? '' : ' GiB'))));
+  const key = (bg, a, b) => h('li', {}, h('i', {style: 'background:' + bg}), a + ' ', h('b', {}, b));
+  $('t-legend').replaceChildren(key('var(--fixed)', 'Model and engine', g0(p.fixed) + ' GiB'),
+    ...(p.tier ? [key('var(--cache)', 'Cache for paused conversations', g0(p.tier) + ' GiB')] : []),
+    p.pool ? key('var(--accent)', many ? 'Context, each request' : 'Context', one.toFixed(1) + ' GiB') : h('li', {}, 'Context: in VRAM'),
+    key('repeating-linear-gradient(135deg,var(--ink2) 0 1.5px,transparent 1.5px 5px)', 'Growth in use', G + ' GiB'),
+    ...(p.left > 0 ? [key('var(--track)', 'Left for your system', g0(p.left) + ' GiB')] : []));
+  $('t-max').style.width = 100 * lim.low_cap / scale + '%'; $('t-max').max = lim.low_cap; $('t-max').value = Math.round(limit);
+  const rest = p.ram - limit; put('t-max-out', g0(limit) + ' GiB'); $('t-max-off').hidden = !S.max; $('t-max-all').hidden = limit >= lim.low_cap;
+  put('t-max-hint', rest < lim.keep_min - .5 ? g0(rest) + ' GiB left to the system: for a machine that only runs the server.' : g0(rest) + ' GiB always left to your system and programs.');
+
+  // the verdict, with the nearest settings that fit
+  const best = (key, list) => { const f = list.filter(v => v < S[key]); return f.findLast(v => plan({[key]: v}).fit === 'ok') ?? (p.fit === 'over' ? f.findLast(v => plan({[key]: v}).fit === 'tight') : undefined); };
+  const fix = (t, ch) => h('button', {className: 'fix', type: 'button', onclick: () => { Object.assign(S, ch); tune(); }}, t), fixes = [];
+  if (p.fit !== 'ok') {
+    const a = best('agents', Array.from({length: S.agents - 1}, (_, i) => i + 1)), c = best('ctx', CTX);
+    if (a) fixes.push(fix(a === 1 ? 'Use 1 request' : 'Use ' + a + ' requests', {agents: a}));
+    if (c) fixes.push(fix('Use ' + short(c) + ' of context', {ctx: c}));
+    const other = SET.models.find(m => plan({model: m.path}).fit === 'ok');
+    if (p.fit === 'over' && !fixes.length && other) fixes.push(fix('Use ' + title(other), {model: other.path}));
+    const need = Math.ceil(p.locked + G);
+    if (p.mem === 'over' && S.max && plan({max: 0}).fit !== 'over') fixes.push(fix('Raise the limit to ' + need + ' GiB', {max: need}));
+    else if (p.mem === 'over' && need <= lim.low_cap) fixes.push(fix('Use all the RAM', {max: lim.low_cap}));
+  }
+  $('t-verdict').replaceChildren(h('span', {className: 'tag ' + p.fit}, {ok: '✓ Fits', tight: '! Tight', over: '✕ Does not fit'}[p.fit]),
+    h('span', {}, p.mem === 'over' ? 'It needs ' + g0(p.locked + G) + ' GiB in use, more than the ' + g0(limit) + ' GiB it may take.'
+      : p.vram !== 'ok' ? 'The context takes ' + g0(p.card) + ' GiB of VRAM' + (p.g > 1 ? ' on each card' : '') + (p.vram === 'over' ? ': not enough is left for the model.' : ': so little is left for the model that the start may fail.')
+      : (p.mem === 'ok' ? 'That leaves ' + g0(p.left) + ' GiB of RAM to your system and programs.' : 'Works with little else running: ' + g0(p.left) + ' GiB left.')
+        + (p.low ? ' To save RAM, a paused conversation is not kept: it is read again when it comes back.' : '') + (S.max || p.low ? ' The model loads one file at a time: the start is slower.' : '')), ...fixes,
+    ...(p.m.estimated ? [h('span', {className: 'hint', style: 'flex-basis:100%;margin:0'}, 'RAM estimated from the size of its experts. The real figure replaces it after the first start.')] : []));
+
+  const dl = L && L.download && !L.download.done ? L.download : null;
+  SET.models.forEach((m, i) => {
+    const row = $('t-models').children[i], side = row.lastChild; row.firstChild.checked = m.path === S.model;
+    const small = [1, 2].map(g => m.ram[g] && m.ram[g].low[0]).filter(Boolean), big = small.length && Math.min(...small) + G > lim.low_cap;
+    const state = !m.get ? 'disk' : dl && dl.path === m.path ? 'dl' + g0(100 * dl.share) : dl ? 'wait' : 'get';
+    if (side.dataset.state === state + big) return; side.dataset.state = state + big;
+    side.replaceChildren(...[state === 'disk' ? m.gb + ' GB on disk' : state === 'get' ? h('button', {className: 'dl', type: 'button', onclick: e => { e.preventDefault(); act(e.target, () => api('download', {path: m.path}), $('t-dl-err')); }}, 'Download ' + m.gb + ' GB')
+      : state === 'wait' ? m.gb + ' GB' : h('span', {}, 'Downloading, ' + g0(100 * dl.share) + ' % ', h('button', {className: 'link', type: 'button', onclick: e => { e.preventDefault(); act(e.target, () => api('download/cancel', {}), $('t-dl-err')); }}, 'Cancel')),
+      big ? h('em', {}, 'too big for your RAM') : null].filter(Boolean));
+  });
+  picks($('t-ctx'), 'ctx');
+  const fits = Array.from({length: MOST}, (_, i) => plan({agents: i + 1}).fit), ok = fits.lastIndexOf('ok') + 1, most = Math.max(ok, fits.lastIndexOf('tight') + 1);
+  $('t-agents').value = p.agents; if (!typing) $('t-agents-n').value = p.agents;
+  const at = n => n >= 32 ? '100%' : n ? (100 * (n - 1) / 31 + 1.5).toFixed(1) + '%' : '0%'; $('t-reach').style.setProperty('--ok', at(ok)); $('t-reach').style.setProperty('--most', at(most));
+  put('t-agents-hint', 'How many requests the server answers at the same time: one for each chat or agent at work. Any more share this context or wait their turn. '
+    + (most ? 'With this context, up to ' + most + ' fit' + (most === 1 ? 's' : '') + (ok < most ? ok ? ', tight above ' + ok : ', tight' : '') + '.' : 'None fits with this context.'));
+  put('t-ctx-hint', 'How long each one can be, prompt and answer. ' + (p.pool ? 'This much is kept in RAM, which leaves the VRAM to the model.' : 'This much is kept in VRAM.')
+    + (p.m.reads && p.ctx > p.m.reads ? ' The model declares ' + n0(p.m.reads) + ' tokens: the server extends it past that.' : ''));
+  for (const [k, , , here] of OPTS) { const off = here(p); $('o-' + k).checked = !!S[k]; $('ob-' + k).classList.toggle('off', !!off); put('ow-' + k, off || ''); }
+
+  const argv = command(p), shown = argv.map(a => a === p.m.path ? p.m.show : a), lan = $('s-lan').checked, port = +($('s-port').value || 1919);
+  put('l-cmd', ['rdna3/serve.sh', ...shown].map(quote).join(' '));
+  put('s-url', 'http://' + (lan && L && L.lan || '127.0.0.1') + ':' + port + '/v1');
+  put('s-hint', !lan ? 'Only this computer can reach the server.' : L && L.lan ? 'Any device on your network can use the server at this address, with no password.' : 'This computer has no network address at the moment.');
+  const busy = L && (L.holder || ['starting', 'loading', 'ok'].includes(L.status));
+  const stop = !SET.image ? 'The engine image is missing: see Machine.' : p.fit === 'over' ? 'Not enough ' + (p.mem === 'over' ? 'RAM' : 'VRAM') + ' for this setup.' : p.m.get ? 'Download this model first.'
+    : busy ? (L.ours || !L.holder ? 'A server is already running: stop it first.' : 'Another program is using the cards (container ' + L.holder + '): stop it to start this server.') : port < 1024 || port > 65535 ? 'Pick a port between 1024 and 65535.' : '';
+  if (!tune.said) put('l-meta', stop || 'Start runs this command:');
+  $('l-meta').classList.toggle('err', !!tune.said);
+  $('l-go').disabled = !!stop;
+
+  const rows = SET.measures, now = JSON.stringify(argv);
+  $('t-none').hidden = rows.length; $('t-measures').hidden = $('t-measures-hint').hidden = !rows.length;
+  $('t-rows').replaceChildren(...rows.map(m => h('tr', {className: JSON.stringify(m.argv) === now ? 'now' : ''},
+    h('td', {className: 'wide', title: m.argv.join(' ')}, m.label), ...[m.write && g0(m.write), m.together && m.together.n + ' x ' + g0(m.together.each) + ' = ' + g0(m.together.total), m.read && n0(m.read), m.turn && m.turn.toFixed(2) + ' s'].map(c => h('td', {}, c || '–')),
+    h('td', {}, h('button', {className: 'link', type: 'button', onclick: e => act(e.target, async () => { await api('measure/drop', {argv: m.argv}); SET.measures = SET.measures.filter(x => x !== m); })}, 'Remove')))));
+  try { localStorage.setItem('setup', JSON.stringify(S)); } catch {}
+}
+// runs a request from a button; the error, if any, is written next to it
+async function act(b, fn, out) {
+  if (b) b.disabled = true; if (out) { out.textContent = ''; out.hidden = true; out.classList.remove('err'); }
+  try { await fn(); } catch (e) { if (out) { out.textContent = e.message; out.hidden = false; out.classList.add('err'); } else alert(e.message); }
+  if (b) b.disabled = false; await look(); tune();
+}
+async function reload(fresh) {
+  try { SET = await api('setup' + (fresh ? '?fresh' : '')); }
+  catch (e) { put('t-wait-title', 'This page cannot read the machine'); put('t-wait-text', e.message); return; }
+  if (!SET.cards.length || !SET.models.length) {
+    put('t-wait-title', 'No Radeon card found'); put('t-wait-text', 'The Machine page says what is missing.'); $('t-wait').hidden = false; $('t-all').hidden = true; return;
+  }
+  const hips = SET.cards.map(c => c.hip); let was = S;
+  if (!was) try { was = JSON.parse(localStorage.getItem('setup')); } catch {}
+  S = {agents: 1, ctx: hips.length > 1 ? 262144 : 131072, vision: false, mtp: true, max: 0, ...was};
+  if (S.max > SET.limits.low_cap) S.max = 0;
+  S.cards = (S.cards || []).filter(c => hips.includes(c)); if (!S.cards.length) S.cards = hips.slice(0, 2);
+  if (!model(S.model)) S.model = (SET.models.find(m => !m.get) || SET.models[0]).path;
+  $('t-wait').hidden = true; $('t-all').hidden = false; buildTune(); tune();
+}
+
+/* ---- machine ---- */
+async function machine(fresh) {
+  $('m-again').disabled = true; if (fresh) put('m-sub', 'Checking again.');
+  let doc; try { doc = await api('check' + (fresh ? '?fresh' : '')); } catch (e) { put('m-lead', 'The check did not run'); put('m-sub', e.message); $('m-again').disabled = false; return; }
+  const all = doc.flatMap(c => c.rows), bad = all.filter(c => c.s === 'fail').length, warn = all.filter(c => c.s === 'warn').length;
+  $('m-count').hidden = !(bad + warn); put('m-count', String(bad + warn));
+  put('m-lead', bad ? 'Not ready yet: ' + bad + (bad > 1 ? ' things are' : ' thing is') + ' missing' : 'Ready to serve');
+  put('m-sub', warn ? warn + (warn > 1 ? ' points' : ' point') + ' to look at.' : bad ? '' : 'Nothing to fix.');
+  $('m-groups').replaceChildren(...doc.map(({title: t, rows}) => h('div', {className: 'panel'}, h('h2', {}, t),
+    h('ul', {className: 'checks'}, rows.map(r => h('li', {className: 'check'},
+      h('span', {className: 's ' + r.s}, {ok: '✓ OK', warn: '! Look', fail: '✕ Fix'}[r.s]), h('span', {}, r.text),
+      ...r.more.map(cmd => h('div', {className: 'cmd'}, h('code', {}, cmd), h('button', {className: 'icon-btn', type: 'button', onclick: e => copy(cmd, e.target)}, 'Copy')))))))));
+  $('m-again').disabled = false;
+}
+
+/* ---- monitor ---- */
+const SPAN = 300, V = {port: null, lost: false, at: null};
+async function look() {
+  const was = L;
+  try { L = await api('live' + (V.port ? '?port=' + V.port : '')); V.lost = false; } catch { V.lost = true; }
+  if (was && L && was.download && !was.download.done && L.download && L.download.done) {
+    $('t-dl-err').textContent = L.download.error || ''; $('t-dl-err').hidden = !L.download.error; await reload();
+  }
+  if (was && L && was.measuring && !was.measuring.error && !L.measuring) await reload();
+  if (was && L && was.status !== 'ok' && L.status === 'ok' && L.ours) reload();
+  draw();
+  if (was && L && (was.status !== L.status || was.holder !== L.holder || L.download)) tune();
+}
+function shape() { // requests as intervals in seconds; the engine dates them to the second, those in flight exactly
+  const done = (L.requests || []).filter(r => /completions|messages|responses|generate/.test(r.path)).map(r => {
+    const end = Date.parse(r.ts) / 1000 + .5, start = end - r.duration_ms / 1000;
+    return {start, end, first: r.ttft_ms == null ? null : start + r.ttft_ms / 1000, prompt: r.prompt_tokens, cached: r.cached_tokens, wrote: r.completion_tokens, error: r.error};
+  });
+  const live = (L.stats.requests.running || []).map(r => { const start = L.now - r.age_ms / 1000; return {start, end: null, first: r.ttft_ms == null ? null : start + r.ttft_ms / 1000, prompt: r.prompt_tokens, cached: r.cached_tokens, wrote: r.completion_tokens}; });
+  const all = [...done, ...live].sort((a, b) => a.start - b.start);
+  for (const r of all) {
+    const near = all.filter(o => o !== r && o.start < (r.end ?? L.now) && (o.end ?? L.now) > r.start); let most = 0;
+    for (let k = .5; k < 8; k++) { const t = r.start + ((r.end ?? L.now) - r.start) * k / 8; most = Math.max(most, near.filter(o => o.start + .5 <= t && (o.end ?? Infinity) - .5 >= t).length); }
+    r.once = most + 1;
+  }
+  return {done: done.reverse(), live, all};
+}
+// the model served and its settings, from the container's own command
+function served() {
+  const m = L.loaded; if (!m) return '';
+  const several = m.ctx ? Math.floor(m.pool / (m.ctx + 356)) : 0, size = m.ctx ? short(m.ctx) : '';
+  return [size && (several > 1 ? several + ' concurrent requests of ' + size + ' tokens' : size + ' tokens' + (m.running > 1 ? ', shared by up to ' + m.running + ' requests' : ', one request at a time')),
+    m.gpus > 1 ? m.gpus + ' cards' : 'one card', m.images ? 'vision' : 'text only', m.mtp && 'MTP', m.cpu && 'CPU hybrid', m.show].filter(Boolean).join('  ·  ');
+}
+// one value a second over SPAN, oldest first. Writing: the tokens counted between two looks (null: nobody was looking).
+// Reading: each chunk's tokens over the time it took, 0 between two reads
+function speeds(q) {
+  const from = Math.floor(L.now) - SPAN, bins = () => Array.from({length: SPAN + 1}, () => [0, 0]);
+  const add = (b, a, z, n) => { for (let i = Math.max(0, Math.floor(a - from)); i <= Math.min(SPAN, Math.floor(z - from)); i++) { const s = Math.min(z, from + i + 1) - Math.max(a, from + i); if (s > 0) { b[i][0] += n * s / (z - a); b[i][1] += s; } } };
+  const w = bins(), r = bins(), c = L.wrote || [], reads = L.reads && [];
+  for (const [t, n] of L.reads || []) if (reads.length && t - reads.at(-1)[0] < .05) reads.push([t, n + reads.pop()[1]]); else reads.push([t, n]); // logged together, read together
+  for (let i = 1; i < c.length; i++) add(w, c[i - 1][0], c[i][0], c[i][1] - c[i - 1][1]);
+  // the engine dates its requests to the second but times them to the millisecond: a read ends with the logged chunk nearest
+  // to its first token, and started that request's wait earlier
+  const near = t => (reads || []).reduce((a, b) => Math.abs(b[0] - t) < Math.abs(a - t) ? b[0] : a, -1e9);
+  const spans = q.all.map(o => { const e = o.first == null ? (o.end ?? Infinity) : near(o.first), f = Math.abs(e - o.first) < 1.5 ? e : o.first; return o.first == null ? [o.start, e] : [f - (o.first - o.start), f]; });
+  let last = -1e9, open = false;
+  for (const [t, n] of reads || []) {
+    const mine = spans.filter(([a, z]) => a < t && t <= z + .05).map(x => x[0]), start = mine.length ? Math.max(last, Math.min(...mine)) : open ? last : null;
+    if (start != null && t > start) add(r, start, t, n);
+    last = t; open = !spans.some(x => Math.abs(x[1] - t) < .05); // open: the prompt goes on with the next chunk
+  }
+  const born = SPAN - (L.stats.uptime_s ?? SPAN); // before the server was ready there is nothing to draw
+  return {from, write: w.map(([n, s]) => s ? n / s : null), read: reads ? r.map(([n, s], i) => i < born ? null : s ? n / s : 0) : null};
+}
+const svg = (tag, at, ...kids) => { const e = document.createElementNS('http://www.w3.org/2000/svg', tag); for (const k in at) e.setAttribute(k, at[k]); e.append(...kids); return e; };
+function curve(box, data, name) {
+  const W = box.clientWidth, H = 156, left = 46, bottom = 22, top = 8; if (!W) return;
+  const max = Math.max(10, ...data.filter(v => v != null)), raw = max / 3, ten = 10 ** Math.floor(Math.log10(raw)), step = [1, 2, 5, 10].map(k => k * ten).find(s => s >= raw), high = Math.ceil(max / step) * step;
+  const x = i => left + (W - left - 6) * i / SPAN, y = v => H - bottom - (H - bottom - top) * v / high, parts = [];
+  data.forEach((v, i) => { if (v == null) return; if (i && data[i - 1] != null) parts.at(-1).push(i); else parts.push([i]); });
+  const line = p => p.map((i, k) => (k ? 'L' : 'M') + x(i).toFixed(1) + ' ' + y(data[i]).toFixed(1)).join(''), kids = [];
+  for (let v = 0; v <= high + step / 2; v += step) kids.push(svg('line', {class: 'g', x1: left, x2: W - 6, y1: y(v), y2: y(v)}), svg('text', {x: left - 8, y: y(v) + 4, 'text-anchor': 'end'}, n0(v)));
+  for (let m = SPAN / 60; m >= 0; m--) if (W > 520 || m % 2 || !m) kids.push(svg('text', {x: x(SPAN - 60 * m), y: H - 4, 'text-anchor': m === SPAN / 60 ? 'start' : m ? 'middle' : 'end'}, m ? m + ' min' + (m === SPAN / 60 ? ' ago' : '') : 'now'));
+  for (const p of parts) kids.push(svg('path', {class: 'a', d: line(p) + 'L' + x(p.at(-1)).toFixed(1) + ' ' + y(0) + 'L' + x(p[0]).toFixed(1) + ' ' + y(0) + 'Z'}), svg('path', {class: 'l', d: line(p)}));
+  if (V.at != null) { kids.push(svg('line', {class: 'x', x1: x(V.at), x2: x(V.at), y1: top, y2: H - bottom})); if (data[V.at] != null) kids.push(svg('circle', {cx: x(V.at), cy: y(data[V.at]), r: 4.5})); }
+  box.replaceChildren(svg('svg', {}, ...kids)); box.setAttribute('aria-label', name + ': ' + n0(data.findLast(v => v != null) || 0) + ' tokens a second now, ' + n0(max) + ' at most in the last 5 minutes');
+}
+function curves() {
+  const s = V.speeds; if (!s) return;
+  curve($('v-write'), s.write, 'Decode'); if (s.read) curve($('v-read'), s.read, 'Prefill'); else $('v-read').replaceChildren();
+  $('v-read').hidden = !s.read; put('v-read-hint', s.read ? 'processing the prompts, cached part left out, in tokens a second' : 'this server does not report it');
+}
+const PHASE = {starting: 'Starting the container'};
+function draw() {
+  if (!L) return;
+  const on = L.status === 'ok' && L.stats, loading = ['starting', 'loading'].includes(L.status), st = $('state');
+  st.className = 'state ' + (V.lost ? '' : loading ? 'loading' : on ? 'ready' : '');
+  const label = V.lost ? 'Page disconnected' : loading ? 'Loading' : on ? 'Ready on port ' + L.port : L.status === 'failed' ? 'Did not start' : L.status === 'error' ? 'Server error' : 'No server running';
+  if (st.lastChild.textContent !== label) st.lastChild.textContent = label;
+  $('v-off').hidden = on || loading; $('v-load').hidden = !loading; $('v-on').hidden = !on;
+  if (!on && !loading) {
+    const failed = ['failed', 'error'].includes(L.status);
+    put('v-off-title', failed ? (L.status === 'failed' ? 'The server did not start' : 'The server stopped working') : V.port ? 'Nothing answers on port ' + V.port : 'No server running');
+    put('v-off-text', failed ? (L.code === 137 ? 'It was killed, most often because it passed its RAM limit. Its last lines:' : (L.message || 'Its last lines:')) : L.holder ? 'Another program is using the cards (container ' + L.holder + '), without a port this page can read.' : 'Start one from Tune, or watch one that something else started.');
+    $('v-off-log').hidden = !(failed && L.log && L.log.length); put('v-off-log', (L.log || []).join('\n'));
+  }
+  if (loading) {
+    const pr = L.progress || {}, share = pr.total_bytes ? pr.done_bytes / pr.total_bytes : 0;
+    put('v-load-title', 'Loading ' + (L.loaded ? L.loaded.title : L.label || L.model || 'the model')); put('v-load-what', served()); $('v-load-bar').style.width = 100 * share + '%';
+    put('v-load-text', share ? 'Reading the model: ' + (pr.done_bytes / 2 ** 30).toFixed(0) + ' of ' + (pr.total_bytes / 2 ** 30).toFixed(0) + ' GiB' : PHASE[L.status] || 'Preparing the engine');
+    $('v-load-log').hidden = !(L.log && L.log.length); put('v-load-log', (L.log || []).join('\n'));
+  }
+  if (!on) return;
+  put('v-model', L.loaded ? L.loaded.title : L.model || 'Unknown model'); put('v-what', served());
+  const s = L.stats, q = shape(), known = !!s.requests.running, writing = known ? q.live.filter(r => r.first != null).length : s.requests.active, tps = s.throughput.decode_tps;
+  put('v-total', n0(tps));
+  put('v-total-sub', writing ? writing + (writing > 1 ? ' requests ' : ' request ') + (known ? 'generating' : 'running') : s.requests.active ? 'processing a prompt' : 'idle');
+  put('v-each', writing && tps ? n0(tps / writing) + ' tok/s' : '–');
+  const tt = q.done.slice(0, 50).filter(r => r.first != null).map(r => r.first - r.start).sort((a, b) => a - b);
+  put('v-ttft', tt.length ? tt[tt.length >> 1].toFixed(2) + ' s' : '–'); put('v-done', n0(s.requests.completed));
+  $('v-stop').hidden = $('v-measure').hidden = !L.ours; $('v-stop').disabled = L.stopping; $('v-stop').textContent = L.stopping ? 'Stopping' : 'Stop server';
+  const me = L.measuring; $('v-measure').disabled = !!(me && me.step) || L.stopping;
+  if (!V.said) { $('v-note').className = 'hint' + (me && me.error ? ' err' : ''); put('v-note', me ? (me.step ? 'Measuring: ' + me.step.toLowerCase() + '. Send nothing to the server meanwhile.' : me.error) : L.ours ? '' : 'Started outside this page' + (L.container ? ', container ' + L.container : '') + ': stop it where it was started.'); }
+
+  V.speeds = speeds(q); curves();
+  $('v-rows').replaceChildren(...q.done.slice(0, 10).map(r => h('tr', {title: r.error || ''}, [new Date(r.start * 1000).toLocaleTimeString('en-GB'), r.prompt == null ? '–' : n0(r.prompt), r.cached == null ? '–' : n0(r.prompt - r.cached),
+    r.first == null ? '–' : (r.first - r.start).toFixed(2) + ' s', r.error ? 'error' : r.wrote == null ? '–' : n0(r.wrote), r.first == null || !r.wrote || r.end - r.first < .05 ? '–' : n0(r.wrote / (r.end - r.first)) + ' tok/s', r.once].map(c => h('td', {}, String(c))))));
+  put('v-rows-hint', !q.done.length ? 'No request yet.' : 'Prompt, Processed and Generated are in tokens. Processed leaves out what was already cached' + (q.done.some(r => r.cached != null) ? '.' : '; this server\'s image is too old to say it.'));
+  const meter = (a, b, f) => h('div', {className: 'meter'}, h('div', {className: 'row'}, h('b', {}, a), h('span', {}, b)), h('div', {className: 't'}, h('i', {style: 'width:' + Math.min(100, 100 * f) + '%'})));
+  $('v-meters').replaceChildren(...L.cards.map(c => meter(c.name, [c.used.toFixed(1) + ' of ' + g0(c.total) + ' GiB', c.busy != null && c.busy + ' % busy', c.memory && 'memory ' + g0(c.memory) + ' °C', c.watts && g0(c.watts) + ' W'].filter(Boolean).join(', '), c.used / c.total)),
+    ...(L.locked != null && SET ? [meter('RAM locked', g0(L.locked) + ' of ' + g0(SET.limits.total) + ' GiB', L.locked / SET.limits.total)] : []));
+  put('v-url', 'http://127.0.0.1:' + L.port + '/v1'); put('v-id', L.model || '');
+  const net = L.loaded && (L.loaded.host === '0.0.0.0' ? L.lan : L.loaded.host !== '127.0.0.1' && L.loaded.host); $('v-net').hidden = !net; put('v-lan', net ? 'http://' + net + ':' + L.port + '/v1' : '');
+}
+// the time under the pointer, on both curves
+$('v-curves').onmousemove = e => {
+  const b = $('v-write').getBoundingClientRect(), s = V.speeds, t = $('tip'); if (!s) return;
+  V.at = Math.max(0, Math.min(SPAN, Math.round((e.clientX - b.left - 46) / (b.width - 52) * SPAN))); curves();
+  const v = a => a == null || a[V.at] == null ? '–' : n0(a[V.at]) + ' tok/s'; t.hidden = false;
+  t.textContent = new Date((s.from + V.at) * 1000).toLocaleTimeString('en-GB') + '\nDecode   ' + v(s.write) + '\nPrefill  ' + v(s.read);
+  t.style.left = Math.min(e.clientX + 14, innerWidth - t.offsetWidth - 10) + 'px'; t.style.top = Math.max(4, e.clientY - t.offsetHeight - 12) + 'px';
+};
+$('v-curves').onmouseleave = () => { V.at = null; $('tip').hidden = true; curves(); };
+addEventListener('resize', curves);
+async function note(fn) { // Stop and Measure: the answer under the figures for a while
+  try { await fn(); } catch (e) { V.said = true; $('v-note').className = 'hint err'; put('v-note', e.message); setTimeout(() => { V.said = false; }, 6000); }
+  look();
+}
+async function launch() {
+  const p = plan(), port = +($('s-port').value || 1919); $('l-go').disabled = true;
+  try {
+    await api('start', {argv: command(p), label: describe(p), agents: p.agents, ram: p.m.estimated ? {gpus: p.g, like: p.m.like, pool: p.pool, tier: p.tierArg, requests: p.run} : null});
+    V.port = null; await look(); location.hash = 'monitor';
+  } catch (e) { tune.said = true; put('l-meta', e.message); setTimeout(() => { tune.said = false; tune(); }, 6000); }
+  tune();
+}
+
+/* ---- page ---- */
+async function copy(text, b) {
+  const was = b.textContent;
+  try { await navigator.clipboard.writeText(text); b.textContent = 'Copied'; } catch { b.textContent = 'Copy failed'; }
+  setTimeout(() => { b.textContent = was; }, 1400);
+}
+function route() {
+  const pages = ['machine', 'tune', 'monitor'], at = pages.includes(location.hash.slice(1)) ? location.hash.slice(1) : 'tune';
+  for (const p of pages) $('p-' + p).hidden = p !== at;
+  document.querySelectorAll('nav a').forEach(a => a.hash === '#' + at ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current'));
+  scrollTo(0, 0);
+}
+function theme(t, keep) { document.documentElement.dataset.theme = t; $('theme').textContent = t === 'dark' ? 'Light theme' : 'Dark theme'; if (keep) try { localStorage.setItem('theme', t); } catch {} }
+let liked = new URLSearchParams(location.search).get('theme'); if (!liked) try { liked = localStorage.getItem('theme'); } catch {}
+theme(liked || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'));
+$('theme').onclick = () => theme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark', true);
+$('m-again').onclick = () => { machine(true); reload(true); };
+$('a-scan').onclick = e => act(e.target, async () => { const r = await api('dir', {dir: $('a-dir').value}); await reload(); $('a-dir-out').hidden = false; put('a-dir-out', r.good + (r.good === 1 ? ' model' : ' models') + ' can start, ' + r.bad + ' cannot. Nothing was moved or copied.'); }, $('a-dir-out'));
+$('a-check').onclick = e => act(e.target, async () => { const r = await api('hf', {id: $('a-hf').value}); await reload(); S.model = r.path; $('a-hf-out').hidden = false; put('a-hf-out', r.text + ' It is in the list above, ready to download.'); }, $('a-hf-out'));
+$('t-max').oninput = e => { const v = +e.target.value, l = SET.limits; S.max = v === Math.round(l.total - l.keep_min) ? 0 : Math.max(16, v); tune(); };
+$('t-max-off').onclick = () => { S.max = 0; tune(); }; $('t-max-all').onclick = () => { S.max = SET.limits.low_cap; tune(); };
+let typing = false;  // in the number field: what is typed is left as it is until the field is left
+const count = e => { const n = Math.round(+e.target.value); if (n >= 1) { S.agents = Math.min(MOST, n); tune(); } };
+$('t-agents').oninput = e => { typing = false; count(e); }; $('t-agents-n').oninput = e => { typing = true; count(e); }; $('t-agents-n').onblur = () => { typing = false; tune(); };
+$('l-go').onclick = launch; $('l-copy').onclick = e => copy($('l-cmd').textContent, e.target);
+$('w-go').onclick = () => { V.port = +$('w-port').value || null; look(); };
+$('v-other').onclick = () => { const p = prompt('Port to watch', String(L.port)); if (p) { V.port = +p || null; look(); } };
+$('v-stop').onclick = () => note(() => api('stop', {})); $('v-measure').onclick = () => note(() => api('measure', {}));
+for (const i of ['s-port', 's-temp', 's-lan']) $(i).oninput = tune;
+document.querySelectorAll('[data-copy]').forEach(b => { b.onclick = () => copy($(b.dataset.copy).textContent, b); });
+addEventListener('hashchange', route);
+route(); machine();
+(async () => { await look(); await reload(); for (;;) { await new Promise(r => setTimeout(r, document.hidden ? 5000 : 1000)); await look(); } })();
+</script>
+</body>
+</html>

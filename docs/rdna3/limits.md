@@ -8,11 +8,11 @@ GiB as Linux reports it, a desktop on):
 
 **what the server locks + ~3 GiB it grows by in use + ~30 GiB for everything else <= your RAM (`free -g`)**
 
-- With ~31 GiB left beside it after the start (NVFP4, three conversations of 262k in RAM), it served 751 requests with
+- With ~31 GiB left beside it after the start (NVFP4, three requests of 262k in RAM), it served 751 requests with
   16 GB still free.
 - With ~29 GiB left and 13-15 GiB of other programs beside the desktop, the host ran out of memory
   ([journey.md](journey.md#30-a-rank-killed-by-the-hosts-oom-killer-2026-10-17)); with ~25 GiB left (four
-  conversations, 100.3 GiB locked) and benchmark tools running beside it, too.
+  requests, 100.3 GiB locked) and benchmark tools running beside it, too.
 
 So between 25 and 30 GiB left, a setup only fits with little else running; below 25 it does not. A machine without a
 desktop needs less (untested). `rdna3/serve.sh --check` does this arithmetic for your machine (with `--model DIR`,
@@ -22,13 +22,13 @@ What the server locks after its start ([how these figures are taken](#how-the-ra
 
 | | NVFP4 | EXL3 3.05 bpw |
 |---|---:|---:|
-| two cards, the K/V in VRAM (`xtx-xt`) | 85 GiB | 63 GiB |
-| one card (`xtx`, `xt`) | 74 GiB | 53 GiB |
+| two cards, the K/V in VRAM | 85 GiB | 63 GiB |
+| one card | 74 GiB | 53 GiB |
 
-Qwen4-35B-A3B NVFP4 locks 32 GiB on `xtx-xt`, 26 GiB on one card and 47 GiB on `xtx-xt-4x262k` with four
-conversations ([every layout](qwen4-35b.md#contexts-and-conversations-at-once)). Mistral 5 Nano locks 54 GiB on two
-cards, 52 GiB on one and 63 GiB with four conversations of 262k ([its profiles](mistral5-nano.md#running-it)). The rest
-of this section is Qwen3.8-Flash-Next's ([its layouts](qwen3.8-flash-next.md#contexts-and-conversations-at-once)). What each option
+Qwen4-35B-A3B NVFP4 locks 32 GiB on two cards, 26 GiB on one and 47 GiB with four requests of 262k
+([every layout](qwen4-35b.md#contexts-and-concurrent-requests)). Mistral 5 Nano locks 54 GiB on two
+cards, 52 GiB on one and 63 GiB with four requests of 262k ([its layouts](mistral5-nano.md#running-it)). The rest
+of this section is Qwen3.8-Flash-Next's ([its layouts](qwen3.8-flash-next.md#contexts-and-concurrent-requests)). What each option
 adds or frees: [options.md](options.md#at-a-glance-what-each-choice-costs-in-ram-and-vram).
 
 1.2 GiB of each is the input embedding kept in RAM rather than VRAM (`FREETOKEN_EMBED_HOST`) and a RAM cache of the PLE
@@ -41,16 +41,19 @@ Where it goes: the experts first (the engine keeps **every** expert in pinned RA
 and the GPUs cache the most used ones: ~63 GiB in NVFP4, ~43 GiB in EXL3 3.05 bpw), then the RAM tier that keeps
 conversations pushed off the GPUs (9.5 GiB on two cards, ~5 GiB on one; `FREETOKEN_HOST_KV=0` removes it), and a few GiB
 for the processes. The n-gram tables (51 GB; 33 GB in EXL3 3.05 bpw) stay on disk, read with direct I/O (no page cache).
-The untested two-card profiles (`xtx-xtx`, `xt-xt`) should lock about what `xtx-xt` does, `gre` ~70 GiB (estimates).
+Two identical cards should lock about what the XTX + XT do, a 16 GB card ~70 GiB (estimates).
 
-**Conversations kept in RAM** (`xtx-xt-4x262k`, `xtx-xt-1m`): the attention K/V moves to RAM in place of the RAM tier,
-14,144 bytes per token on each card, so **6.9 GiB per 262k conversation** on two cards and 26 GiB for 1M tokens
+**Past 262,144 tokens in all** (`--agents`, a longer `--ctx`), the attention K/V moves to RAM in place of the RAM tier,
+14,144 bytes per token on each card, so **6.9 GiB per request of 262k** on two cards and 26 GiB for 1M tokens
 (estimates within 2 GiB of the measured layouts). On the 125.7 GiB reference machine:
 
-- EXL3 3.05 bpw: 63 - 9.5 + 4 x 6.9 = ~81 GiB for four conversations of 262k (81.7 measured): ~44 GiB left, fits.
-- NVFP4: two conversations, ~90 GiB: fits. Three, ~97 GiB (97.0 measured after the start, 97.6 after a first long
-  read): fits with little else running; `rdna3/serve.sh xtx-xt-4x262k --model DIR -- --kv-reserve-tokens 787500` sizes the pool for
-  three (262,500 tokens each). Four, ~104 GiB: does not.
+- EXL3 3.05 bpw: 63 - 9.5 + 4 x 6.9 = ~81 GiB for four requests of 262k (81.7 measured): ~44 GiB left, fits.
+- NVFP4: two requests of 262k, ~90 GiB: fits. Three, ~97 GiB (97.0 measured after the start, 97.6 after a first long
+  read): fits with little else running (`--agents 3`). Four, ~104 GiB: does not.
+
+**A limit of your own**: `--max-ram GIB` refuses a setup that would not fit in it and limits the container to it. Lower
+than usual, it keeps room for other programs; higher (up to 6 GiB under the machine's RAM), it is for a machine kept for
+the server.
 
 ### How the RAM figures are taken
 
@@ -82,18 +85,18 @@ Yes, with an **EXL3 checkpoint at 3 bits per weight** ([how-it-works.md](how-it-
 `--low-ram`, on a machine kept for the server (a light desktop at most):
 
 ```bash
-rdna3/serve.sh xtx-xt --model ~/models/Qwen3.8-Flash-Next-exl3-3.05bpw --low-ram
+rdna3/serve.sh --model ~/models/Qwen3.8-Flash-Next-exl3-3.05bpw --low-ram
 ```
 
-`--low-ram` works on the profiles that keep the K/V in VRAM (`xtx-xt`, `xtx`, `xt`). It turns the RAM tier off
+`--low-ram` works with the K/V in VRAM (262,144 tokens in all). It turns the RAM tier off
 (`FREETOKEN_HOST_KV=0`), loads the experts one file at a time (`--expert-load serial`: the parallel loader needs 76 GiB
 for a moment) and limits the container to the machine's RAM minus 6 GiB. `rdna3/serve.sh --check --model DIR` proposes
 it when it is what fits, and ends with that command.
 
 Measured on the 125.7 GiB reference machine, under the 56 GiB container limit a machine reporting 62.7 GiB gets, against
-the profile as it is (two cards, one run each); a real 64 GB machine is untested:
+the same start without it (two cards, one run each); a real 64 GB machine is untested:
 
-| EXL3 3.05 bpw on `xtx-xt` | `--low-ram`, 56 GiB limit | the profile as it is |
+| EXL3 3.05 bpw on the XTX + XT | `--low-ram`, 56 GiB limit | without it |
 |---|---:|---:|
 | RAM locked after the start; after the requests below | 52.3; 52.6 GiB | 61.4; 61.8 GiB |
 | the container's memory at its highest, page cache apart | 54.1 GiB | 76.4 GiB (while loading) |
@@ -114,14 +117,14 @@ and a light desktop the machine's other ~6 GiB: keep the machine for the server.
 Not with the NVFP4 checkpoint: its experts alone need ~63 GiB of RAM, and the engine has no mode that reads experts from
 disk. The EXL3 3.05 bpw checkpoint needs 42.6 GiB for them (63.3 in NVFP4; 43.5 and ~64.6 with the MTP head's experts,
 which an NVFP4 checkpoint stores in bf16, 4.7 GiB, and the engine quantizes to NVFP4 at load). On one card the 3.05 bpw checkpoint should lock ~47 GiB with `--low-ram` (the two-card
-arithmetic, not measured). For the profile as it is, `serve.sh --check` keeps 25-30 GiB beside a server for a desktop
+arithmetic, not measured). Without it, `serve.sh --check` keeps 25-30 GiB beside a server for a desktop
 and its programs, which 64 GB cannot give: hence the option. On the agentic benchmark the 3.05 bpw checkpoint fixed
 13 of 29 bugs (one run; NVFP4: 12 and 18 in two runs).
 
 ## How much VRAM?
 
-20 GB per card runs the full profiles (the XT is the reference small card: its VRAM peaked at 19,367 of 20,464 MiB over a sweep to 124k tokens). 16 GB (RX
-7900 GRE) is expected to work with a shorter context and a small expert cache (`gre`, untested). More VRAM means more
+20 GB per card runs everything here (the XT is the reference small card: its VRAM peaked at 19,367 of 20,464 MiB over a sweep to 124k tokens). 16 GB (RX
+7900 GRE) is expected to work with a shorter context and a small expert cache (untested). More VRAM means more
 cached experts, which is where decode speed comes from.
 
 ## Which GPUs?
@@ -129,9 +132,9 @@ cached experts, which is where decode speed comes from.
 | GPU | Status |
 |---|---|
 | RX 7900 XTX, RX 7900 XT (gfx1100) | tested, alone and together |
-| RX 7900 GRE (gfx1100, 16 GB) | untested; uses this image; profile `gre` |
-| RX 7800 XT (gfx1101, 16 GB) | untested; needs `--build-arg GPU_ARCH=gfx1101`; start from `gre` (same VRAM) |
-| RX 7700 XT (gfx1101, 12 GB), RX 7600 (gfx1102, 8 GB) | untested; less VRAM than any profile plans for |
+| RX 7900 GRE (gfx1100, 16 GB) | untested; uses this image, with estimated settings |
+| RX 7800 XT (gfx1101, 16 GB) | untested; needs `--build-arg GPU_ARCH=gfx1101`; the same estimated settings (same VRAM) |
+| RX 7700 XT (gfx1101, 12 GB), RX 7600 (gfx1102, 8 GB) | untested; less VRAM than these settings plan for |
 | Radeon PRO W7900 / W7800 (gfx1100) | untested; should behave like a larger XTX |
 | RDNA4 (RX 9070, gfx1201) | untested; needs `--build-arg GPU_ARCH=gfx1201`. The bf16 GEMV tiles are gfx11-only (generic path there); the int8 GEMV, tuned NVFP4 tiles, samplers and host all-reduce are ROCm-wide but were tuned on RDNA3. The community port this work started from targets gfx1201 |
 | NVIDIA | untested: see below |
@@ -157,10 +160,10 @@ only (more ranks would use RCCL). Nothing beyond two GPUs has been run.
 
 ## Other models?
 
-The profiles are tuned for Qwen3.8-Flash-Next NVFP4 (the tuned kernel tiles, the chunk sizes and the memory ratios are
-this model's). Qwen4-35B-A3B NVFP4, the 35B model of the same family, runs on the same profiles: 173-180 tok/s and four
-262k conversations in ~47 GiB of RAM on `xtx-xt-4x262k` ([qwen4-35b.md](qwen4-35b.md)). Mistral 5 Nano (95B, text only)
-runs on one card or two with its own profiles ([mistral5-nano.md](mistral5-nano.md)). ERNIE 5.5 Flash Preview has a server
+The settings are tuned for Qwen3.8-Flash-Next NVFP4 (the tuned kernel tiles, the chunk sizes and the memory ratios are
+this model's). Qwen4-35B-A3B NVFP4, the 35B model of the same family, runs on the same ones: 173-180 tok/s with room for
+four requests of 262k in ~47 GiB of RAM on two cards ([qwen4-35b.md](qwen4-35b.md)). Mistral 5 Nano (95B, text only)
+runs on one card or two with settings of its own ([mistral5-nano.md](mistral5-nano.md)). ERNIE 5.5 Flash Preview has a server
 of its own ([ernie55.md](ernie55.md)). Other models FreeToken supports ([models.md](../models.md)) should load with upstream's behavior plus
 the ROCm fixes (untested here); the tuning options may or may not apply to them.
 
@@ -169,7 +172,7 @@ the ROCm fixes (untested here); the tuning options may or may not apply to them.
 The two Qwen models only: this build serves the text of Mistral 5 Nano, and `rdna3/serve.sh` refuses `--vision` with it.
 
 Off by default: `rdna3/serve.sh` passes `--text-model-only` unless it is started with `--vision`. Measured on
-`xtx-xt`, `xtx` and `xt`, up to each profile's full context ([benchmarks.md](benchmarks.md#images---vision-xtx-xt)).
+`xtx-xt`, `xtx` and `xt`, up to each setup's full context ([benchmarks.md](benchmarks.md#images---vision-xtx-xt)).
 With `--vision`:
 
 - **Rank 0 holds the tower and encodes.** The vision tower (27 ViT blocks, ~0.45 B parameters, 856 MiB in bf16) is
@@ -192,7 +195,7 @@ With `--vision`:
 
 ## Speculative decoding (MTP)?
 
-On in the profiles except `gre` (`FREETOKEN_MTP=1 FREETOKEN_SPEC_VERIFY_M=4`); `rdna3/serve.sh --no-mtp` serves without it
+On, except on a card under 20 GB (`FREETOKEN_MTP=1 FREETOKEN_SPEC_VERIFY_M=4`); `rdna3/serve.sh --no-mtp` serves without it
 ([options.md](options.md#speculative-decoding-with-the-mtp-head-qwen38-flash-next)). Measured on `xtx-xt`,
 `xtx` and `xt` with Qwen3.8-Flash-Next ([benchmarks.md](benchmarks.md#speculative-decoding-mtp-head)):
 
@@ -221,7 +224,7 @@ On in the profiles except `gre` (`FREETOKEN_MTP=1 FREETOKEN_SPEC_VERIFY_M=4`); `
 ## Anything else to know?
 
 - **No authentication by default**: the API accepts any request. Keep `--host 127.0.0.1`, or require a key with
-  upstream's `--api-key` (`rdna3/serve.sh <profile> ... -- --api-key KEY`; clients then send `Authorization: Bearer
+  upstream's `--api-key` (`rdna3/serve.sh --model DIR -- --api-key KEY`; clients then send `Authorization: Bearer
   KEY`, every route but `/health` answers 401 without it; the key shows in `docker inspect` and `ps`), or put an
   authenticating proxy in front before serving a network. `rdna3/bench/` scripts send no key.
 - **Runtime cache rebuild** (`/v1/cache/rebuild`) is refused under an uneven split (the ranks could disagree) and

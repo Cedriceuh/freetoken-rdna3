@@ -6,11 +6,11 @@ how to check that it worked. The two downloads (a 25 GB base image, a 47-135 GB 
 The steps below use Qwen3.8-Flash-Next. Qwen4-35B-A3B, the 35B model of the same family, follows the same steps with
 `rdna3/download.sh qwen4-35b` and `--model ~/models/Qwen4-35B-A3B-NVFP4`: a 47 GB download and 32 GiB of RAM locked on
 two cards, 26 on one ([qwen4-35b.md](qwen4-35b.md)). Mistral 5 Nano, the 95B model from Mistral, runs on two cards or on
-one with profiles of its own, named `mistral5-nano-...`; its steps are in [mistral5-nano.md](mistral5-nano.md).
+one the same way; its page is [mistral5-nano.md](mistral5-nano.md).
 
 ## 1. Check your machine
 
-| | Two cards (`xtx-xt`) | One card (`xtx` or `xt`) |
+| | Two cards | One card |
 |---|---|---|
 | GPUs | RX 7900 XTX 24 GB + RX 7900 XT 20 GB | one RX 7900 XTX 24 GB or RX 7900 XT 20 GB |
 | System RAM the server locks: NVFP4; EXL3 3.05 bpw (keep ~30 GiB more for the system) | ~85 GiB; ~63 GiB: a **128 GB** machine | ~74 GiB; ~53 GiB |
@@ -19,7 +19,7 @@ one with profiles of its own, named `mistral5-nano-...`; its steps are in [mistr
 | Software | Linux x86_64 with the in-kernel `amdgpu` driver (`/dev/kfd` present), Docker | same |
 | Tested on | Ubuntu 26.04 LTS, kernel 7.0 (older kernels untested) | same |
 
-Other setups (two XTX, two XT, a GRE) have untested profiles. How to count the RAM you need, other GPUs and other
+Other cards (two XTX, two XT, a GRE) start with estimated settings. How to count the RAM you need, other GPUs and other
 models: [limits.md](limits.md#how-much-ram-do-i-need).
 
 The ROCm user space, PyTorch and Triton are inside the image: nothing ROCm-related has to be installed on the host.
@@ -34,8 +34,8 @@ rdna3/serve.sh --check
 ```
 
 It checks the driver, Docker, the image, the GPUs, the RAM each checkpoint needs and the host settings of step 2, and
-prints `ok`, `warn` or `FAIL` for each, with the command that fixes it. It names the profile for your GPUs
-(`suggested:`), says what fits in your RAM, ends with the command to start the server (`Next:`), and changes nothing. Run it again after each step; with `--model DIR` it also checks a downloaded checkpoint. The image
+prints `ok`, `warn` or `FAIL` for each, with the command that fixes it. It names the cards
+the server takes, says what fits in your RAM, ends with the command to start the server (`Next:`), and changes nothing. Run it again after each step; with `--model DIR` it also checks a downloaded checkpoint. The image
 is missing until step 3: that `FAIL` is expected now.
 
 ## 2. Two host settings
@@ -77,17 +77,16 @@ and the cards fit together: [how-it-works.md](how-it-works.md#the-whole-picture)
 
 ### Which checkpoint?
 
-Two quantized versions of Qwen3.8-Flash-Next run on `xtx-xt`, `xtx` and `xt` with nothing else to change (the other
-profiles: [which profile](../../README.md#which-profile)).
+Two quantized versions of Qwen3.8-Flash-Next run on two cards or on one with nothing else to change.
 
 | | NVFP4 | EXL3 3.05 bpw |
 |---|---:|---:|
 | `rdna3/download.sh` name | `nvfp4` | `exl3-3.05` |
 | Download | 135 GB | 85 GB |
 | RAM locked: two cards; one card | ~85 GiB; ~74 GiB | ~63 GiB; ~53 GiB |
-| Decode, `xtx-xt` / `xtx` / `xt` | 115-142 / 46-55 / 37-43 tok/s | 135-172 / 68-75 / 54-60 tok/s |
+| Decode, XTX + XT / XTX / XT | 115-142 / 46-55 / 37-43 tok/s | 135-172 / 68-75 / 54-60 tok/s |
 
-EXL3 3.05 bpw is the smaller one, needs less RAM and decodes faster on every measured profile (its experts are
+EXL3 3.05 bpw is the smaller one, needs less RAM and decodes faster on every measured setup (its experts are
 smaller, so more stay in VRAM; the checkpoints also differ in how many of the MTP head's drafts are kept). On the
 maintainers' agentic benchmark (29 planted bugs to fix in long agent sessions, on an earlier build) the EXL3
 checkpoint fixed 13 of 29 in one run, NVFP4 12 and 18 in two runs: too few runs to
@@ -113,15 +112,16 @@ Check: `rdna3/serve.sh --check --model ~/models/Qwen3.8-Flash-Next-NVFP4` names 
 ## 5. Start the server
 
 ```bash
-rdna3/serve.sh xtx-xt --model ~/models/Qwen3.8-Flash-Next-NVFP4       # two cards
-rdna3/serve.sh xtx    --model ~/models/Qwen3.8-Flash-Next-NVFP4       # one XTX
-rdna3/serve.sh xt     --model ~/models/Qwen3.8-Flash-Next-NVFP4       # one XT
+rdna3/serve.sh --model ~/models/Qwen3.8-Flash-Next-NVFP4
 ```
 
-Use the profile `serve.sh --check` suggested ([which profile](../../README.md#which-profile)); `rdna3/serve.sh --list`
-prints them all. The script picks the cards by itself (for two cards the larger one becomes rank 0) and prints them;
-`--gpus 1,0` forces a choice (`rdna3/serve.sh --list-gpus` shows the numbers), `--dry-run` prints the full
+The script takes the two largest cards, or the only one, and prints them (the larger one becomes rank 0). With two cards,
+`--gpus 1` keeps to one of them (`rdna3/serve.sh --list-gpus` shows the numbers). `--dry-run` prints the full
 `docker run` command instead of running it.
+
+**From a web page**: `rdna3/ui.py` opens a local page with the same choices. It shows the RAM and the VRAM a setup takes
+before anything starts, launches it with `serve.sh`, then follows the server: the loaded model, its requests, the cards.
+It listens on this machine alone (`127.0.0.1:7900`) and needs only Python.
 
 Loading takes about 1.5 minutes on the reference machine (it reads ~68 GB of experts into RAM). The very first start of
 a new image also compiles and autotunes GPU kernels for a few more minutes; the results are kept in a Docker volume
@@ -142,12 +142,14 @@ loading: that once left GPU memory held until a reboot
 | Option | What it does |
 |---|---|
 | `--port N`, `--host ADDR` | where the API listens (default `127.0.0.1:1919`). `--host 0.0.0.0` serves your network: the API has no authentication unless started with `-- --api-key KEY` ([security](limits.md#anything-else-to-know)) |
-| `--ctx N` | another context than the profile's. Where the K/V lives in VRAM, a shorter one leaves its room to the expert cache and a longer one takes it (`--ctx 262144` on one card: [benchmarks.md](benchmarks.md#one-card-with-the-full-262144-tokens---ctx-262144)); with `xtx-xt-1m` it shrinks the K/V kept in RAM; with `xtx-xt-4x262k` it only caps each conversation (the RAM pool is `--agents`) |
-| `--agents N` | with `xtx-xt-4x262k`: N conversations of `--ctx` tokens held at once, in RAM; `rdna3/serve.sh --check --model DIR` lists how many fit your machine ([long contexts](long-context.md#how-many-conversations-at-which-context)) |
+| `--ctx N` | the longest context of a request (default 262,144 tokens on two cards, 131,072 on one). Up to 262,144 the K/V lives in VRAM: a shorter one leaves its room to the expert cache and a longer one takes it (`--ctx 262144` on one card: [benchmarks.md](benchmarks.md#one-card-with-the-full-262144-tokens---ctx-262144)); past that it goes to RAM |
+| `--agents N` | N concurrent requests, each with room for `--ctx` tokens (without it: four sharing one context on two cards, one on one card). Past 262,144 tokens in all the K/V goes to RAM; `rdna3/serve.sh --check --model DIR` lists how many fit your machine ([long contexts](long-context.md#how-many-requests-at-which-context)) |
+| `--gpus LIST` | the card or the two cards to use |
+| `--max-ram GIB` | the most RAM the server may take: refuses a setup that needs more. Less leaves room for your other programs, more is for a machine kept for the server |
 | `--vision` | accept images ([limits](limits.md#images-vision)); off by default, no measurable speed cost on two cards, ~1.5-2 % of decode on one. Not for Mistral 5 Nano: its text only is served |
-| `--no-mtp` | turn off the MTP draft head: the head speeds up a request decoding alone (+55 % on `xtx-xt`) and up to four at once on `xtx-xt` and its K/V-in-RAM variants; it costs 3-4 % where more requests decode than it verifies (the other profiles, an earlier build; [limits](limits.md#speculative-decoding-mtp)) |
-| `--hybrid` | the CPU computes part of the experts missing from VRAM; off by default, not agent-validated. Measured on an earlier build: NVFP4 +46 % decode on `xtx`, +51 % on `xt`, on `xtx-xt` +2 % for one request and +15 % each with four; EXL3 3.05 bpw +5 % on `xtx`, even on `xtx-xt` ([cpu-experts](cpu-experts.md)) |
-| `--low-ram` | for a machine with ~64 GB of RAM and an EXL3 3.05 bpw checkpoint, on `xtx-xt`, `xtx` or `xt`: no RAM tier, the experts loaded one file at a time, the container limited to the machine's RAM minus 6 GiB ([limits](limits.md#can-it-run-with-64-gb-of-ram)) |
+| `--no-mtp` | turn off the MTP draft head: the head speeds up a request decoding alone (+55 % on the XTX + XT) and up to four at once there; it costs 3-4 % where more requests decode than it verifies (an earlier build; [limits](limits.md#speculative-decoding-mtp)) |
+| `--hybrid` | the CPU computes part of the experts missing from VRAM; off by default, not agent-validated. Measured on an earlier build: NVFP4 +46 % decode on an XTX, +51 % on an XT, on the two +2 % for one request and +15 % each with four; EXL3 3.05 bpw +5 % on an XTX, even on the two ([cpu-experts](cpu-experts.md)) |
+| `--low-ram` | for a machine with ~64 GB of RAM and an EXL3 3.05 bpw checkpoint, with the K/V in VRAM: no RAM tier, the experts loaded one file at a time, the container limited to the machine's RAM minus 6 GiB ([limits](limits.md#can-it-run-with-64-gb-of-ram)) |
 | `--served-name ID` | the model id `/v1/models` reports (default `qwen3.8-flash-next`; `qwen4-35b-a3b` for a Qwen4-35B-A3B checkpoint, `mistral5-nano` for Mistral 5 Nano) |
 | `--name NAME`, `--image REF`, `--memory SIZE` | container name, image, container RAM limit |
 | `-- <flags>` | anything after `--` goes to `ft serve` (upstream's [CLI reference](../cli.md)) |
@@ -180,9 +182,8 @@ Endpoints: OpenAI-compatible `/v1/chat/completions`, `/v1/completions`, `/v1/res
 Anthropic-compatible `/v1/messages`. The server serves one model and answers whatever model name a request carries.
 The API key is not checked (use any string) unless the server was started with `-- --api-key KEY`.
 
-For a coding agent, set its context window to the profile's context (262144 for the two-card profiles and
-`xtx-xt-4x262k`, 1000000 for `xtx-xt-1m`, 131072 for `xtx` / `xt`, 65536 for `gre`, or your `--ctx`), so it compacts
-the conversation at the right time.
+For a coding agent, set its context window to the server's (your `--ctx`; without it 262144 on two cards, 131072 on one),
+so it compacts the conversation at the right time.
 
 **Any OpenAI-compatible app** (chat UIs, editors, SDKs): base URL `http://127.0.0.1:1919/v1`, model
 `qwen3.8-flash-next`, any API key.
@@ -239,6 +240,8 @@ print(reply.choices[0].message.content)
 
 ### Watching it
 
+- `rdna3/ui.py`, its Monitor page: the loaded model, the decode and prefill speeds as curves, the requests, the RAM and
+  the cards; also for a server started from the command line.
 - `docker logs -f freetoken-rdna3`: one `Prefill batch` line per prompt chunk (new vs cached tokens) and a
   `Decode batch` line every few dozen steps (requests running, tokens in context, tokens/s).
 - `curl -s localhost:1919/v1/stats`: throughput, cache use, request counts.
@@ -257,7 +260,7 @@ Description=freetoken-rdna3 (Qwen3.8-Flash-Next)
 [Service]
 # at boot the user manager can start before the Docker daemon: wait for it
 ExecStartPre=/bin/sh -c 'until docker info >/dev/null 2>&1; do sleep 2; done'
-ExecStart=%h/freetoken-rdna3/rdna3/serve.sh xtx-xt --model %h/models/Qwen3.8-Flash-Next-NVFP4
+ExecStart=%h/freetoken-rdna3/rdna3/serve.sh --model %h/models/Qwen3.8-Flash-Next-NVFP4
 ExecStop=/usr/bin/env docker stop -t 30 freetoken-rdna3
 Restart=on-failure
 RestartSec=15
@@ -291,6 +294,6 @@ them, and the volume of an image you deleted can go (`docker volume rm <name>`).
 ## Next
 
 - Something goes wrong: [troubleshooting.md](troubleshooting.md).
-- Several long conversations at once, or one of 1M: what each model holds ([Qwen4-35B-A3B](qwen4-35b.md#contexts-and-conversations-at-once), [Qwen3.8-Flash-Next](qwen3.8-flash-next.md#contexts-and-conversations-at-once), [Mistral 5 Nano](mistral5-nano.md#contexts-prefix-cache-and-memory)) and how it works ([long-context.md](long-context.md)).
-- What each profile sets and how to adapt one: [profiles.md](profiles.md).
+- Several long requests at once, or one of 1M: what each model holds ([Qwen4-35B-A3B](qwen4-35b.md#contexts-and-concurrent-requests), [Qwen3.8-Flash-Next](qwen3.8-flash-next.md#contexts-and-concurrent-requests), [Mistral 5 Nano](mistral5-nano.md#contexts-prefix-cache-and-memory)) and how it works ([long-context.md](long-context.md)).
+- The settings a start gets, and how to adapt them to other cards: [profiles.md](profiles.md).
 - RAM, other GPUs, other models: [limits.md](limits.md).

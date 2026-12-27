@@ -11,6 +11,9 @@
 #   qwen4-35b      RadixArk/Qwen4-35B-A3B-NVFP4 (docs/rdna3/qwen4-35b.md)        47 GB  ~/models/Qwen4-35B-A3B-NVFP4
 #   mistral5-nano  mistralai/NemoChonk-Nano-95B-A7B-Preview (MXFP4)               64 GB  ~/models/NemoChonk-Nano-95B-A7B-Preview
 #
+# or any other repository of Hugging Face, as OWNER/NAME or OWNER/NAME@REVISION (default DIR ~/models/NAME; its size is
+# not known here, so the disk is not checked first).
+#
 # Give the same DIR to `rdna3/serve.sh --model`.
 # HF_TOKEN, when set, is passed on (higher rate limits). --image REF picks another image than freetoken-rdna3:latest.
 set -euo pipefail
@@ -34,7 +37,9 @@ case "$which" in
   qwen4-35b) repo=RadixArk/Qwen4-35B-A3B-NVFP4 rev="" gb=47 bytes=46924327472 name=Qwen4-35B-A3B-NVFP4 ;;
   mistral5-nano) repo=mistralai/NemoChonk-Nano-95B-A7B-Preview rev="" gb=64 bytes=63357639373
              name=NemoChonk-Nano-95B-A7B-Preview ;;
-  *) echo "usage: rdna3/download.sh nvfp4|exl3-3.05|qwen4-35b|mistral5-nano [DIR]   (see --help)" >&2; exit 2 ;;
+  [A-Za-z0-9]*/[A-Za-z0-9]*) repo="${which%%@*}" rev="" gb="" bytes=0 name="${repo##*/}"
+             [[ "$which" != *@* ]] || rev="${which#*@}" ;;
+  *) echo "usage: rdna3/download.sh nvfp4|exl3-3.05|qwen4-35b|mistral5-nano|OWNER/NAME[@REVISION] [DIR]   (see --help)" >&2; exit 2 ;;
 esac
 dir="${dir:-$HOME/models/$name}"
 
@@ -56,7 +61,7 @@ fi
 mkdir -p "$dir"
 dir="$(cd "$dir" && pwd)"
 
-echo "$repo${rev:+ ($rev)}, $gb GB -> $dir" >&2
+echo "$repo${rev:+ ($rev)}${gb:+, $gb GB} -> $dir" >&2
 args=(download "$repo" --local-dir /out)
 [ -z "$rev" ] || args+=(--revision "$rev")
 envs=(-e HF_HOME=/out/.cache/huggingface)
