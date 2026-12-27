@@ -14,5 +14,8 @@ Its EXL3 support reads the format of exllamav3 by turboderp (https://github.com/
 the reference codec and the RDNA3 kernels were written from that project's description and CUDA sources; no exllamav3
 code runs in this product.
 
+Its Mistral 5 Nano support is written from Mistral's reference implementation, a vLLM fork
+(https://github.com/mistral/Mistral5-NemoChonk-Preview, Apache License 2.0, copyright contributors to the vLLM project).
+
 Model weights (e.g. Qwen3.8-Flash-Next and its NVFP4 conversions) are not part of this product and are covered by
 their own licenses.

@@ -193,6 +193,7 @@ class GraphRunner:
         pool: Any = None,
         out_dtype: torch.dtype | None = None,
         max_running_req: int | None = None,
+        init_attn_capture: bool = True,
     ) -> None:
         cuda_graph_bs = _determine_cuda_graph_bs(
             cuda_graph_bs=cuda_graph_bs,
@@ -201,6 +202,7 @@ class GraphRunner:
         )
         # the padded rows replay the dummy request, so it must carry rows_per_req rows
         assert rows_per_req == 1 or dummy_req.extend_len == rows_per_req, (rows_per_req, dummy_req.extend_len)
+        self.init_attn_capture = init_attn_capture
         self.forward = forward
         self.attn_backend = attn_backend
         self.max_graph_bs = max(cuda_graph_bs) if cuda_graph_bs else 0
@@ -257,7 +259,9 @@ class GraphRunner:
             raise ValueError(f"FREETOKEN_SPEC_BS_MAX={SPEC_BS_MAX} exceeds the largest CUDA graph batch size "
                              f"({self.max_graph_bs}): lower it or raise --cuda-graph-max-bs")
 
-        self.attn_backend.init_capture_graph(max_seq_len=max_seq_len, bs_list=self.graph_bs_list, rows_per_req=self.rows_per_req)
+        if self.init_attn_capture:
+            self.attn_backend.init_capture_graph(max_seq_len=max_seq_len, bs_list=self.graph_bs_list,
+                                                 rows_per_req=self.rows_per_req)
 
         torch.cuda.synchronize(self.device)
         release_cached_vram()

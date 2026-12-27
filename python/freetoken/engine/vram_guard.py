@@ -182,7 +182,10 @@ class PrefillVramGuard:
                 f"{planned // _MIB} planned; now {self.fixed // _MIB} MiB + {self.per_token // 1024} KiB a token"
             )
         if self.trace:
+            stats = torch.cuda.memory_stats(self.cap.device)
             self.log(
                 f"prefill VRAM (rank {self.rank}): {tokens} tokens in {seqs} seq, peak +{peak // _MIB} MiB, "
-                f"planned {planned // _MIB}, headroom {self._headroom // _MIB} MiB"
+                f"planned {planned // _MIB}, headroom {self._headroom // _MIB} MiB, "
+                f"mapped {stats['reserved_bytes.large_pool.current'] // _MIB} MiB + "
+                f"{stats['reserved_bytes.small_pool.current'] // _MIB} of small blocks"
             )

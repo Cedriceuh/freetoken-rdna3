@@ -161,10 +161,13 @@ def test_inactive_slot_is_zero_no_read():
     assert torch.equal(got, got_clean)
 
 
-def test_decode_miss_reads_fill_slots_bit_exact():
+@pytest.mark.parametrize("fused", ["0", "1"])
+def test_decode_miss_reads_fill_slots_bit_exact(fused, monkeypatch):
     """FREETOKEN_MOE_MISS_READS: a decode GEMV program whose slot is in the cache's copy plan
     copies its rows from the host bank into the slot and computes the prefilled slots' bits."""
     from freetoken.moe.fused_mistral_fp4 import routed_experts_mistral_fp4
+
+    monkeypatch.setenv("FREETOKEN_MISTRAL_FUSED", fused)
 
     host = _banks(experts=4, seed=7, device="cuda")
     x, _, w = _inputs(T=2, topk=2, experts=4, seed=3)

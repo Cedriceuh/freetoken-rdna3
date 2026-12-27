@@ -115,11 +115,9 @@ prefix is reused). The pool is shared: up to four requests run at once, together
 
 ## The K/V in RAM against the K/V in VRAM
 
-On an earlier build, before the decode cache, a request alone decoded a few percent slower than with the K/V in VRAM:
-at 118k, EXL3 3.05 bpw, 90.6 tok/s in VRAM, 86.6 on the host with a 262k page table, 84.2 with the 1M one (the kernels
-read the K/V across PCIe, and the wider table costs a few percent more); not measured again. It reads prompts a little
-faster: the VRAM the K/V no longer takes goes to the expert cache (~11.3k experts per card instead of 9.8k on `xtx-xt`,
-earlier builds). With NVFP4 and four conversations, benchmark tools running beside the server, the machine ran out of
+The kernels read the K/V across PCIe, behind a decode cache in VRAM; before that cache a request alone decoded a few
+percent slower than with the K/V in VRAM, and the two were not compared since. Prompts are read a little faster: the
+VRAM the K/V no longer takes goes to the expert cache. With NVFP4 and four conversations, benchmark tools running beside the server, the machine ran out of
 memory: three is the most on 128 GB.
 
 ## Memory

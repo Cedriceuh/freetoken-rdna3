@@ -5,8 +5,8 @@ how to check that it worked. The two downloads (a 25 GB base image, a 47-135 GB 
 
 The steps below use Qwen3.8-Flash-Next. Qwen4-35B-A3B, the 35B model of the same family, follows the same steps with
 `rdna3/download.sh qwen4-35b` and `--model ~/models/Qwen4-35B-A3B-NVFP4`: a 47 GB download and 32 GiB of RAM locked on
-two cards, 26 on one ([qwen4-35b.md](qwen4-35b.md)). Mistral 5 Nano has its own two-card profiles and steps
-([mistral5-nano.md](mistral5-nano.md)).
+two cards, 26 on one ([qwen4-35b.md](qwen4-35b.md)). Mistral 5 Nano, the 95B model from Mistral, runs on two cards or on
+one with profiles of its own, named `mistral5-nano-...`; its steps are in [mistral5-nano.md](mistral5-nano.md).
 
 ## 1. Check your machine
 
@@ -144,11 +144,11 @@ loading: that once left GPU memory held until a reboot
 | `--port N`, `--host ADDR` | where the API listens (default `127.0.0.1:1919`). `--host 0.0.0.0` serves your network: the API has no authentication unless started with `-- --api-key KEY` ([security](limits.md#anything-else-to-know)) |
 | `--ctx N` | another context than the profile's. Where the K/V lives in VRAM, a shorter one leaves its room to the expert cache and a longer one takes it (`--ctx 262144` on one card: [benchmarks.md](benchmarks.md#one-card-with-the-full-262144-tokens---ctx-262144)); with `xtx-xt-1m` it shrinks the K/V kept in RAM; with `xtx-xt-4x262k` it only caps each conversation (the RAM pool is `--agents`) |
 | `--agents N` | with `xtx-xt-4x262k`: N conversations of `--ctx` tokens held at once, in RAM; `rdna3/serve.sh --check --model DIR` lists how many fit your machine ([long contexts](long-context.md#how-many-conversations-at-which-context)) |
-| `--vision` | accept images ([limits](limits.md#images-vision)); off by default, no measurable speed cost on two cards, ~1.5-2 % of decode on one |
+| `--vision` | accept images ([limits](limits.md#images-vision)); off by default, no measurable speed cost on two cards, ~1.5-2 % of decode on one. Not for Mistral 5 Nano: its text only is served |
 | `--no-mtp` | turn off the MTP draft head: the head speeds up a request decoding alone (+55 % on `xtx-xt`) and up to four at once on `xtx-xt` and its K/V-in-RAM variants; it costs 3-4 % where more requests decode than it verifies (the other profiles, an earlier build; [limits](limits.md#speculative-decoding-mtp)) |
 | `--hybrid` | the CPU computes part of the experts missing from VRAM; off by default, not agent-validated. Measured on an earlier build: NVFP4 +46 % decode on `xtx`, +51 % on `xt`, on `xtx-xt` +2 % for one request and +15 % each with four; EXL3 3.05 bpw +5 % on `xtx`, even on `xtx-xt` ([cpu-experts](cpu-experts.md)) |
 | `--low-ram` | for a machine with ~64 GB of RAM and an EXL3 3.05 bpw checkpoint, on `xtx-xt`, `xtx` or `xt`: no RAM tier, the experts loaded one file at a time, the container limited to the machine's RAM minus 6 GiB ([limits](limits.md#can-it-run-with-64-gb-of-ram)) |
-| `--served-name ID` | the model id `/v1/models` reports (default `qwen3.8-flash-next`; `qwen4-35b-a3b` for a Qwen4-35B-A3B checkpoint) |
+| `--served-name ID` | the model id `/v1/models` reports (default `qwen3.8-flash-next`; `qwen4-35b-a3b` for a Qwen4-35B-A3B checkpoint, `mistral5-nano` for Mistral 5 Nano) |
 | `--name NAME`, `--image REF`, `--memory SIZE` | container name, image, container RAM limit |
 | `-- <flags>` | anything after `--` goes to `ft serve` (upstream's [CLI reference](../cli.md)) |
 
@@ -291,6 +291,6 @@ them, and the volume of an image you deleted can go (`docker volume rm <name>`).
 ## Next
 
 - Something goes wrong: [troubleshooting.md](troubleshooting.md).
-- Several long conversations at once, or one of 1M: what each model holds ([Qwen4-35B-A3B](qwen4-35b.md#contexts-and-conversations-at-once), [Qwen3.8-Flash-Next](qwen3.8-flash-next.md#contexts-and-conversations-at-once)) and how it works ([long-context.md](long-context.md)).
+- Several long conversations at once, or one of 1M: what each model holds ([Qwen4-35B-A3B](qwen4-35b.md#contexts-and-conversations-at-once), [Qwen3.8-Flash-Next](qwen3.8-flash-next.md#contexts-and-conversations-at-once), [Mistral 5 Nano](mistral5-nano.md#contexts-prefix-cache-and-memory)) and how it works ([long-context.md](long-context.md)).
 - What each profile sets and how to adapt one: [profiles.md](profiles.md).
 - RAM, other GPUs, other models: [limits.md](limits.md).

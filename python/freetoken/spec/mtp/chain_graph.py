@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Dict, List
 import torch
 
 from freetoken.attention.qsa_sparse import QSASparseAttnBackend, QSASparseMetadata
+from freetoken.attention.sdsa_sparse import SDSASparseAttnBackend, SDSASparseMetadata
 from freetoken.attention.triton import TritonAttentionBackend, TritonMetadata
 from freetoken.core import Batch
 from freetoken.kernel.triton.attention import gather_kv_indices
@@ -81,21 +82,41 @@ class _QSASteps:
             self.kv_len[step, :bs] = entry + step + 1
 
 
+class _SDSASteps(_QSASteps):
+    """The same shared block table and per-step KV lengths, for the SDSA paged decode kernels."""
+
+    def metadata(self, bs: int, step: int, positions: torch.Tensor) -> SDSASparseMetadata:
+        return SDSASparseMetadata(
+            is_decode=True,
+            last_indices=self.arange[:bs],
+            qo_indptr_cpu=self.cpu[: bs + 1],
+            kv_len_cpu=self.cpu[:bs],
+            token_to_req=self.arange[:bs],
+            cu_seqlens=self.arange[: bs + 1],
+            seq_lens=self.kv_len[step, :bs],
+            block_table=self.block_table[:bs],
+            positions=positions,
+            graph_decode=True,
+        )
+
+
+_PAGED_STEPS = {QSASparseAttnBackend: _QSASteps, SDSASparseAttnBackend: _SDSASteps}
+
+
 class ChainGraphs:
     """Replays ``MTPProposer.propose``: the inputs are each request's table row, entry position and mrope delta, everything else derives from them in the graph."""
 
     @staticmethod
     def supports(backend) -> bool:
-        return isinstance(backend, (TritonAttentionBackend, QSASparseAttnBackend))
+        return isinstance(backend, (TritonAttentionBackend, *_PAGED_STEPS))
 
     def __init__(self, proposer: MTPProposer, bs_list: List[int], pool) -> None:
         self.p = proposer
         ctx = proposer.ctx
         device, steps, max_bs = ctx.device, proposer.k - 1, max(bs_list)
         backend = proposer.chain_backend
-        self.backend_steps = (
-            _QSASteps(backend, ctx, steps, bs_list) if isinstance(backend, QSASparseAttnBackend) else _TritonSteps(ctx, steps, max_bs)
-        )
+        paged = next((steps_cls for cls, steps_cls in _PAGED_STEPS.items() if isinstance(backend, cls)), None)
+        self.backend_steps = paged(backend, ctx, steps, bs_list) if paged else _TritonSteps(ctx, steps, max_bs)
         self.dummy_row = ctx.dummy_req.table_idx
         # rows: table row, entry position, mrope delta
         self.inputs = torch.zeros(3, max_bs, dtype=torch.int64, device=device)

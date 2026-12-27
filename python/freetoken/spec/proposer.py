@@ -119,3 +119,12 @@ class Proposer:
 
     def release(self, req: Req) -> None:
         pass
+
+    def use_verify(self, reqs: List[Req]) -> bool:
+        """Whether a decode step of these requests runs the k+1-row verify (else a plain one-row decode)."""
+        return True
+
+    def decode_graphs_needed(self, max_running_req: int) -> bool:
+        """Whether this proposer's verify may fall back to plain one-row decode, needing a decode graph family
+        beside the verify one."""
+        return False

@@ -3,7 +3,7 @@ all_gather_into_tensor's result for several dtypes and shapes, interleaved with 
 gives the bits of the plain host all-reduce then hc_combine_rmsnorm (the reduced tensor, the combined streams in place,
 the normed streams) at 1-16 rows and both norm weight shapes, eagerly and replayed in a CUDA graph; a small broadcast
 through the gather's slots leaves rank 0's values on both ranks; FREETOKEN_HOST_ALLREDUCE_MID_MB's all-reduces above the
-slots give the bits of the fp32 sum."""
+slots give the bits of the fp32 sum, and its exchange leaves each rank's rows on both."""
 
 from __future__ import annotations
 
@@ -99,6 +99,21 @@ def _mid(rank, ar, dev, dist):
     return ok
 
 
+def _exchange(rank, ar, dev):
+    """The halves of a prompt chunk's selected keys (attention/sdsa_sparse.py): each rank's rows on both, past one mid
+    slot (24 MiB here) too, with unequal halves, all-reduces in between."""
+    ok = True
+    for it, rows in enumerate((1024, 4097, 8192)):
+        want = ((torch.arange(rows * 2048, device=dev) * 2654435761 + it) % 262144 - 1).view(rows, 2048).to(torch.int32)
+        x, half = want.clone(), rows // 2
+        mine, theirs = (x[:half], x[half:]) if rank == 0 else (x[half:], x[:half])
+        theirs.zero_()
+        ar.exchange(mine, theirs)
+        ok &= torch.equal(x, want)
+        ar(torch.randn(4, 2560, device=dev).to(torch.bfloat16))  # the slots' sequence goes on
+    return ok
+
+
 def _combine(rank, ar, dev):
     from freetoken.kernel.triton.hc import hc_combine_rmsnorm
 
@@ -153,6 +168,7 @@ def _run(rank, port, results):
     ok = _gather(rank, ar, dev, dist)
     ok &= _broadcast(rank, ar, dev)
     ok &= _mid(rank, ar, dev, dist)
+    ok &= _exchange(rank, ar, dev)
     ok_c, (x, res, prev, w, out, graph) = _combine(rank, ar, dev)
     ok &= ok_c
     for it in range(5):

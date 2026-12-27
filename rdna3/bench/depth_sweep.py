@@ -53,9 +53,11 @@ def chat(url: str, model: str, messages: list, max_tokens: int) -> tuple[float, 
                 raise RuntimeError(f"server error: {ev['error'].get('message', ev['error'])}")
             usage = ev.get("usage") or usage
             for ch in ev.get("choices") or []:
-                piece = (ch.get("delta") or {}).get("content")
+                delta = ch.get("delta") or {}
+                piece = delta.get("content") or delta.get("reasoning_content")  # Mistral 5 Nano always thinks first
                 if piece:
-                    stamps.append(time.time()); pieces.append(piece)
+                    stamps.append(time.time())
+                    pieces.append(delta.get("content") or "")  # a thought is timed, not sent back as an answer
     if not stamps:
         raise RuntimeError("the server streamed no text")
     n = int(usage.get("completion_tokens", len(stamps)))
@@ -74,11 +76,11 @@ def one_pass(url: str, model: str, targets: list[int], seed: int) -> list[dict]:
         ttft, tg, prompt, n, answer = chat(url, model, messages, 256)
         new = prompt - depth
         per_word = max(1.0, new / words) if not rows else per_word
-        messages.append({"role": "assistant", "content": answer})
+        messages.append({"role": "assistant", "content": answer or "Noted."})
         messages.append({"role": "user", "content": text(750, rng) + "\n\nIn one sentence, what are these words about?"})
         turn, _, prompt2, n2, answer2 = chat(url, model, messages, 32)
-        messages.append({"role": "assistant", "content": answer2})
-        depth = prompt2 + n2
+        messages.append({"role": "assistant", "content": answer2 or "Noted."})
+        depth = prompt2 + (n2 if answer2 else 0)
         rows.append({"depth": prompt, "tg": tg, "pp": new / ttft, "new": new, "turn": turn})
         print(f"  depth {prompt / 1000:6.1f}k  TG {tg:5.1f} tok/s  PP {new / ttft:6.0f} tok/s ({new} new)  "
               f"agent turn {turn:.2f} s", flush=True)

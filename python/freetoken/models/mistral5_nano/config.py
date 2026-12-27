@@ -92,6 +92,7 @@ def parse_config(hf_config: Any) -> ModelConfig:
         expert_quant="none",
         first_k_dense_replace=0,
         moe_layer_ids=args.moe_layer_ids,
+        moe_layer_order=args.moe_layer_ids,  # not the MTP slot: its head has its own experts, no forward reads that bank
         mtp_layers=args.mtp_n_layers,
         n_shared_experts=args.n_shared_experts,
         routed_scaling_factor=args.routed_scaling_factor,

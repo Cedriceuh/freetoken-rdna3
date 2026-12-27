@@ -6,7 +6,7 @@ Two independent things decide how much context a server holds:
    is 262,144 tokens, shared by every request running. In pinned host RAM (`FREETOKEN_QSA_KV_HOST=1`) it is as large
    as your RAM allows.
 2. **How far the positions go** sets how long one request can be: a longer prompt is refused. Qwen4-35B-A3B is trained
-   to 1,048,576 positions and needs nothing more. Qwen3.8-Flash-Next is trained to 262,144;
+   to 1,048,576 positions, as is Mistral 5 Nano, and needs nothing more. Qwen3.8-Flash-Next is trained to 262,144;
    `FREETOKEN_ROPE_MAX_POSITION=1048576` (profile `xtx-xt-1m`) extends its rope table to 1,048,576 positions, the same
    table below 262,144, so shorter contexts are unchanged.
 

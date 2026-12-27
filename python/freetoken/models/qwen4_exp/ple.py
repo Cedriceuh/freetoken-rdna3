@@ -29,7 +29,7 @@ from freetoken.core import get_global_ctx
 from freetoken.distributed import DistributedCommunicator, get_tp_info
 from freetoken.layers import BaseOP, LinearReplicated
 from freetoken.mm import restore_placeholder
-from freetoken.utils import div_even
+from freetoken.utils import div_even, side_stream
 
 from freetoken.spec_decode import SPEC_M, RollbackTarget, block_contiguous, register, rows_of
 
@@ -155,7 +155,7 @@ class PinnedUVATable:
         self._device = device or torch.device("cuda", torch.cuda.current_device())
         # WDDM maps registered host memory at a different device address; on Linux/UVA this is data_ptr
         self._table_ptr = device_ptr(weight)
-        self._stream = torch.cuda.Stream(device=self._device) if prefetch else None
+        self._stream = side_stream(device=self._device) if prefetch else None
         self._staging: torch.Tensor | None = None
         self._graph_staging: dict[int, torch.Tensor] = {}
         self._pending: Tuple[torch.Tensor, torch.Tensor] | None = None

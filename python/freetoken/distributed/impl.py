@@ -177,6 +177,13 @@ class HostStagedDistributedImpl(DistributedImpl):
             return None
         return self.fallback.all_reduce_async(x)
 
+    def exchange(self, mine: torch.Tensor, theirs: torch.Tensor) -> None:
+        """Each rank's ``mine`` into the other's ``theirs`` (the host path's mid slots are allocated)."""
+        if getattr(self.big, "supports_exchange", None) is not None and self.big.supports_exchange(mine, theirs):
+            self.big.exchange(mine, theirs)
+        else:
+            self.ar.exchange(mine, theirs)
+
     def all_gather(self, x: torch.Tensor) -> torch.Tensor:
         if self.ar.supports_gather(x):
             return self.ar.gather(x)
@@ -209,6 +216,15 @@ class DistributedCommunicator:
 
     def broadcast(self, x: torch.Tensor) -> torch.Tensor:
         return self.plugins[-1].broadcast(x)
+
+    def can_exchange(self) -> bool:
+        """Two ranks whose host path has large slots: ``exchange`` works for any size up to theirs."""
+        ar = getattr(self.plugins[-1], "ar", None)
+        return ar is not None and ar.mid_bytes > 0
+
+    def exchange(self, mine: torch.Tensor, theirs: torch.Tensor) -> None:
+        """Each rank's ``mine`` into the other's ``theirs``; the sizes may differ."""
+        self.plugins[-1].exchange(mine, theirs)
 
 
 def enable_pynccl_distributed(

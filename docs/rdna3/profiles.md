@@ -28,11 +28,16 @@ profiles except `gre` turn the MTP head on; `rdna3/serve.sh <profile> --no-mtp` 
 The same profiles serve Qwen4-35B-A3B NVFP4, the 35B model of the same family (measured on `xtx-xt`,
 `xtx-xt-4x262k`, `xtx` and `xt`: [qwen4-35b.md](qwen4-35b.md)).
 
-Mistral 5 Nano has three two-card profiles of its own: `mistral5-nano-xtx-xt` (262k, decode graphs, 50.5 GiB locked;
-18.0-18.3 tok/s on 512 tokens, cold 8.3k read 5.9-6.3 s), `mistral5-nano-xtx-xt-4x262k` (four 262k conversations in
-host K/V RAM, 66.5 GiB after `/health`; 4x4 soak 49.5 s, 35.8 tok/s aggregate) and `mistral5-nano-xtx-xt-1m` (native
-1,048,576-token context in host K/V RAM, 70.1 GiB after `/health`; staged 1M prefill 2,536.3 s). The shared profiles
-above do not serve Mistral 5 Nano; details in [mistral5-nano.md](mistral5-nano.md).
+Mistral 5 Nano has five profiles of its own; the shared ones above do not serve it. Speeds and settings are in
+[mistral5-nano.md](mistral5-nano.md).
+
+| Profile | Cards | Context | Requests at once | RAM locked |
+|---|---|---:|---:|---:|
+| `mistral5-nano-xtx-xt` | RX 7900 XTX + XT | 262,144, shared | 4 | 54 GiB |
+| `mistral5-nano-xtx-xt-4x262k` | RX 7900 XTX + XT | 262,144 each | 4 | 63 GiB |
+| `mistral5-nano-xtx-xt-1m` | RX 7900 XTX + XT | 1,048,576, shared | 4 | 63 GiB |
+| `mistral5-nano-xtx` | RX 7900 XTX | 131,072 | 1 | 52 GiB |
+| `mistral5-nano-xt` | RX 7900 XT | 131,072 | 1 | 52 GiB |
 
 `xtx-4req` and `xt-4req` are the single-card `xtx`/`xt` profiles with `--max-running-requests 4
 --cuda-graph-max-bs 4` and `FREETOKEN_SPEC_BS_MAX=4 FREETOKEN_SPEC_BS_DEEP=4` (MTP drafts for all four
@@ -73,8 +78,8 @@ A comment may follow a value on the same line. Copy a file to make your own prof
 | `FREETOKEN_INT8_DENSE` | `1` | dense layers in int8 (weights only, routers stay bf16): +28 % decode, frees ~2.4 GiB per card for the expert cache; lossy, agent-validated |
 | `FREETOKEN_HOST_ALLREDUCE` | `1` | small all-reduces through shared host memory instead of RCCL's proxies (no GPU peer-to-peer here): +2.5-4.8 % decode, bit-exact |
 | `FREETOKEN_DMA_ALLREDUCE` | `1` | a prefill's all-reduces of 20 MiB or more through shared host memory too, moved by the copy engines instead of RCCL's kernels: ~1.5x faster alone, no CU held meanwhile, bit-exact ([options.md](options.md#two-or-more-gpus)) |
-| `FREETOKEN_NVFP4_PREFILL_TUNED` / `_DECODE_TUNED` | `1` | expert GEMM tiles swept on these cards for this model (the decode ones for this split's shapes): one prefill MoE block of 1600-2560 tokens 2.8-3.0x faster than the tiles before, long prompts -11 % on an earlier build, the down decode GEMV x1.06-1.19 in the kernel sweep, bit-exact against the default tiles |
-| `FREETOKEN_NVFP4_PREFILL_BLOCK` | `8192` | the NVFP4 prefill MoE 8192 tokens at a time instead of 4096: cold reads +7.9 % (arms alternated, an earlier build), the same bits; 16384 left the XT 0.65 GiB of VRAM at the peak of a 255k-token read ([options.md](options.md)) |
+| `FREETOKEN_NVFP4_PREFILL_TUNED` / `_DECODE_TUNED` | `1` | expert GEMM tiles swept on these cards for this model (the decode ones for this split's shapes), bit-exact against the default tiles |
+| `FREETOKEN_NVFP4_PREFILL_BLOCK` | `8192` | the NVFP4 prefill MoE 8192 tokens at a time instead of 4096: cold reads +7.9 %, the same bits; 16384 left the XT 0.65 GiB of VRAM at the peak of a 255k-token read ([options.md](options.md)) |
 | `FREETOKEN_HOST_KV` | `1` | conversations evicted from the GPUs go to RAM (9.5 GiB locked) and come back in ~2 s; exact |
 | `FREETOKEN_MTP` / `FREETOKEN_SPEC_VERIFY_M` | `1` / `4` | the checkpoint's MTP head drafts up to 3 tokens a step for a request decoding alone (up to four at once, 2 rows each past two: `FREETOKEN_SPEC_BS_MAX=4`, `FREETOKEN_SPEC_BS_DEEP=2`): +55 % decode at `rdna3/serve.sh`'s sampling (+14-19 % on one card), greedy answers unchanged; `rdna3/serve.sh --no-mtp` turns it off ([limits.md](limits.md#speculative-decoding-mtp)) |
 | `FREETOKEN_SPARSE_LOGITS` / `FREETOKEN_LMHEAD_SPLIT` | `1` / `1` | a decode step's sampling needs each row's top-k only: the cards exchange their k largest logits instead of the whole vocabulary's, the draw runs in one kernel, and the LM head's rows follow the 0.55 split; the same greedy and sampled answers. One request: EXL3 3.05 bpw greedy +1.6 %, at T 0.6 +4.9 %; NVFP4 +2.6 % and +3.2 % (one run each, with the same build's flat graph positions and skipped PLE hashing; `xtx-xt-4x262k`: [options.md](options.md)) |
@@ -125,16 +130,12 @@ share is no longer bounded by VRAM. What differs:
 | `--memory-ratio` | 0.81 | 0.80 | `xtx-xt-4x262k` gives the expert cache the VRAM a verify step's rollback states no longer take (NVFP4, 3 contexts: 9,246 slots instead of 9,077, +1.2 % for one request, +2.8 % for three, lower VRAM peaks than at 0.80 before; [journey.md](journey.md#50-pytorch-215-tried-a-decode-step-at-three-requests-the-vram-beside-the-expert-cache-2026-11-11)) |
 | `EXL3_RATIO` | 0.78 | unset (0.77) | the same for an EXL3 checkpoint, whose ratio `serve.sh` sets (3.05 bpw, 4 contexts: 11,647 slots instead of 11,437, +1.3 % for one request, +1.9 % for four, lower VRAM peaks) |
 
-Measured with EXL3 3.05 bpw (~82 GiB of RAM locked by `xtx-xt-4x262k`, 81.7 measured, and ~80 GiB by `xtx-xt-1m` by
-`rdna3/serve.sh --check`'s count; 77 and 75 GiB measured on earlier builds), and NVFP4 on
-`xtx-xt-4x262k` with three contexts: four do not fit with NVFP4 on 128 GB, so start it with `rdna3/serve.sh
+Measured with EXL3 3.05 bpw (82 GiB of RAM locked by `xtx-xt-4x262k`; ~80 GiB by `xtx-xt-1m` by
+`rdna3/serve.sh --check`'s count), and NVFP4 on `xtx-xt-4x262k` with three contexts: four do not fit with NVFP4 on 128 GB, so start it with `rdna3/serve.sh
 xtx-xt-4x262k --model DIR -- --kv-reserve-tokens 787500` (three conversations, 97 GiB locked after the start), or
 `525000` (two) to keep room. Adding `--max-running-requests 3 --cuda-graph-max-bs 3` sizes the graphs and the states a
-verify step keeps for three requests too (on an earlier build, where it also saved state slots, one request +0.9 %,
-three together +2.4 to +2.9 %, the same answers; not measured since those slots moved to RAM); a fourth request at once
-then waits for a place. A request alone decoded a few percent slower than on `xtx-xt` on an earlier build, before
-the decode cache (the kernels read the K/V across PCIe), and reads prompts a little faster (more expert slots). How
-they work and what they cost: [long-context.md](long-context.md); what each model holds with them and their
+verify step keeps for three requests too; a fourth request at once then waits for a place. Prompts are read a little
+faster than on `xtx-xt` (more expert slots). How they work and what they cost: [long-context.md](long-context.md); what each model holds with them and their
 measurements: [Qwen4-35B-A3B](qwen4-35b.md#contexts-and-conversations-at-once),
 [Qwen3.8-Flash-Next](qwen3.8-flash-next.md#contexts-and-conversations-at-once); how to count your RAM:
 [limits.md](limits.md#how-much-ram-do-i-need).
@@ -155,7 +156,7 @@ verify steps mostly stay at 2 rows, the extra rows' missing experts crossing PCI
 | `FREETOKEN_GDN_SNAP_HOST` | `1` | as on two cards: the saved GatedDeltaNet states in mapped RAM (7 of 110 MiB, 0.8 GiB), their VRAM as expert slots (NVFP4: `xtx` 4,228 instead of 3,937, +4.1 % greedy and +5.0 % at T 0.6; `xt` 2,992 instead of 2,701, +6.3 % and +7.1 %) |
 | context | 131,072 | the faster setting, not a limit: `--ctx 262144` serves the full context on either card, its K/V taking VRAM from the expert cache (decode 18-28 % slower with Qwen3.8-Flash-Next, 5-9 % with Qwen4-35B-A3B: [benchmarks.md](benchmarks.md#one-card-with-the-full-262144-tokens---ctx-262144)) |
 
-RAM: ~74 GiB while serving, locked (73 measured on each card with an earlier build, plus 1.2 GiB, and 0.8 for the GatedDeltaNet states; EXL3 3.05 bpw: ~53 GiB).
+RAM: ~74 GiB while serving, locked (EXL3 3.05 bpw: ~53 GiB).
 
 The cards are picked by VRAM: `xt` takes the smallest card with at least 20 GiB, `xtx` the smallest with 24 GiB, so a
 machine with both keeps the other card free. The one-card profiles were measured for speed, not run on the agentic

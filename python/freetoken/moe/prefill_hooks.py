@@ -5,6 +5,20 @@
 # all-reduce those rows while the next block computes
 BLOCK_DONE: list = [None]
 
+# FREETOKEN_MISTRAL_AR_OVERLAP: called once, as BETWEEN[0](), in the middle of the first projection of a chunk's routed experts
+# (moe/fused_mistral_fp4.py); the caller sets it before each layer's experts
+BETWEEN: list = [None]
+
+# FREETOKEN_DMA_ALLREDUCE=out: called once a prefill chunk's first expert copies are queued (the all-reduces then take the
+# copy engine they did not get)
+EXPERTS_QUEUED: list = [None]
+
+# the same: a kernel/ordered_copy.py CopyBatches for a chunk's expert copies, on the engine the all-reduces do not use
+EXPERT_BATCHES: list = [None]
+
+# FREETOKEN_DMA_ALLREDUCE=out: true while the caller queues an all-reduce it computes beside (models/mistral5_nano/ops.py)
+SIDE_AR: list = [False]
+
 # set when a prefill started an all-reduce on RCCL's stream that the compute stream then waited for on the GPU
 # (FREETOKEN_PREFILL_AR_OVERLAP, FREETOKEN_GDN_AR_OVERLAP): the engine synchronizes the device before the next decode
 # step, because the decode graphs replayed after such a cross-stream wait ran a third slower at four requests until the

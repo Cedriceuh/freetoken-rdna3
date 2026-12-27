@@ -18,6 +18,8 @@ result (``comm``).
 
 from __future__ import annotations
 
+import os
+
 import torch
 import triton
 
@@ -26,8 +28,11 @@ from freetoken.kernel.triton.mistral_mxfp4 import (
     clamped_relu2_mxfp8_roundtrip,
     mxfp8_roundtrip,
 )
+from freetoken.moe import prefill_hooks
 from freetoken.moe.fused import blocks_to_slots, moe_align_block_size
 from freetoken.moe.fused_ds_fp4 import _grouped_decode
+
+_HIP_EXPERTS = os.getenv("FREETOKEN_MISTRAL_HIP_EXPERTS", "1") != "0"
 
 # Bank role names for the unified offload cache (Mistral's iter_expert_pieces roles).
 MISTRAL_MXFP4_BANK_SCHEMA = ("w1", "w1_scale", "w2", "w2_scale")
@@ -75,7 +80,12 @@ def _grouped_prefill_project(
 
 def _combine_routes(y: torch.Tensor, topk_weights: torch.Tensor, comm) -> torch.Tensor:
     """FP32 weighted sum over the routes, BF16 output, optional row-parallel all-reduce."""
-    combined = (y.float() * topk_weights.float().unsqueeze(-1)).sum(dim=1).to(torch.bfloat16)
+    from freetoken.kernel.triton.mistral5_fused import combine_routes, fused_enabled
+
+    if y.is_cuda and fused_enabled():
+        combined = combine_routes(y, topk_weights.float())
+    else:
+        combined = (y.float() * topk_weights.float().unsqueeze(-1)).sum(dim=1).to(torch.bfloat16)
     if comm is not None:
         combined = comm.all_reduce(combined)
     return combined
@@ -125,6 +135,16 @@ def routed_experts_mistral_fp4(
     whose w1/w2 rows the two GEMVs copy from host memory into the slot while computing."""
     T, top_k = slots.shape
     latent = x.shape[1]
+    from freetoken.kernel.triton.mistral5_fused import expert_project, fused_enabled
+
+    if x.is_cuda and act_block == 32 and fused_enabled():
+        act = expert_project(
+            x, w1_packed, w1_scale, slots, w1=True, clamp_scale=clamp_scale,
+            miss_kwargs=_miss_kwargs(misses, ("w1", "w1_scale"), T * top_k, w1_packed, w1_scale))
+        y = expert_project(
+            act.view(T * top_k, -1), w2_packed, w2_scale, slots, w1=False,
+            miss_kwargs=_miss_kwargs(misses, ("w2", "w2_scale"), T * top_k, w2_packed, w2_scale))
+        return _combine_routes(y, topk_weights, comm)
     xq = mxfp8_roundtrip(x, act_block)
     h = _grouped_decode(
         xq, w1_packed, w1_scale, slots, None,
@@ -142,6 +162,14 @@ def routed_experts_mistral_fp4(
     )  # [T, top_k, latent] bf16
     assert y.shape == (T, top_k, latent)
     return _combine_routes(y, topk_weights, comm)
+
+
+def _hip_prefill(x: torch.Tensor, top_k: int, i_local: int, latent: int, act_block: int) -> bool:
+    """Whether the prompt's experts take the HIP kernels (kernel/mistral5_experts.py), whose tiles fix these sizes."""
+    from freetoken.kernel.triton.mistral5_fused import fused_enabled
+
+    return (_HIP_EXPERTS and torch.version.hip is not None and x.is_cuda and fused_enabled() and top_k == 10
+            and act_block == 32 and i_local % 64 == 0 and latent % 64 == 0)
 
 
 def routed_experts_mistral_fp4_prefill(
@@ -176,22 +204,43 @@ def routed_experts_mistral_fp4_prefill(
     # pool or scattered buffer can be larger than the experts.
     default_rows = slot_map.numel() if slot_map is not None else w1_packed.shape[0]
     num_rows = int(num_rows if num_rows is not None else default_rows)
+    # two pipeline stages (the next K tile is read while this one multiplies): 2.1-2.4x faster than 8 warps and one
+    # stage on a 7900 XTX and XT at 8192 tokens, the same tiles and so the same sums
     cfg = dict(
-        BLOCK_SIZE_M=64, BLOCK_SIZE_N=64, BLOCK_SIZE_K=64, GROUP_SIZE_M=8,
-        num_warps=8, num_stages=1,
+        BLOCK_SIZE_M=64, BLOCK_SIZE_N=64, BLOCK_SIZE_K=64, GROUP_SIZE_M=1,
+        num_warps=4, num_stages=2,
     )
+    hip = _hip_prefill(x, top_k, i_local, latent, act_block)
+    if hip:
+        from freetoken.kernel.mistral5_experts import ROWS, expert_combine, expert_gemm
+
+        cfg["BLOCK_SIZE_M"] = ROWS
     sorted_ids, expert_ids, ntpp = moe_align_block_size(slots.contiguous(), cfg["BLOCK_SIZE_M"], num_rows)
     if slot_map is not None:
         expert_ids = blocks_to_slots(expert_ids, slot_map)
     tw = topk_weights.reshape(-1).contiguous()
-    xq = mxfp8_roundtrip(x, act_block)
-    h = torch.empty((T, top_k, i_local), dtype=torch.bfloat16, device=x.device)
-    _grouped_prefill_project(
-        xq, w1_packed, w1_scale, h, tw,
-        sorted_ids, expert_ids, ntpp, routes, top_k, cfg,
-    )
-    act = clamped_relu2_mxfp8_roundtrip(h, clamp_scale, act_block).reshape(routes, i_local)
+    xq = mxfp8_roundtrip(x, act_block, dtype=torch.float16 if hip else None)
+    h = torch.empty((T, top_k, i_local), dtype=xq.dtype, device=x.device)
+    between, prefill_hooks.BETWEEN[0] = prefill_hooks.BETWEEN[0], None
+    blocks, bm = [(sorted_ids, expert_ids, ntpp)], cfg["BLOCK_SIZE_M"]
+    if between is not None:
+        # two thirds of the blocks, the caller's work, the others: its all-reduce ends before the second projection
+        cut = routes * 13 // (20 * bm)
+        blocks = [(sorted_ids[:cut * bm], expert_ids[:cut], ntpp), (sorted_ids[cut * bm:], expert_ids[cut:], ntpp - cut * bm)]
+    for part in blocks:
+        if hip:
+            expert_gemm(xq, w1_packed, w1_scale.view(torch.uint8), h.view(routes, i_local), *part, clamp_scale)
+        else:
+            _grouped_prefill_project(xq, w1_packed, w1_scale, h, tw, *part, routes, top_k, cfg)
+        if between is not None:
+            between()
+            between = None
     y = torch.empty((T, top_k, latent), dtype=torch.bfloat16, device=x.device)
+    if hip:  # the first projection's launch has applied the activation
+        expert_gemm(h.view(routes, i_local), w2_packed, w2_scale.view(torch.uint8), y.view(routes, latent), sorted_ids, expert_ids, ntpp)
+        combined = expert_combine(y, topk_weights.float().contiguous())
+        return comm.all_reduce(combined) if comm is not None else combined
+    act = clamped_relu2_mxfp8_roundtrip(h, clamp_scale, act_block).reshape(routes, i_local)
     _grouped_prefill_project(
         act, w2_packed, w2_scale, y, tw,
         sorted_ids, expert_ids, ntpp, routes, 1, cfg,

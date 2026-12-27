@@ -80,6 +80,35 @@ list (`R0` is the fallback).
 
 ## State (2026-12-17 ~23:10, before the first night)
 
+- **2026-12-18 (run 29, N6.2 memory-ratio sweep rejected):** `--memory-ratio 0.86` gave 6,426 vs 5,491 common expert
+  cache slots (+17 %) with no decode gain (18.07 vs 18.02 tok/s on fixed 128-token prompts) and OOM'd rank 1 during
+  the 8.3k cold read prefill (allocator cap 19,342 MiB, 2,386 MiB prefill headroom, tried 240 MiB); XTX peak 23.12/23.98
+  GiB (0.86 free). Keep 0.80; no code change.
+- **2026-12-18 (run 28, N6.9 MTP concurrency fallback):** MTP verify now runs only while at most
+  `FREETOKEN_SPEC_BS_MAX` requests decode (default 1), else a plain one-row decode step on a second captured decode
+  graph family (engine `decode_graph_runner` / `graph_runner_for`, SDSA capture scratch shared with verify).
+  Rebuilt image `9a2f18c54411`: single-request fixed 128-token greedy **26.27 vs 18.15 tok/s** (+45 %), fixed
+  4-request concurrent **4.64 vs 4.46 s** (identical outputs), 4x4 soak **59.0 vs 51.5 s** off (16/16, 0 errors;
+  95.7 s before), smoke 12/12; RAM locked 51.8 vs 51.5 GiB; VRAM min free soak XTX 1.84 / XT 0.90 GiB (vs 3.28 /
+  2.39). Residual gap from loaded head VRAM (expert cache 5,211 vs 5,533 slots) + draft prompt prefill -> N6.10.
+  Greedy still non-bit-exact for verify (off by default); concurrent fallback matches plain decode outputs.
+- **2026-12-18 (run 27, MTP served on TP=2):** `ParallelLMHead.forward` now keeps verify-step logits local under
+  `FREETOKEN_SPARSE_LOGITS` (`phase == "verify"`), fixing a double `gather_full` whose non-contiguous slice made
+  `sampling.softmax` write past `probs` and into model weights on the first non-greedy request (all later answers
+  `<unk>`; greedy requests unaffected). With the rebuilt dev image `6aaed065e045`, MTP on TP=2
+  (`--speculative-algorithm mtp --speculative-num-steps 3`, off by default) serves smoke 12/12, 22k prefix resume PASS
+  and 4x4 soak 16/16 (0 errors); opt-in decode 26.57 tok/s vs 17.97 without (three fixed 128-token greedy prompts,
+  same image; +48 %), `quick_bench` 512 23.8 vs 18.0 tok/s, cold 8.3k read 6.05 vs 5.76 s, agent turn 0.97 vs 0.88 s,
+  22k cold read 15.5 s, cached 22.3k hit TTFT 2.55 s; RAM locked 51.6 vs 50.5 GiB, VRAM min free XT/XTX 0.70/1.48
+  during the MTP 4x4 soak (1.46/2.32 without). **Not bit-exact** (batched verify rows change bf16 `F.linear` sums;
+  greedy differs on the fixed prompts) and 4 concurrent sessions slower (4x4 soak 95.7 vs 48.8 s): **off by default,
+  not in the profiles** until the maintainers' benchmark accepts it. Tests `tests/layers/test_lm_head_dump.py` (verify
+  local logits) passes; CPU suite re-run in `--cpus 8 --memory 8g` groups on the mounted tree after the fix:
+  layers/spec/rdna3 85 passed/76 skipped, mistral5_nano models 93 passed, kvcache 348 passed/10 skipped, engine 170
+  passed/3 skipped, moe/scheduler/server/tokenizer 1140 passed/348 skipped with only the known mount artefact
+  `test_cpu_extension_supports_situ` failing; other model dirs (qwen4_exp 170, ernie55 174, gemma4 20, deepseek_v41
+  25, inkling2 6, lfm3 3, ricursive 5, top-level models 75 passed/43 skipped; hy_v4_flash no tests) pass.
+
 - Branch `exp/mistral5-nano` created; unrelated WIP listed above still uncommitted and untouched.
 - **Research is done** in `work/mistral5-nano/`:
   - `REFERENCE-VLLM.md` (1,177 lines) — the authoritative Mistral `mistral_large5` spec extracted from the reference
@@ -131,9 +160,9 @@ list (`R0` is the fallback).
 | P1 CPU reference parity (tiny config, goldens) | done (tiny model goldens; real-checkpoint per-layer checks recorded; full real parity P2.8) |
 | P2 GPU kernels + real-model forward / TP=2 server | done: N2.1-N2.11 closed — model forward + TP=2 sharding/checks, profile starts via `serve.sh` (dev image from tree), real server smoke 12/12, quick_bench Baseline, RAM locked 54 GiB, VRAM peaks with >2 GiB free; precision defaults/D5 documented |
 | P3 tokenizer, chat/tools/thinking, profile, docs | done for N2.9-N2.11 (tokenizer, chat template, `mistral` reasoning/tool parsers, e2e smoke + Baseline); docs/profile-table/harness polish stay N2.7 follow-ups/N6.1/N6.3 |
-| P4 262k/1M, prefix cache, fp8 KV, MTP | in progress: N4.1, N4.2, N4.3 closed (1M staged 2,536.3 s / 410 tok/s, code in content; direct 3,088.9 s; RAM 70.1/77.9 GiB; VRAM within margin); N4.4 closed/off by default (fp8 SDSA KV at TP=2: KV 2.26 -> 1.29 GiB/card, cache 5,588 -> 6,233, decode 17.95 vs 17.96, NLL 1.04994 -> 1.03758); N4.5 MTP CPU+GPU forward PASS, GDP verify/replay bit-exact, serving blocked at TP>1; N4.6 closed (4x262k starts 75 s, RAM 70.1 GiB, 4x4 soak 16/16 0 errors, aggregate 17.54 tok/s, smoke 12/12, VRAM free 3.09/4.07 GiB, TESTED=0) |
+| P4 262k/1M, prefix cache, fp8 KV, MTP | in progress: N4.1, N4.2, N4.3 closed (1M staged 2,536.3 s / 410 tok/s, code in content; direct 3,088.9 s; RAM 70.1/77.9 GiB; VRAM within margin); N4.4 closed/off by default (fp8 SDSA KV at TP=2: KV 2.26 -> 1.29 GiB/card, cache 5,588 -> 6,233, decode 17.95 vs 17.96, NLL 1.04994 -> 1.03758); N4.5 closed: MTP served on TP=2 opt-in after fixing the verify-logits double gather (`ParallelLMHead.forward` keeps verify logits local; eager/graph sampling no longer corrupts weights), smoke 12/12, 22k prefix resume PASS, 4x4 soak 16/16; decode 26.57 vs 17.97 tok/s (+48 %), quick_bench 512 23.8 vs 18.0, 22k cold read 15.5 s, RAM locked 51.6 GiB; not bit-exact; 4-concurrent soak 95.7 s -> 59.0 vs 51.5 s off after the N6.9 concurrency fallback -> off by default/not in profiles; N4.6 closed (4x262k starts 75 s, RAM 70.1 GiB, 4x4 soak 16/16 0 errors, aggregate 17.54 tok/s; with graphs+slot cache 49.5 s / 35.82 tok/s aggregate, smoke 12/12, VRAM free 3.09/4.07 GiB, TESTED=0) |
 | P5 vision | not started |
-| P6 perf baseline + optimisation | in progress: N6.1 harness; N6.6 fast-dense env off (graph A/B +31 %: 17.93 -> 23.57 tok/s, not bit-exact); N6.5 decode graphs closed (18.45 tok/s controlled greedy; quick_bench 18.0-18.3); N6.2 inline miss-reads bit-exact/no gain, prefill slot-map bit-exact, eager non-graph decode uses paged Triton scorer (64k 9.61 tok/s), GDP decode BV tuning done; N6.4 GDP prefill BV8 default bit-exact (22.5 -> 11.5 ms/layer), 10 GPU cases both cards; N6.7 closed/off by default (475k: 22.6 -> 2.0 ms/chunk-rowblock; x8 24.6 -> 3.5 s; 2,600 rows selection exact; 1/3 long greedy differed); N6.8 prefill staging done/enabled in 1m+4x262k (8.3k 8.24-8.31 -> 6.17-6.22 s; 64k 126.4 -> 57.9 s; 1M 3,088.9 -> 2,536.3 s), decode staging/cache open; N6.2 slot-cache prefill bit-exact enabled in three Mistral profiles (1.4k TTFT 1.78 -> 1.2 s, 8.3k 6.30 -> 5.92 s); host-KV decode graphs enabled in 4x262k+1M (4x262k single decode 10.40 -> 18.01 tok/s, 4x4 soak 87.2 -> 49.5 s, 35.82 tok/s aggregate; 1M short decode 17.97 tok/s, deep decode untested) |
+| P6 perf baseline + optimisation | in progress: N6.1 harness; N6.6 fast-dense env off (graph A/B +31 %: 17.93 -> 23.57 tok/s, not bit-exact); N6.5 decode graphs closed (18.45 tok/s controlled greedy; quick_bench 18.0-18.3); N6.2 inline miss-reads bit-exact/no gain, prefill slot-map bit-exact, eager non-graph decode uses paged Triton scorer (64k 9.61 tok/s), GDP decode BV tuning done; N6.4 GDP prefill BV8 default bit-exact (22.5 -> 11.5 ms/layer), 10 GPU cases both cards; N6.7 closed/off by default (475k: 22.6 -> 2.0 ms/chunk-rowblock; x8 24.6 -> 3.5 s; 2,600 rows selection exact; 1/3 long greedy differed); N6.8 prefill staging done/enabled in 1m+4x262k (8.3k 8.24-8.31 -> 6.17-6.22 s; 64k 126.4 -> 57.9 s; 1M 3,088.9 -> 2,536.3 s), decode staging/cache open; N6.2 slot-cache prefill bit-exact enabled in three Mistral profiles (1.4k TTFT 1.78 -> 1.2 s, 8.3k 6.30 -> 5.92 s); host-KV decode graphs enabled in 4x262k+1M (4x262k single decode 10.40 -> 18.01 tok/s, 4x4 soak 87.2 -> 49.5 s, 35.82 tok/s aggregate; 1M short decode 17.97 tok/s, deep decode untested); N6.9 closed: MTP verify only while at most `FREETOKEN_SPEC_BS_MAX` (default 1) requests decode, else plain decode on a second captured decode graph; 4x4 soak 95.7 -> 59.0 vs 51.5 s off, 4-concurrent 4.64 vs 4.46 s (same answers), single 26.27 vs 18.15 tok/s (+45 %), residual N6.10 |
 | private agentic bench | not run (TESTED=0) |
 
 ### Locked model facts (short form; details + formulas in `REFERENCE-VLLM.md` / `REPO-MAP.md`)
@@ -291,12 +320,12 @@ list (`R0` is the fallback).
 ## Harness
 
 ```bash
-WORK=/home/cedric/.claude/projects/-home-cedric-Workspace-freetoken-rdna3-public/work/mistral5-nano
+WORK=~/work/mistral5-nano
 MODEL=/mnt/llm/models/mistralai/NemoChonk-Nano-95B-A7B-Preview
 
 # CPU tests on the mounted tree (fast iteration, no rebuild)
 docker run --rm --cpus 8 --memory 8g -w /src -e PYTHONPATH=/src/python \
-  -v /home/cedric/Workspace/freetoken-rdna3-public:/src:ro \
+  -v $PWD:/src:ro \
   --entrypoint python3 freetoken-rdna3:latest -m pytest -q -p no:cacheprovider tests/models/mistral5_nano
 
 # build image after a code change (when serve.sh/tests need the image tree)
@@ -306,7 +335,7 @@ docker build -f Dockerfile.rdna3 -t freetoken-rdna3:latest .
 docker run --rm --device=/dev/kfd --device=/dev/dri --security-opt seccomp=unconfined --ipc=host \
   --group-add "$(getent group video | cut -d: -f3)" --group-add "$(getent group render | cut -d: -f3)" \
   --cpus 8 --memory 40g -e HIP_VISIBLE_DEVICES=0 -e PYTHONPATH=/src/python \
-  -v /home/cedric/Workspace/freetoken-rdna3-public:/src:ro -v "$MODEL":/models/m:ro \
+  -v $PWD:/src:ro -v "$MODEL":/models/m:ro \
   --entrypoint python3 freetoken-rdna3:latest /src/rdna3/tests/shape_check.py
 
 # serve a profile (once created); check the launcher first
@@ -995,7 +1024,7 @@ Checkpoint download log: `$WORK/download.log`. Research docs: `$WORK/REFERENCE-V
   `journey.md` §62 and `changes-from-upstream.md` updated. Engine `_validate_kv_format` keeps duck-typed test
   configs working (`dtype`/`tp_info` optional).
 
-- [ ] **N4.5 — MTP depth-3 draft head (`spec/mtp`).**
+- [x] **N4.5 — MTP depth-3 draft head (`spec/mtp`).**
   *Ref:* `REFERENCE-VLLM.md` §8; `spec/mtp/proposer.py`, `models/gemma4/mtp.py`, `models/qwen3_5_moe/mtp.py`,
   O5; `docs/rdna3/options.md:184-190`.
   Implement `Mistral5MTPDraft` (`draft_config`, `check_source`, `load`, `forward_hidden`, `head_input`), its SDSA
@@ -1044,6 +1073,35 @@ Checkpoint download log: `$WORK/download.log`. Research docs: `$WORK/REFERENCE-V
   (`FREETOKEN_MTP`/`FREETOKEN_SPEC_VERIFY_M`) is wired for Qwen3.8's `model.mtp` head only. Serving MTP on TP=2
   needs a cross-rank draft/verify agreement design (and its tests) before the rollback/verify code can run in a
   Mistral profile; MTP stays off the profiles.
+  **Result (kept, opt-in, off by default; rebuild image `6aaed065e045`):** served MTP on TP=2 (`mistral5-nano-xtx-xt
+  -- --speculative-algorithm mtp --speculative-num-steps 3`, graphs on) after fixing a verify-logits corruption:
+  with `FREETOKEN_SPARSE_LOGITS=1`, `ParallelLMHead.forward` used `local=self.decode_local and batch.is_decode`, so a
+  verify batch (`phase == "verify"`, `is_decode` false) gathered full logits in the model and `SpecRunner.verify_step`
+  gathered them again; the second `gather_full`'s `[:, :vocab]` slice of the doubled tensor is a non-contiguous view
+  with row stride `2*vocab`, and `sampling.softmax` wrote its output rows at `row * 2*vocab` into a `vocab`-wide
+  buffer, overwriting model weights (rank 0's block-24 `o_proj.weight` turned NaN on the first temperature>0
+  request; every later answer was `<unk>`, greedy unaffected because `argmax` honors strides; 500s from a broken
+  patch were reverted). Fix: `ParallelLMHead.forward` treats `phase == "verify"` like a decode row
+  (`decode_rows = batch.is_decode or getattr(batch, "phase", None) == "verify"`, one line + comment in
+  `python/freetoken/layers/embedding.py`; `tests/layers/test_lm_head_dump.py` covers verify); the verify graph now
+  keeps local logits and the runner gathers once, contiguous, outside the graph. **Measurements on the rebuilt image
+  (`mistral5-nano-xtx-xt`, same image for both arms):** three fixed unique-tag greedy 128-token prompts (temp 0, low):
+  **26.57 tok/s** (27.08/25.10/27.54) with MTP vs **17.97** (17.81/18.00/18.11) without (**+48 %**); `quick_bench`
+  512-token decode 23.8 vs 18.0 tok/s, cold 8.3k read 6.05 vs 5.76 s, agent turn 0.97 vs 0.88 s, tool parsed both;
+  smoke **12/12** (temperature 0.6, `/v1/messages`, tools, streaming, concurrent_2), server log clean; 22,354-token
+  P1 cold read 32.6 s on the fresh kernel cache, then a second 22k cold read 15.5 s (1,439 tok/s) and the cached
+  sibling (22,336 cached tokens) TTFT **2.55 s** (planted code `7741-ALPHA` in content, follow-up 2.54 s), MTP prefix
+  resume PASS; 4x4 multi-turn soak 16/16 0 errors but **95.7 s vs 48.8 s** without MTP (verify runs 4 rows/request
+  for every concurrent request). RAM locked after `/health` **51.6 GiB** (50.5 without; whole GiB 52), after soak
+  51.9 GiB; VRAM min free during MTP soak **XTX 1.48 GiB / XT 0.70 GiB** (vs 2.32 / 1.46 without; single-request
+  runs min free XTX 2.88), peak used 22.50/23.98 GiB XTX (>=1 GiB XTX margin kept, XT 0.70). **Not bit-exact:**
+  greedy outputs differ from plain decode on 6/6 fixed prompts (first differing token 12-65 tokens; one 16-token
+  budget missed `DONE` content), `--speculative-num-steps 1` diverges at the same positions: batched verify rows
+  change bf16 `F.linear` sums with the row count (journey §63). Not agent-validated -> **off by default, not in the
+  profiles**; documented in `mistral5-nano.md` and `options.md` (Mistral MTP opt-in paragraph,
+  `FREETOKEN_SPARSE_LOGITS` verify note), `journey.md` §62, `changes-from-upstream.md`; tests: targeted CPU
+  123 passed/76 skipped after the fix. Report files `work/mistral5-nano/mtp-{final-smoke-report,decode-ab,final-decode-ab,off-final-decode-ab,greedy-on-final,greedy-off-final,greedy-k1,soak-report,soak-off}.json`,
+  `prefix-cache-mtp-report.json`, `ram-locked-mtp-final*.txt`, `vram-mtp-final*.txt`, logs `n45-mtp-{final,finaloff,k1}-serve.log`.
 
 - [x] **N4.6 — Concurrency and multi-agent profiles (`-4x262k`, agents).**
   *Ref:* `docs/rdna3/long-context.md`, Qwen 4x262k profile; `serve.sh --agents` limits.
@@ -1063,9 +1121,9 @@ Checkpoint download log: `$WORK/download.log`. Research docs: `$WORK/REFERENCE-V
   free 3.55 GiB / XTX 4.50 GiB. The 4x4 multi-turn soak was interrupted (server stopped cleanly) when the user
   paused the loop to run their bench; resume N4.6 after.
   **llm.sh / OpenCode profile (for the user's bench):** added `mistral5-nano-4x262k` to
-  `/home/cedric/llm/models.json` (id `mistral5-nano@4x262k`, aliases `mistral5`, `mistral`, `mistral5-nano`, `m5`,
+  `~/llm/models.json` (id `mistral5-nano@4x262k`, aliases `mistral5`, `mistral`, `mistral5-nano`, `m5`,
   serve profile `mistral5-nano-xtx-xt-4x262k`, ctx 262144) and the matching `llama-server` model entry to
-  `/home/cedric/.config/opencode/opencode.json` (`llama-server/mistral5-nano@4x262k`, text-only, reasoning,
+  `~/.config/opencode/opencode.json` (`llama-server/mistral5-nano@4x262k`, text-only, reasoning,
   tool calls, interleaved `reasoning_content`); `~/llm/ctl.py` now accepts a consolidated `params.json`
   checkpoint. The three Mistral profiles set `IMAGE=freetoken-rdna3:mistral5-dev` (built from the branch,
   image `b18a4e3d3831`, log `image-build-r22.log`) since `latest` predates the port. `llm.sh catalog`,
@@ -1203,6 +1261,13 @@ Checkpoint download log: `$WORK/download.log`. Research docs: `$WORK/REFERENCE-V
   after `/health`, short-turn VRAM min free 3.34/4.53 GiB. On the 1M profile with graphs: capture buckets 1-4 ok,
   short greedy decode **17.97 tok/s**, cold 8,331-token read 5.70 s TTFT, VRAM min free 1.62/2.65 GiB; deep-context
   1M decode still untested. Docs updated; docs check ok.
+  **Run 29 (N6.2 expert-cache sizing, rejected):** raising `--memory-ratio` 0.80 -> 0.86 on rebuilt image
+  `9a2f18c54411` grew the common expert cache **5,491 -> 6,426 slots (+17 %)** (rank 1 prefill headroom 3,745 ->
+  2,386 MiB), but fixed 128-token greedy decode did not improve (18.02 -> **18.07 tok/s**; runs 17.84/18.07/18.15 vs
+  17.80/18.11/18.30), and the first `quick_bench` cold 8,174-token read OOM'd rank 1 (`torch.OutOfMemoryError`, tried
+  240 MiB with 895 MiB free / allocator cap 19,342 MiB; backend worker exited; VRAM peak XTX 23.12/23.98 GiB = 0.86
+  free, XT 19.30/19.98 = 0.68 free). Rejected: keep `--memory-ratio 0.80`; decode is not limited by the expert-cache
+  slot count at this point. Logs `m62off/m62hi-serve.log`, `m62*/decode-ab.json`, `vram-m62*.txt`.
 
 - [x] **N6.3 — Documentation, profile table, `llms-full.txt`, full CPU suite.** (closed; `profiles.md` row left for its owner WIP)
   *Ref:* `AGENTS.md` rules, `docs/rdna3/mistral5-nano.md` (to write), `docs/rdna3/profiles.md`,
@@ -1407,6 +1472,53 @@ Checkpoint download log: `$WORK/download.log`. Research docs: `$WORK/REFERENCE-V
   graphs is still untested (the full 1M prefill itself was 2,536.3 s staged, N4.3).
   Decode staging/cache still open; this closes the prefill part of N6.8.
 
+- [x] **N6.9 — MTP concurrency policy and verify precision cost (follow-up to N4.5).**
+  *Ref:* N4.5 result; `spec_decode.py` (`rows_for`, `_rows_cap`, `draft_depth`, `SPEC_BS_MAX`), `scheduler._prepare_batch`
+  sets `batch.phase = "verify"` before `rows_for` (so `spec_m = rows_for(...) if batch.is_decode` takes the `else 1`),
+  `SpecRunner.verify_step`, `ParallelLMHead.forward`.
+  With the opt-in MTP head (`--speculative-algorithm mtp --speculative-num-steps 3`): one request decodes 26.57 vs
+  17.97 tok/s (+48 %), but four concurrent sessions' 4x4 soak took 95.7 s vs 48.8 s without it (16/16 both), and the
+  verify rows use batched bf16 `F.linear` sums whose row-count rounding makes greedy answers differ from plain decode.
+  Make the verify row count follow concurrency (one row or no drafts past one/two requests, without the scheduler's
+  phase overwrite dropping `rows_for`), so multi-request serving is never slower than without the head; measure a
+  4x4 soak A/B and a rule for when to enable the head. Also evaluate whether a bit-exact single-row/row-invariant
+  verify (or a small threshold) is worth it; keep MTP opt-in/off by default until the maintainers' benchmark
+  validates it or greedy answers match. *Acceptance:* interleaved 4-session soak A/B, greedy equality status, docs
+  updated.
+  **Result (kept, opt-in):** the scheduler now asks the proposer per decode batch (`MTPProposer.use_verify` ->
+  `SpecRunner.use_verify`; `Mistral5MTPDraft.verify_concurrency_cap = True`): verify only while at most
+  `FREETOKEN_SPEC_BS_MAX` requests decode (default 1), else a plain one-row decode step. The engine captures a
+  second target decode graph family (`self.decode_graph_runner`, `GraphRunner(init_attn_capture=False)` sharing the
+  SDSA capture scratch with the verify family; `graph_runner_for(batch)` picks it in `forward_logits` and
+  `scheduler.pad_batch`; both destroyed/recreated on shutdown and cache rebuild). Rebuilt dev image `9a2f18c54411`
+  (capture logs: verify pools 272/226 MiB incl. decode family + draft graphs, +88 MiB/rank over N4.5, VRAM at start
+  4,877/3,137 MiB free). Measured same image: single-request fixed 128-token greedy prompts **26.27 tok/s**
+  (26.28/25.16/27.38) vs **18.15** (18.15/18.17/18.12) off (+45 %); fixed 4-request 64-token concurrent workload
+  **4.64 s vs 4.46 s** off (~4 %, outputs identical across arms); 4x4 soak **59.0 / 59.2 s vs 51.5 s** off (16/16,
+  0 errors both, from **95.7 s** before the fallback; residual gap is the loaded head's VRAM: expert cache 5,211 vs
+  5,533 slots, and draft prefill of prompt chunks; first soak on the fresh image cache 90.9 s incl. 21 s first
+  compile); smoke **12/12**; concurrent then single requests fine; RAM locked after `/health` **51.8 vs 51.5 GiB**;
+  VRAM min free during soak **XTX 1.84 / XT 0.90 GiB** vs 3.28 / 2.39 GiB off. Greedy equality unchanged: single-
+  request verify answers still differ from plain decode (batched bf16 `F.linear` row sums; k=1 same); concurrent
+  fallback steps reproduce plain decode answers exactly on the fixed workload. Rule: keep MTP off by default/outside
+  profiles until the maintainers' benchmark accepts it; when opted in, it verifies only for single-request
+  decoding (`FREETOKEN_SPEC_BS_MAX`, default 1) and falls back to the decode graph otherwise. CPU tests: new
+  `test_mtp_proposer_verify_concurrency_cap`; `tests/engine tests/scheduler tests/spec tests/layers` 409 passed /
+  80 skipped, Mistral model/MTP subset 63 passed. Files `n69*-serve.log`, `n69final-decode-ab.json`,
+  `n69off-decode-ab.json`, `n69final-concurrent-mtp.json`, `n69off-concurrent.json`, `n69*-soak-report.json`,
+  `ram-locked-n69*.txt`, `vram-n69*.txt`. Docs `mistral5-nano.md`, `options.md` (MTP paragraph),
+  `journey.md` §62, `changes-from-upstream.md`; N6.10 added for the residual footprint/prefill gap.
+
+- [ ] **N6.10 — MTP draft head footprint and prompt-prefill cost at concurrency (follow-up to N6.9).**
+  *Ref:* N6.9 result; `models/mistral5_nano/mtp.py` (resident expert banks), `spec/mtp/proposer.py`
+  (`on_prefill` drafts the whole prompt chunk), engine cache plan (expert cache 5,533 -> 5,211 slots with the head).
+  With MTP loaded (opt-in), the 4x4 soak is still 59.0 s vs 51.5 s off and the fixed 4-request workload 4.64 vs
+  4.46 s: the loaded head costs ~0.8 GiB/rank resident VRAM (fewer expert slots) and runs its draft prefill over
+  every prompt chunk even when concurrent sessions will use the plain decode fallback. Evaluate making the MTP
+  expert banks offload/host-resident or smaller, skipping the draft prompt prefill while more than
+  `FREETOKEN_SPEC_BS_MAX` requests are active (target verify stays exact either way), and measuring an interleaved
+  4x4 soak A/B and single-request decode A/B; keep it opt-in/off by default until the benchmark validates the head.
+  *Acceptance:* soak gap closed or documented with numbers; tests; docs.
 - [ ] **R0 — Permanent fallback (NEVER CHECK).**
   When every open task is done or blocked on the user: re-test three previously rejected pistes with current
   knowledge, and add at least one genuinely new piste (perf, precision, stability or robustness) to the right phase.
@@ -1429,6 +1541,7 @@ serial expert load, `--cuda-graph-max-bs 0`, `serve.sh` + `rdna3/bench/quick_ben
 | VRAM peak | XTX / XT during quick_bench | XTX 21.13/23.98 GiB used, min free 2.85 GiB (start 18.0 used); XT 17.97/19.98 GiB, min free 2.02 GiB (start 15.0 used); both 100 % busy on one request |
 | private bench | user's | not run |
 | smoke | API/chat/tools/thinking/streaming/multiturn/concurrency | 12/12 PASS (`work/mistral5-nano/smoke-report.json`) |
+| MTP opt-in (`--speculative-algorithm mtp --speculative-num-steps 3`, off by default) | rebuilt image `9a2f18c54411`, 3 fixed 128-token greedy prompts / fixed 4-request concurrent / 4x4 soak | decode 26.27 vs 18.15 tok/s (+45 %); fixed 4-request 4.64 vs 4.46 s (outputs identical, fallback decode); 4x4 soak 59.0 vs 51.5 s (16/16 both; 95.7 before the concurrency fallback); RAM locked 51.8 vs 51.5 GiB; not bit-exact for single-request verify; 22k cold read 15.5 s, cached 22.3k TTFT 2.55 s (earlier build); see N4.5/N6.9 |
 
 - **D6 (N4.2)**: GDP hybrid-radix snapshots are written inside the exact recurrent prefill kernel after all 3
   Householder steps at the scheduler's 64-token boundary, plus the raw conv window ending at boundary-1; the
@@ -1456,6 +1569,32 @@ serial expert load, `--cuda-graph-max-bs 0`, `serve.sh` + `rdna3/bench/quick_ben
   BV=8 is bit-exact and becomes the default; `FREETOKEN_MOE_MISS_READS` for the Mistral MXFP4 decode kernel is
   bit-exact (test passed). Dense-weight widening (`FREETOKEN_MISTRAL_WIDEN_DENSE`) measured +2.5 % decode within
   noise with a 360-slot cache loss and was removed.
+
+- **D10 (loop run 27, N4.5)**: MTP decoding on TP=2 is served as an **opt-in** via
+  `-- --speculative-algorithm mtp --speculative-num-steps 3` (not in the profiles, off by default). It requires
+  `ParallelLMHead.forward` to keep verify-step logits local under `FREETOKEN_SPARSE_LOGITS`
+  (`phase == "verify"` counted as decode rows); before that fix a verify batch gathered full logits in the model and
+  `SpecRunner.verify_step` gathered a second time, whose non-contiguous slice (row stride `2*vocab`) made
+  `sampling.softmax` write out of bounds into model weights on the first temperature>0 request (all later answers
+  `<unk>`). With the fix: +48 % single-request decode (17.97 -> 26.57 tok/s on fixed 128-token greedy prompts),
+  quick_bench 512 18.0 -> 23.8 tok/s, 22k cold read 15.5 s, cached prefix TTFT 2.55 s, smoke 12/12, soak 16/16
+  0 errors; RAM locked 51.6 GiB (+1.1 GiB), VRAM min free XTX 1.48 / XT 0.70 GiB during the MTP soak, and the 4x4
+  soak is ~2x slower (95.7 vs 48.8 s) because verify runs four rows per request for every concurrent request.
+  Not bit-exact: greedy differs from plain decode on the fixed prompts (with k=1 too) because batched verify rows
+  change bf16 `F.linear` sums with the row count; off by default until the maintainers' benchmark accepts it.
+  Shared file touched: `python/freetoken/layers/embedding.py` (its prior committed changes kept intact); follow-up
+  concurrency/precision policy is N6.9.
+
+- **D11 (run 28, N6.9)**: MTP concurrency policy uses the existing `FREETOKEN_SPEC_BS_MAX` (default 1) through the
+  proposer (`Mistral5MTPDraft.verify_concurrency_cap` -> `MTPProposer.use_verify` -> `SpecRunner.use_verify`): a decode
+  batch of more than that many requests runs a plain one-row decode step. The engine captures a second decode graph
+  family (`decode_graph_runner`; the verify runner initializes the backend capture scratch with rows_per_req=k+1 and
+  the decode runner reuses it with `init_attn_capture=False`), picks it in `forward_logits`/`scheduler.pad_batch` via
+  `graph_runner_for`, and destroys/recreates both on shutdown/rebuild. Kept opt-in/off default; greedy verify outputs
+  remain non-bit-exact (batched bf16 `F.linear` sums), concurrent fallback matches plain decode outputs. Measured on
+  rebuilt image `9a2f18c54411`: 26.27 vs 18.15 tok/s single (+45 %), 4.64 vs 4.46 s fixed 4-concurrent (identical
+  outputs), 59.0 vs 51.5 s 4x4 soak (16/16, 0 errors; was 95.7 s), RAM 51.8 vs 51.5 GiB, VRAM min free soak XTX
+  1.84 / XT 0.90 GiB (vs 3.28 / 2.39). Residual soak gap tracked in N6.10.
 
 ## Journal
 
@@ -1596,3 +1735,207 @@ serial expert load, `--cuda-graph-max-bs 0`, `serve.sh` + `rdna3/bench/quick_ben
   to pause for their benchmark. Resume: rebuild image, start `mistral5-nano-xtx-xt` with
   `--speculative-algorithm mtp --speculative-num-steps 3` (manual args) and test draft loading, verify graphs,
   greedy equality and tok/s; nothing was running on the GPUs when paused.
+
+- Loop run 27 (2026-12-18 UTC): N4.5 closed (served MTP on TP=2, opt-in/off by default) and a sampling corruption
+  fixed. First served MTP start (`--speculative-algorithm mtp --speculative-num-steps 3`) reached `/health` and
+  greedy decode matched ~18 tok/s -> 26 tok/s, but the first temperature>0 request returned garbage and every later
+  request `<unk>`: debug runs isolated a double `gather_full` on verify rows with `FREETOKEN_SPARSE_LOGITS=1`
+  (`ParallelLMHead.forward` used `batch.is_decode`, false for `phase == "verify"`, so the model gathered full logits
+  and `SpecRunner.verify_step` gathered again; the second slice is non-contiguous with row stride `2*vocab`, and
+  `sampling.softmax` wrote rows at `row*2*vocab` into a `vocab`-wide `probs`, corrupting rank 0's block-24
+  `o_proj.weight` with NaN; greedy used `argmax` so it was unaffected). Fixed in
+  `python/freetoken/layers/embedding.py` (`decode_rows = batch.is_decode or getattr(batch, "phase", None) ==
+  "verify"`) and `tests/layers/test_lm_head_dump.py` covers the verify phase; temporary debug edits reverted;
+  rebuilt dev image `6aaed065e045` (build logs `image-build-r24/r25.log`). Validated on the rebuilt image
+  (`mistral5-nano-xtx-xt`): smoke 12/12 including temperature 0.6 and `/v1/messages`, 22k prefix-cache check PASS
+  (22,336 cached tokens TTFT 2.55 s, code `7741-ALPHA`, follow-up 2.54 s; second 22k cold read 15.5 s / 1,439 tok/s),
+  `quick_bench` 512-token decode 23.8 vs 18.0 tok/s, cold 8.3k read 6.05 vs 5.76 s, agent turn 0.97 vs 0.88 s;
+  three fixed 128-token greedy prompts 26.57 vs 17.97 tok/s (+48 %; k=1 arm 24.93); 4x4 soak 16/16 0 errors but
+  95.7 s vs 48.8 s (MTP vs off), RAM locked 51.6 vs 50.5 GiB, VRAM min free XTX 1.48 / XT 0.70 GiB during the MTP
+  soak (2.32 / 1.46 off). Greedy answers differ from plain decode on the fixed prompts (k=1 same), due to batched
+  bf16 `F.linear` row-count sums: not bit-exact, not agent-validated, stays off by default and outside the profiles;
+  documented in `mistral5-nano.md`, `options.md` (Mistral MTP paragraph + `FREETOKEN_SPARSE_LOGITS` note),
+  `journey.md` §62, `changes-from-upstream.md`; `llms-full.txt` regenerated and docs checks run. Added N6.9 (MTP
+  concurrency policy / precision cost) and D10. Servers stopped; nothing running. Next: N6.9 or remaining P6/N6.2,
+  N6.8 decode cache, and N4.5 enablement only after the maintainers' benchmark.
+
+- 2026-12-26: decode census after graphs (never redone since the eager one): ~5,800 launches and ~40 ms a token outside
+  experts/SDSA/all-reduces. `FREETOKEN_MISTRAL_FUSED=1` (off by default, uncommitted): `quick_bench` decode 18.6 ->
+  66.5 tok/s, eight unrelated prompts 64.5-68.1; with MTP 2 steps 71.7 and 72.0-85.2 (3 steps slower on most prompts).
+  Step ~14 ms; part costs before the SDSA fusion (part run twice in the served step): SDSA 4.0, experts 1.7,
+  all-reduces 1.0 ms. MTP round 24.2 ms: verify 18.4, chain 1.95, extend 3.3. Expert misses 4-18 %, ~1.4 ms per missed
+  expert a layer, so a 3-bit quant that fits VRAM is not a decode lever. Precision: default path ranks first 98.4 %
+  (MTP 98.2 %) of the fused greedy tokens, ~98.9 % of its own; soaks 20/20. Not agent-benchmarked. Files in
+  `work/mistral5-nano/perf-1226/`; census scripts in `kernels_exp/mistral5-perf/`.
+  Next: prefill (1,916 tok/s cold 8.3k; chonk.cpp publishes 3,900-4,300 at 32k on a 3090), a smaller draft head
+  (`--speculative-token-map`), one all-reduce for the routed branch and the mixer.
+
+- Loop run 29 (2026-12-18 UTC): N6.2 experiment (expert-cache sizing via `--memory-ratio`) — rejected. On rebuilt
+  image `9a2f18c54411` at 0.80 the plan resolved 5,491 common slots (prefill headroom rank1 3,745 MiB); at 0.86 it
+  resolved 6,426 slots (+17 %, headroom 2,386 MiB) but fixed 128-token greedy decode stayed flat (18.02 -> 18.07
+  tok/s; runs 17.84/18.07/18.15 vs 17.80/18.11/18.30; baseline quick_bench on 0.80 18.1 tok/s decode / 5.82 s cold
+  8.3k / 0.91 s agent turn), and the 0.86 arm's first `quick_bench` cold read (8,174 tokens, 8,192 chunk) hit
+  `torch.OutOfMemoryError` on rank 1 (tried 240 MiB, 895 MiB free, cap 19,342 MiB) and exited the backend worker;
+  VRAM peak XTX 23.12/23.98 GiB (min free 0.86), XT 19.30/19.98 (0.68). Kept `--memory-ratio 0.80`; no code change;
+  files `m62off/m62hi-serve.log`, `m62*/decode-ab.json`, `vram-m62*.txt`; crashed container stopped, no server left.
+  Next: N6.10 (MTP head footprint/draft prefill) or N6.8 decode cache / remaining N6.2 levers; P5 still gated on
+  text being fast.
+
+- Loop run 28 (2026-12-18 UTC): N6.9 closed (MTP concurrency fallback). `MTPProposer.use_verify` /
+  `SpecRunner.use_verify` + `Mistral5MTPDraft.verify_concurrency_cap=True` make the scheduler keep verify only while
+  at most `FREETOKEN_SPEC_BS_MAX` requests decode (default 1) and run a plain one-row decode step otherwise; the
+  engine captures a second decode graph family (`decode_graph_runner` via `GraphRunner(init_attn_capture=False)`,
+  sharing the SDSA capture scratch; `graph_runner_for` in `forward_logits`/`scheduler.pad_batch`, both runners
+  destroyed/recreated on rebuild/shutdown), with a CPU test (`test_mtp_proposer_verify_concurrency_cap`). A debug
+  detour validated the initial cause (verify ran 4 rows for every concurrent request) and the first fix (mounted
+  tree: soak 49.9 s vs 48.8 off; rebuilt image fresh kernel cache first soak 90.9 s incl. a 21 s first compile, warm
+  59.0-59.2 s vs 51.5 off). Measured on rebuilt image `9a2f18c54411`: fixed 128-token greedy 26.27 vs 18.15 tok/s
+  (+45 %), fixed 4-request 64-token workload 4.64 vs 4.46 s (identical outputs), 4x4 soak 59.0 vs 51.5 s (16/16,
+  0 errors both, 95.7 s before), smoke 12/12, RAM locked 51.8 vs 51.5 GiB, VRAM min free soak XTX 1.84 / XT 0.90 GiB
+  (3.28/2.39 off); residual from loaded head VRAM (expert cache 5,211 vs 5,533) and draft prompt prefill -> N6.10;
+  greedy verify still non-bit-exact (opt-in/off default). Tests: engine/scheduler/spec/layers 409 passed/80 skipped,
+  models subset 63 passed; docs (`mistral5-nano.md`, `options.md`, `journey.md` §62, `changes-from-upstream.md`) +
+  llms-full regenerated + docs check. Servers stopped; nothing running.
+
+- Night 2026-12-26 (user: whole night on both cards, max decode/prefill gains, no judge). All uncommitted, behind
+  `FREETOKEN_MISTRAL_FUSED=1`. Served numbers, mean of 8 varied prompts (256 tokens, greedy) after each step:
+  prefill kernels: cold reads 6.9k-62k tokens at 4,060-4,270 tok/s (1,460 before); decode plain 65 -> 73 -> 76 -> 102.5;
+  MTP 2 steps 78 -> 85 -> 90 -> 113. Steps: new GEMV tiles + one-launch expert projections; draft head read from an MXFP4
+  copy and rescored (`head_top1`, draft head 1.2 -> 0.35 ms a read); experts routed before the mixer, missing ones copied
+  by 16 programs of the mixer's GEMV launch (`FREETOKEN_MISTRAL_EARLY_ROUTE`, +1-3 %); `FREETOKEN_INT8_DENSE=1` now works
+  for this model (int8 rows, HIP GEMV `csrc/jit/mistral5_int8.cuh`: GDP projection at 3 rows 99 -> 40 us; 2.06 GiB a card
+  freed, expert slots 5,129 -> 6,832; router gate and latent down stay BF16). Weight rounding error of the int8 rows:
+  0.9 % rms (4 dense FFN w2 1.55 %), against 2.7 % for the E4M3 recipe of the checkpoint. Guard (`work/mistral5-nano/perf-1226/guard.py`:
+  arithmetic, facts, needles at 6k/30k tokens, code, tool calls) 25/25 with int8 plain, int8 MTP, BF16 MTP.
+  Settings: `FREETOKEN_PREFILL_CACHED_MAX=1024 GPU_MAX_HW_QUEUES=8 FREETOKEN_HOST_ALLREDUCE_MID_MB=112 FREETOKEN_DMA_ALLREDUCE=0`,
+  `--moe-prefill-hit-d2d`.
+  Then: the draft's extend never ran in its graph (spec/mtp/proposer.py looked up `padded` in a map keyed (batch, rows), since
+  dacac5f): fixed, MTP 113 -> 127. `FREETOKEN_MOE_DMA_MISSES=1` (kernel/expert_dma.py, csrc/jit/expert_dma.cuh): the missing
+  experts cross on the two copy engines, driven by a host thread the GPU rings through a mailbox in host memory, while the
+  mixer and the shared expert run: 126.5 -> 134.2 with one engine, 136.6 with two; guard 25/25 (seeds 3, 4), copied bytes
+  checked in kernels_exp/mistral5-perf/dma_bench.py (4,200 plans a card, 0 wrong). Test files 101/101 on each card.
+  **Server crash on short reads, avoided (cause below the spill not found).** Illegal GPU access just after reads of ~50 new
+  tokens over a cached prefix, about one server start in two (5 of 10 with `tail.py`). Chain: `qsa_sparse_paged_attention`
+  in its 32-512-row profile (32-token tiles, two stages, 129 VGPRs spilled, 516 B of scratch a lane) returns NaN in 16
+  fixed columns of a few rows, one call in ~1,000, on the 7900 XTX only (it follows the card, not the rank) -> NaN stream ->
+  expert ids out of range -> bad address. Same inputs, same softmax sums, the same call repeated at once is right (0 wrong in
+  ~68,000 repeats). NOT the cause: memory-ratio 0.83, --moe-prefill-hit-d2d, the DMA misses, the MTP head, the mid all-reduce,
+  HSA_NO_SCRATCH_RECLAIM / async reclaim, 4 or 8 HIP queues; not reproduced alone (poisoned scratch, cold caches, a second
+  queue with scratch). Fix: `FREETOKEN_QSA_NO_SPILL` (on with MISTRAL_FUSED): 16-token tiles, one stage, 0 B of scratch, also
+  18-25 % faster from 54 rows. After it: 9 starts of 9 stand (tail, tail54, guard), 0 kernel faults, 151/151 tests a card.
+  Decode's profile (92 B of scratch before) was never wrong: 0 of 33,753 calls a card. The Qwen profiles use the same kernel
+  with the old profile (off there): the journey's rare start fault on the XTX may be this one; not measured.
+  Second crash fixed: a prefill chunk of 1-16 rows handed the fp32 latent to the BF16 prefill expert kernel.
+  Indexer scores in HIP (`kernel/sdsa_score.py`, decode): 610 -> 45 us a layer at 186k keys, decode there at T 0.6
+  90.8 -> 125.1 tok/s. `--memory-ratio 0.83` (7,252 slots): 138.7-140.3 greedy, 132 at T 0.6; 0.86 leaves 571 MiB on the XT.
+  Cold reads (int8, MTP, 0.83): 6.7k 3,732, 32k 3,773, 56k 3,687, 112k 3,162, 199k 2,735 tok/s.
+  Conversations at once (no MTP head, short prompts, each / total): 1 102, 2 91/183, 4 62/250, 6 38/229, 8 24/192; no error.
+  At 8 the missing experts saturate PCIe (17 of 39 ms a step), so 4 is the best total. MTP beyond one conversation: no gain.
+  Rejected: next-layer routing prediction (finds 66 % of the misses, +50 % copies on a full link), TP split 0.58, 3 drafts.
+  **Second half of the night: long reads.** `-1m` before the kernels below: 906,272 tokens cold in 596.6 s (1,519 tok/s, 410
+  before), planted code found, decode 79-130 tok/s there (1.7 before), follow-up first token 2.86 s. `-4x262k`: 7.3k-50k
+  reads 3,469-3,807, four conversations 57 each / 229 total. Neither profile re-run since.
+  Selection of the 2,048 keys in HIP: one-pass top-k (`kernel/sdsa_topk.py`, the bits of `qsa_block_topk`; 0.418 -> 0.155 s a
+  chunk at 262k keys), chunk scores (`sdsa_scores_chunk`, 0.81 -> 0.345 s), each rank selects half of the rows and they
+  exchange (`FREETOKEN_SDSA_SPLIT_SELECT`): 203k tokens at 3,848 tok/s instead of 2,735.
+  All-reduces under the experts (`ops.SideReduce`, `FREETOKEN_MISTRAL_AR_OVERLAP`): the routed experts only read the block's
+  input, so the mixer's sum and the shared expert's run on a stream of their own meanwhile: 4,100 -> 4,645.
+  The draft head's prefill stops at its K/V (`FREETOKEN_MTP_PREFILL_KV_ONLY`): 95 -> 20 ms a chunk, same acceptance.
+  `FREETOKEN_DMA_ALLREDUCE=out`: 50 MB in 4.2 ms against 6.2 with experts crossing PCIe, 4,603 -> 4,914 on the same prompt,
+  with the selection's exchange on the same path 4,971, with the experts' first projection cut at 65 % 5,014.
+  Final tree: 31k 5,111, 65k 5,153, 106k 5,113, 171k 4,982 tok/s.
+  Learnt on the way (benches: `kernels_exp/mistral5-perf/{ar_bench,ar_contend,gdp_contend}.py`): (1) a kernel copies to host
+  memory at 14-18 GB/s, a copy engine at 26, a kernel reads it at 28; (2) `hipMemcpyBatchAsync` fills both copy engines, a
+  D2H then waits for the whole batch; (3) HIP binds a stream to an engine each time it goes from idle to busy
+  (`AMD_LOG_LEVEL=4 AMD_LOG_MASK=1792` prints it), so the all-reduce asks which engine the experts got and takes the other;
+  (4) copies submitted late from a host thread deadlock: they land behind HIP copies that wait for them; queue everything
+  in program order; (5) any other running dispatch, one sleeping wave or a pending `hipStreamWaitValue64` included, makes the
+  GDP recurrence (few long waves) 2.7x slower: long waits must be HIP events.
+
+#### End of the night: experts in HIP, copies, FP8 K/V (served, two cards, seeds 72 and 74)
+
+- Expert GEMMs in HIP (`kernel/mistral5_experts.py`): fp16 weights and activations, core in assembly. Dual issue (VOPD) is
+  worth it after all, the earlier "+10 %" was a wrong bench: two dot2 are issued together only when neither waits for the
+  sums of the four instructions before (2 sums in flight 15 T op/s, 4: 29, 8: 53, 16: ~60 on the XTX). The compiler forms
+  the pairs for fp16, never for bf16. Scalar loads: the number of missing requests limits, not the bytes. Served +3.3 %.
+- Resident experts read from their slots instead of gathered into the staging buffer: same speed, one step less.
+- The host waited for the GPU at every layer (a masked index in the buffer invalidation): gone, 1,408 -> 257 ms a chunk of
+  host time, the wall unchanged (the GPU was the limit).
+- Slot cache filled evenly at start (`FREETOKEN_MOE_WARM_PART`): first reads +8-10 %.
+- An all-reduce sent beside a GEMM did not move at all: the kernel that reads host memory got no waves. The copy engine now
+  brings the bytes back too (`FREETOKEN_DMA_ALLREDUCE_SWAP`): 1,471 -> 1,402 ms a chunk. Expert copies in one batch on the
+  other engine (`FREETOKEN_PREFILL_EXPERT_BATCHES`): neutral, the link itself is full (570 MiB a layer).
+- The shared expert's activation took 56 ms a chunk in torch ops: one Triton kernel, -> 1,344 ms.
+- 16k chunks: +4-5 % once the all-reduces were fixed, and 0.5 GiB left on the XT: 8k kept.
+- FP8 K/V (`--kv-cache-dtype fp8_ds_mla`, the reference's own format; N4.4 measured a lower NLL than BF16) in the fused paths,
+  with `kernel/sdsa_attend.py`: 16.3 -> 4.35 ms (XTX), 19.2 -> 4.1 ms (XT) a layer of 8,192 rows, error against exact math
+  1.7e-3 (Triton fp8 1.9e-3). 773 more expert slots (7,251 -> 8,024). Served: 6,070-6,710 tok/s cold, decode ~144, guard 25/25.
+
+#### Morning: GDP blocks, heads swapped instead of sums (served, two cards, FP8 K/V, cold reads of 7k / 24k / 58k / 74k / 104k)
+
+- GDP recurrence in HIP by blocks of 4 tokens (`kernel/gdp_blocks.py`, `FREETOKEN_GDP_BLOCKS`): the 12 reflections of 4 tokens
+  applied at once through a precomputed 12x12 triangle inverse. 8,192 tokens 4.9 -> 2.4-2.6 ms, error against fp64 1.66e-3 for
+  both kernels. Nothing may go through SGPRs, and the vectors stay packed in bf16 or the kernel spills (9 ms).
+  Served 6,498 / 6,711 / 6,294 / 6,066 / 6,433 -> 6,915 / 7,194 / 6,709 / 6,522 / 6,880.
+- Expert core with 8 rows x 16 inputs in flight: 4-9 % on the first projection alone, served neutral. Kept.
+- SDSA prompt projections and norm fused (`sdsa_prefill_fused`): 7,230 / 7,400 / 6,925 / 6,749 / 6,965.
+- The missing experts are contiguous: a batch is 6 copies of up to 260 MB, so nothing can slip in between. Cut in 4 MB pieces,
+  they pause while the caller waits for a message (`FREETOKEN_PREFILL_EXPERTS_YIELD`). Pausing for every message is worse: a
+  message sent beside a computation leaves the link half empty (timeline 1,084 ms a chunk against 1,061). Served neutral.
+- GDP mixers swap their heads' outputs (11-14 MB) and each rank runs the whole output projection, instead of summing 50 MB
+  (`FREETOKEN_GDP_GATHER`; both cards give the same bits for a GEMM, checked on 9 lengths). Served 7,650 / 7,928 / 7,246 /
+  7,200 / 7,549, guard 25/25. Cost: 7,915 expert slots instead of 8,024. The other rank's columns wait in host memory until
+  every layer is loaded: placed one by one they fragmented the allocator (7,624 slots).
+- `--max-prefill-length 12288` with `--memory-ratio 0.81`: **7,806 / 8,356 / 8,198 / 8,050 / 7,861**, decode unchanged (142 mean
+  greedy, 136 at T 0.6), VRAM peak XT 19,051 / XTX 23,105 MiB (18,952 / 22,361 with 8k at 0.83). The recommended setting now.
+  16k chunks brought nothing more (measured before the swap of the heads).
+- Soak on this code: 2 starts at 8k/0.83, 1 at 12k/0.81: 25/25 checks, 0 wrong answers, 0 kernel faults; 185k tokens at 7,707.
+- `-1m`: 900,428 tokens cold in 226 s (3,981 tok/s, 1,519 earlier in the night), planted code found, decode 116-129 there.
+  `-4x262k`: 131 alone, 56 each / 226 total for four; four 15.6k prompts read together in 11.8 s.
+- Conversations at once without the head (each / total): 1 113, 2 94/188, 4 66/265, 6 46/275, 8 36/291.
+- Tests: 167 of the Mistral files, then 14 new ones for the prompt kernels (`tests/kernels/test_mistral5_prompt_kernels.py`).
+- First request after a start: 7.3 -> 2.0 s. The API process loaded its own tokenizer at that moment (5 s for the Tekken
+  vocabulary); it now does during the engine's load, for every model (`tests/server/test_frontend_warm.py`).
+- Open: At 12k the dense products
+  are the largest part of a chunk; next candidates: streams 42 ms, key selection 49, routing 35, alignment 23, convolution 25
+  (a chunk of 8k, 1,061 ms).
+- fp8 K/V in host memory (`--kv-cache-dtype fp8_ds_mla` with `FREETOKEN_SDSA_KV_HOST=1`, refused before): codes in RAM, scales
+  in VRAM, half the PCIe traffic and half the staging buffer. `-4x262k` with 12k chunks at 0.81, BF16 -> fp8: cold reads
+  7,539 / 6,933 / 6,624 / 6,928 -> 8,491 / 7,812 / 7,416 / 7,871; four conversations 53.9 -> 58.7 each on short prompts,
+  47.9 -> 54.5 with 15.6k tokens of context each; guard 25/25; RAM locked 62.3 GiB after requests (66.5-70 before).
+  Without the MTP head: 110 alone (127 with), four at 67 / 61 each (59 / 54.5 with). `-1m`: 173k tokens at 7,433.
+- Prefill runs at both cards' power cap (261 W and 294 W, 90 % of the defaults, set by the user in LACT): 2.4-2.7 GHz against
+  3.1-3.2 in decode. Not touched. What removes work counts more than what removes stalls.
+- Routing pieces alone, 8,192 rows on the XTX: router GEMM 0.75 ms, latent projection 0.53, top-k 0.17, alignment 0.15.
+  Merging the two GEMMs would give ~13 ms a chunk (1 %). `streams` is at the memory bandwidth (~0.5 ms a launch).
+- To do with the profiles: `ram_kv_bytes` in `rdna3/serve.sh` counts 8,192 bytes a token and card, fp8 takes 4,096.
+- Dense GEMMs already run at 90-102 Tflop/s (XTX) and 80-90 (XT): a kernel of our own brings nothing. Prompt experts: 64 routes
+  an unpack, slices that stay in the last cache, wider workgroups: all slower or equal, reverted. 16k chunks at 0.80: no gain.
+  A 12k chunk's timeline (1,422-1,453 ms, both cards balanced) has no stall left above ~2 % (the latent all-reduce wait).
+- Decode at four conversations: ~2.45 missing experts a layer and step (1: 0.15, 2: 0.65). No copy at all: 78 tok/s each
+  against 64; copies doubled: 41.5. More slots is the lever: the 1M pool's index rows, scales and staging could be lent.
+- Decode experts in one launch (`kernel/mistral5_expert_step.py`, `FREETOKEN_MISTRAL_EXPERT_STEP`, on with
+  `FREETOKEN_MOE_DMA_MISSES`): alone 34.7 us a layer against 38.2 on the XTX for one row, equal from three rows. Served on
+  `-4x262k` with the head, on / off, one run each: 127.0 / 117.9 alone (117.9 is low: 127.2 the day's earlier run),
+  60.8 / 56.9 at four, 56.3 / 54.7 with contexts. Guard 25/25 on `-4x262k` and `mistral5-nano-xtx-xt` (139 mean greedy, 135
+  at T 0.6, cold 7,518 / 7,639 / 7,828).
+- **Slow mode, solved.** Cause: the scheduler's own GPU stream waits on the engine's while the decode graph runs, and that
+  waiting hardware queue slows the graph (15.3 ms instead of ~8.7). Live switch on a slow server: 61 -> 111 tok/s, back to
+  61. Fix: `FREETOKEN_SCHED_ONE_STREAM`, on with the fused kernels; 0 slow start of 13. journey.md section 63.
+- **Stray prefetch, fixed.** Trunk layer 27 prefetched the MTP bank (slot 28) after each long chunk and nobody waited for it:
+  2-4 experts overwritten after 4 of 12 prompts on the XTX alone, none on two cards. `moe_layer_order` now lists the 28
+  trunk layers.
+- The plain-decode graphs beside the MTP head are padded with a one-row request (crash when the number of running requests is
+  not a captured graph size).
+- Fused is the normal version: its settings are in the three two-card profiles, `-fast` is gone. New one-card profiles
+  `mistral5-nano-xtx` and `mistral5-nano-xt`; `serve.sh --check` suggests them; `--no-mtp` works for this model.
+- **GPU page fault at the first long prompt, fixed** (`side_stream`, `prime_streams`, `map_ahead`): journey.md section 64.
+- **Freeze in a decode step on one card, fixed**: the sparse attention over fp8 K/V spilled registers (260 bytes a lane),
+  on two cards too. 8-token tiles, 4 warps in the merge, `tests/kernels/test_qsa_no_spill.py`: section 65. One card's
+  prompts use the HIP attention in two launches of 8 heads.
+- State after both, one image, guard 25/25 on the five profiles: two cards 138-150 tok/s, prompts 5,870-8,220; XTX
+  86-92, 3,640-4,160; XT 73-81, 3,380-3,830. RAM 54 / 63 (4 x 262k and 1M) / 52 GiB.
+- The five profiles no longer name an image: they run `freetoken-rdna3:latest` like the others.
+- Not converted to `side_stream`: `dma_allreduce.py`, `weight_stream.py`, `row_store.py`. Qwen's attention profiles still spill.
+- Latent, not reached by the profiles: the 4,096-signal ring of `CopyQueue::take` (`ordered_copy.cuh`) has ~2 % margin at
+  split 0.55 and could hang at a rank-0 share of about 0.67 or more.

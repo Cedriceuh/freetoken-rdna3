@@ -26,6 +26,8 @@ from typing import TYPE_CHECKING, List
 
 import torch
 from freetoken.core import Batch, get_global_ctx
+from freetoken.kernel.sdsa_attend import MAX_HEADS, sdsa_attend
+from freetoken.kvcache.format import FP8_DS_MLA, NONE
 from freetoken.spec_decode import SPEC_MS, rows_of
 
 from .base import AttentionSpec, BaseAttnBackend, BaseAttnMetadata
@@ -37,7 +39,32 @@ if TYPE_CHECKING:
 _INDEXER_SCORE_BYTES = 128 << 20
 # FREETOKEN_SDSA_PREFILL_TRITON=1: prefill indexer scoring reads the paged 132-byte slab in a Triton
 # kernel with bf16 tensor-core dots and fp32 accumulation instead of gathering fp32 K rows in torch.
-_SDSA_PREFILL_TRITON = os.environ.get("FREETOKEN_SDSA_PREFILL_TRITON", "0") == "1"
+_SDSA_PREFILL_TRITON = os.environ.get("FREETOKEN_SDSA_PREFILL_TRITON") == "1"
+# With FREETOKEN_MISTRAL_FUSED=1, unless the line above is set: HIP kernels for a prompt chunk's scores and top-k
+# (kernel/sdsa_score.py, sdsa_topk.py).
+_PREFILL_SELECT = (getattr(torch.version, "hip", None) is not None and os.environ.get("FREETOKEN_MISTRAL_FUSED") == "1"
+                   and "FREETOKEN_SDSA_PREFILL_TRITON" not in os.environ)
+_SELECT_SCORE_BYTES = 64 << 20
+# FREETOKEN_SDSA_ATTEND_HIP (default 1 with FREETOKEN_MISTRAL_FUSED=1, else 0), with --kv-cache-dtype fp8_ds_mla: a prompt
+# chunk's attention over the selected rows in kernel/sdsa_attend.py
+_ATTEND_HIP = (getattr(torch.version, "hip", None) is not None
+               and os.environ.get("FREETOKEN_SDSA_ATTEND_HIP", os.environ.get("FREETOKEN_MISTRAL_FUSED", "0")) == "1")
+# FREETOKEN_SDSA_SPLIT_SELECT (default 1; two ranks with FREETOKEN_HOST_ALLREDUCE_MID_MB): each rank selects the keys of
+# half the chunk's rows and hands them to the other, instead of both doing all of them
+_SPLIT_SELECT = os.environ.get("FREETOKEN_SDSA_SPLIT_SELECT", "1") != "0"
+_SPLIT_MIN_ROWS, _SPLIT_MIN_KEYS = 1024, 16384
+
+
+def score_width(columns: int) -> int:
+    """The indexer logits' width for a request of ``columns`` keys. The top-k kernels are compiled per number of
+    8192-column splits, ~4 s of a read at every depth no server had seen: only 2^n and 3 x 2^n splits are used. The
+    columns past a row's visible keys are never read."""
+    if columns <= 2 * 8192:
+        return next(w for w in (4096, 8192, 12288, 16384) if columns <= w)
+    splits, step = -(-columns // 8192), 2
+    while 2 * step < splits:
+        step *= 2
+    return 8192 * (step * 3 // 2 if splits <= step * 3 // 2 else 2 * step)
 
 
 def _cpu_pinned(dtype=torch.int32):
@@ -166,7 +193,7 @@ class SDSASparseAttnBackend(BaseAttnBackend):
         assert layer_id in self._idx_slot, layer_id
         if md.token_to_req is None:
             self._ensure_addressing(md, batch)
-        t_len = q.shape[0]
+        t_len = k.shape[0]
 
         # Store this layer's K/V and indexer keys at the batch's flat token slots.
         self.kvcache.store_kv(k.reshape(t_len, -1), v.reshape(t_len, -1), batch.out_loc, layer_id)
@@ -239,6 +266,8 @@ class SDSASparseAttnBackend(BaseAttnBackend):
                 v_scale=self.kvcache.v_scale(layer_id),
                 decode=True,
             )
+        if _PREFILL_SELECT and self.index_topk == 2048:
+            return self._prefill_attention(q, self._select_keys(q_fp8.half(), weights_out, index_rows, md), md, layer_id)
         indices = torch.full(
             (t_len, self.index_topk), -1, dtype=torch.int32, device=self.device
         )
@@ -261,6 +290,8 @@ class SDSASparseAttnBackend(BaseAttnBackend):
             width = kv_len
             if width <= 0:
                 continue
+            if _SDSA_PREFILL_TRITON:
+                width = score_width(kv_len)
             chunk = max(1, min(64, _INDEXER_SCORE_BYTES // max(width * 4, 1)))
             if _SDSA_PREFILL_TRITON and not md.is_decode:
                 from freetoken.kernel.triton.sdsa_indexer import sdsa_indexer_scores_paged_prefill
@@ -295,6 +326,50 @@ class SDSASparseAttnBackend(BaseAttnBackend):
                     )
                     vis = torch.clamp(visible[local], max=width)
                     indices[s0:s1] = sdsa_topk_rows(logits, vis, self.index_topk)
+        return self._prefill_attention(q, indices, md, layer_id)
+
+    def _select_keys(self, q: torch.Tensor, weights: torch.Tensor, index_rows: torch.Tensor,
+                     md: SDSASparseMetadata) -> torch.Tensor:
+        """[T, 2048] int32: the keys each of a prompt chunk's rows attends to, ascending, -1 padded."""
+        from freetoken.distributed import DistributedCommunicator, get_tp_info
+        from freetoken.kernel.sdsa_score import sdsa_scores_chunk
+        from freetoken.kernel.sdsa_topk import SCRATCH_WIDTH, sdsa_topk
+
+        t_len = q.shape[0]
+        indices = torch.empty((t_len, self.index_topk), dtype=torch.int32, device=self.device)
+        qo, kv_lens = md.qo_indptr_cpu.tolist(), md.kv_len_cpu.tolist()
+        comm = DistributedCommunicator()
+        lo, hi, half = 0, t_len, t_len // 2
+        split = _SPLIT_SELECT and comm.can_exchange() and t_len >= _SPLIT_MIN_ROWS and max(kv_lens) >= _SPLIT_MIN_KEYS
+        first = get_tp_info().rank == 0
+        if split:
+            lo, hi = (0, half) if first else (half, t_len)
+        for i, kv_len in enumerate(kv_lens):
+            qs, qe = max(int(qo[i]), lo), min(int(qo[i + 1]), hi)
+            if qe <= qs:
+                continue
+            if kv_len <= 0:
+                indices[qs:qe] = -1
+                continue
+            visible = torch.clamp(md.positions[qs:qe] + 1, max=kv_len).to(torch.int32)
+            width = -(-kv_len // self.page_size) * self.page_size
+            step = min(256, max(16, _SELECT_SCORE_BYTES // (width * 4) // 16 * 16), qe - qs)
+            logits = torch.empty((step, width), dtype=torch.float32, device=self.device)
+            scratch = torch.empty((step, SCRATCH_WIDTH), dtype=torch.int32, device=self.device)
+            page_row = md.block_table[i].contiguous()
+            for s0 in range(qs, qe, step):
+                n = min(step, qe - s0)
+                vis = visible[s0 - qs:s0 - qs + n]
+                sdsa_scores_chunk(q[s0:s0 + n], weights[s0:s0 + n], index_rows, page_row, vis, logits[:n], group=16)
+                sdsa_topk(logits[:n], vis, indices[s0:s0 + n], scratch[:n])
+        if split:
+            mine, other = indices[:half], indices[half:]
+            comm.exchange(*((mine, other) if first else (other, mine)))
+        return indices
+
+    def _prefill_attention(self, q: torch.Tensor, indices: torch.Tensor, md: SDSASparseMetadata,
+                           layer_id: int) -> torch.Tensor:
+        from freetoken.kernel.triton.sdsa import sdsa_sparse_paged_attention
 
         k_cache, v_cache = self.kvcache.k_cache(layer_id), self.kvcache.v_cache(layer_id)
         if not md.is_decode and getattr(self.kvcache, "has_staging", False):
@@ -308,6 +383,11 @@ class SDSASparseAttnBackend(BaseAttnBackend):
             k_cache, v_cache = self.kvcache.staged_kv(
                 layer_id, md.stage_pages, indices, md.token_to_req, md.block_table
             )
+        if (_ATTEND_HIP and not md.is_decode and q.shape[0] >= 64 * -(-q.shape[1] // MAX_HEADS)
+                and self.kvcache.kv_format.name == FP8_DS_MLA.name and indices.shape[1] % 64 == 0):
+            return sdsa_attend(q, k_cache, v_cache, self.kvcache.k_scale(layer_id), self.kvcache.v_scale(layer_id),
+                               indices.contiguous(), md.block_table.contiguous(), md.token_to_req.contiguous(),
+                               md.seq_lens.to(torch.int32).contiguous())
         row_limit = md.seq_lens.index_select(0, md.token_to_req.to(torch.int64))
         out = sdsa_sparse_paged_attention(
             q,
@@ -323,6 +403,75 @@ class SDSASparseAttnBackend(BaseAttnBackend):
             decode=md.is_decode,
         )
         return out
+
+    def fused_decode_ok(self, batch: Batch) -> bool:
+        md = getattr(batch, "attn_metadata", None)
+        return (isinstance(md, SDSASparseMetadata) and (md.is_decode or md.graph_decode)
+                and self.kvcache.kv_format.name in (NONE.name, FP8_DS_MLA.name))
+
+    def fused_prefill_ok(self, batch: Batch) -> bool:
+        md = getattr(batch, "attn_metadata", None)
+        return (_PREFILL_SELECT and self.index_topk == 2048 and isinstance(md, SDSASparseMetadata)
+                and not (md.is_decode or md.graph_decode) and self.kvcache.kv_format.name in (NONE.name, FP8_DS_MLA.name))
+
+    def _prep_fused(self, merged: torch.Tensor, qb: torch.Tensor, local_q: int, k_norm, layer_id: int, batch: Batch):
+        """Stores the rows' K/V and indexer keys, returns their quantized indexer queries and head weights."""
+        from freetoken.kernel.triton.mistral5_fused import sdsa_prep
+
+        cache = self.kvcache
+        return sdsa_prep(
+            merged, qb, local_q, cache.k_cache(layer_id), cache.v_cache(layer_id), cache.index_k_rows(layer_id),
+            batch.out_loc, k_norm.weight, k_norm.bias, eps=k_norm.eps, k_floor=self.k_amax_floor,
+            q_floor=self.q_amax_floor, weights_scale=self.weights_scale, q_dtype=torch.float16,
+            k_scale=cache.k_scale(layer_id), v_scale=cache.v_scale(layer_id))
+
+    def sdsa_prefill_fused(self, merged: torch.Tensor, qb: torch.Tensor, local_q: int, k_norm, layer_id: int,
+                           batch: Batch) -> torch.Tensor:
+        """``sdsa_forward`` for a prompt chunk from the raw merged projections."""
+        md = batch.attn_metadata
+        if md.token_to_req is None:
+            self._ensure_addressing(md, batch)
+        q_fp8, weights = self._prep_fused(merged, qb, local_q, k_norm, layer_id, batch)
+        indices = self._select_keys(q_fp8, weights, self.kvcache.index_k_rows(layer_id), md)
+        q = merged[:, :local_q].contiguous().view(merged.shape[0], -1, self.head_dim)
+        return self._prefill_attention(q, indices, md, layer_id)
+
+    def sdsa_decode_fused(self, merged: torch.Tensor, qb: torch.Tensor, local_q: int, k_norm, layer_id: int,
+                          batch: Batch) -> torch.Tensor:
+        """FREETOKEN_MISTRAL_FUSED: ``sdsa_forward`` for decode rows from the raw merged projections: one launch
+        stores K/V and the indexer key and quantizes the queries. The selection is below ``visible`` <= seq_len
+        by construction, so no row-limit filter runs."""
+        from freetoken.kernel.triton.qsa import qsa_block_topk, qsa_sparse_paged_attention
+        from freetoken.kernel.triton.sdsa import sdsa_topk_rows
+        from freetoken.kernel.sdsa_score import GROUPS, sdsa_scores
+
+        md = batch.attn_metadata
+        if md.token_to_req is None:
+            self._ensure_addressing(md, batch)
+        rows = merged.shape[0]
+        index_rows = self.kvcache.index_k_rows(layer_id)
+        k_cache, v_cache = self.kvcache.k_cache(layer_id), self.kvcache.v_cache(layer_id)
+        q_fp8, weights = self._prep_fused(merged, qb, local_q, k_norm, layer_id, batch)
+        if md.graph_decode:
+            logits, visible = self._graph["logits"][:rows], self._graph["visible"][:rows]
+            positions = batch.positions
+        else:
+            logits = torch.empty((rows, md.block_table.shape[1] * self.page_size), dtype=torch.float32, device=self.device)
+            visible = torch.empty((rows,), dtype=torch.int32, device=self.device)
+            positions = md.positions
+        group = int(getattr(batch, "rows_per_req", 1) or 1)  # a verify step's rows of one request share its keys' reads
+        sdsa_scores(q_fp8, weights, index_rows, md.block_table, md.token_to_req, positions, md.seq_lens, logits, visible,
+                    group=group if group in GROUPS and rows % group == 0 else 1)
+        if md.graph_decode:
+            indices = self._graph["indices"][:rows]
+            scratch = self._graph.get("topk_scratch")
+            qsa_block_topk(logits, visible, indices, scratch[:rows] if scratch is not None else None)
+        else:
+            indices = sdsa_topk_rows(logits, visible, self.index_topk)
+        q = merged[:, :local_q].view(rows, -1, self.head_dim)
+        return qsa_sparse_paged_attention(
+            q, k_cache, v_cache, indices, md.block_table, md.token_to_req, decode=True, kv_format=self.kvcache.kv_format,
+            k_scale=self.kvcache.k_scale(layer_id), v_scale=self.kvcache.v_scale(layer_id))
 
     # ----- CUDA graph hooks (decode) --------------------------------------------------------
     def _block_base_view(self) -> torch.Tensor:

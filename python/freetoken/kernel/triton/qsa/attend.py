@@ -35,6 +35,13 @@ _PREFILL_PREFETCH = os.environ.get("FREETOKEN_QSA_PREFILL_PREFETCH", "1" if _ROC
 # same bits. EXL3 3.05 bpw and NVFP4 on xtx-xt-4x262k, one request: +1.7-2.1 % decode at short context, +3-3.8 % at
 # 75-89k
 _DECODE_HOST_STAGES = int(os.environ.get("FREETOKEN_QSA_DECODE_HOST_STAGES", "1" if _ROCM else "2"))
+# FREETOKEN_QSA_NO_SPILL (default: on with FREETOKEN_MISTRAL_FUSED=1): at head_dim 256, 16-token tiles (8 over fp8 rows up
+# to 512 rows), one pipeline stage and 4 warps in the merge: no scratch memory, but for bf16 rows above 512 (72-84 bytes a
+# lane). Spilling kernels failed here in a server on a 7900 XTX: the 32-token, two-stage profile returned NaN in 16 fixed
+# columns of a few rows, one call in ~1,000 of 47-67 rows (the same call repeated at once was right), and the 16-token
+# one over fp8 rows (260 bytes a lane) stopped a decode step for good. Why was not found
+_NO_SPILL = _ROCM and os.environ.get(
+    "FREETOKEN_QSA_NO_SPILL", "1" if os.environ.get("FREETOKEN_MISTRAL_FUSED") == "1" else "0") == "1"
 # the decode cache never holds a request's last tokens: written this step, or drafts rewritten after a rejection
 _DC_MARGIN = 64
 
@@ -624,6 +631,11 @@ def qsa_sparse_paged_attention(
         while block_n > 16 and 2 * block_n * q.shape[2] * _kv_bytes + 2048 > _lds_budget:
             block_n //= 2
 
+    no_spill = _NO_SPILL and head_dim >= 256
+    if no_spill:
+        # with several splits the fp8 rows' scales take registers too: 260 bytes a lane at 16
+        block_n = 8 if kv_fp8 and not wide else 16
+
     num_tiles = triton.cdiv(logical_indices.shape[1], block_n)
     # Avoid empty splits when the selection width is smaller than the profile.
     max_useful_splits = 1 << (num_tiles.bit_length() - 1)
@@ -703,7 +715,8 @@ def qsa_sparse_paged_attention(
         SCALE_GROUPS=scale_groups,
         PREFETCH_ROWS=wide and _PREFILL_PREFETCH,
         num_warps=partial_warps,
-        num_stages=_PREFILL_STAGES if wide else _DECODE_HOST_STAGES if decode and kv_host else 2,
+        num_stages=(_PREFILL_STAGES if wide else 1 if no_spill else _DECODE_HOST_STAGES if decode and kv_host
+                    else 2),
         **dc,
     )
     if gate is not None:
@@ -731,7 +744,7 @@ def qsa_sparse_paged_attention(
         stride_gate_row=0 if gate is None else gate.stride(0),
         stride_gate_head=0 if gate is None else gate.stride(1),
         HAS_GATE=gate is not None,
-        num_warps=2,
+        num_warps=4 if no_spill else 2,  # 68 bytes a lane at 2
         num_stages=1,
     )
     return out if gate is None else gated

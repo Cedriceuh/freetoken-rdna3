@@ -35,6 +35,10 @@ _HYBRID_MIN_REQS = int(os.getenv("FREETOKEN_HYBRID_MIN_REQS", "1"))
 _PREFILL_CACHED_ENV = os.getenv("FREETOKEN_PREFILL_CACHED_MAX")
 _PREFILL_CACHED_SET = int(_PREFILL_CACHED_ENV) if _PREFILL_CACHED_ENV is not None else None  # a bad value fails here
 PREFILL_CACHED_DEFAULT = 1280
+# FREETOKEN_PREFILL_HITS_IN_PLACE (default 1 with FREETOKEN_MISTRAL_FUSED=1, else 0), with --moe-prefill-hit-d2d: a long
+# prefill chunk reads the experts the cache already holds from their slots (a slot map) instead of gathering them into the
+# layer's staging buffer first. The same bytes, the same bits.
+_HITS_IN_PLACE = os.getenv("FREETOKEN_PREFILL_HITS_IN_PLACE", os.getenv("FREETOKEN_MISTRAL_FUSED", "0")) == "1"
 
 
 def prefill_cached_limit(experts) -> int:
@@ -523,16 +527,21 @@ class OffloadMoELayer(MoELayer):
             return out
         step = cache.prefill_step(self.layer_id)
         if cache.prefill_overlap:
+            alphas = cache.alphas_for_layer(self.layer_id)
+            cache.prefill_hits_in_place = (_HITS_IN_PLACE and alphas is None
+                                           and self.quant_method.kernel.supports_prefill_slot_map)
             views = self._wait_prefill_overlap(cache, step)
+            rows = cache.prefill_rows(self.layer_id, step)
             out = self._expert_gemm(
                 cache,
                 hidden_states,
                 topk_weights,
                 topk_ids,
-                views=views,
+                views=views if rows is None else cache.pool_bank_views(self.layer_id),
                 n=self.num_experts,
-                alphas=cache.alphas_for_layer(self.layer_id),
+                alphas=alphas,
                 is_prefill=True,
+                slot_map=rows,
             )
             cache.release_prefill_layer(self.layer_id, step)
             return out

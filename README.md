@@ -1,6 +1,6 @@
 # freetoken-rdna3
 
-![freetoken-rdna3: Qwen3.8-Flash-Next (NVFP4, EXL3 3.05 bpw) and Qwen4-35B-A3B (NVFP4) on RX 7900 XTX / XT](docs/rdna3/assets/social-preview.png)
+![freetoken-rdna3: Qwen4-35B-A3B, Mistral 5 Nano and Qwen3.8-Flash-Next on RX 7900 XTX / XT](docs/rdna3/assets/social-preview.png)
 
 **Run big Mixture-of-Experts models on your own PC with one or two AMD Radeon RX 7900 XTX / XT cards.** You get a local server with an OpenAI- and Anthropic-compatible API: chat apps, coding agents
 (OpenCode, Claude Code) and your own scripts use it like a cloud API, with 262k tokens of context per conversation (up
@@ -18,12 +18,13 @@ unequal cards share the work.
 | Qwen4-35B-A3B | 35B parameters, ~3B used per token | [NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | 47 GB | the lightest and the fastest; its speed and memory are measured, the quality of its answers is not |
 | Qwen3.8-Flash-Next | 125B parameters, ~6B used per token | [NVFP4](https://huggingface.co/RadixArk/Qwen3.8-Flash-Next-NVFP4) | 135 GB | the model this build is tuned for |
 | | | [EXL3 3.05 bpw](https://huggingface.co/turboderp/Qwen3.8-Flash-Next-exl3) | 85 GB | the same model in less RAM, and faster |
-| Mistral 5 Nano | 95B parameters, ~7B used per token | [NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | 59 GiB | the 95B MoE from Mistral; two cards, 262k with CUDA-graph decode; speed and memory measured |
+| Mistral 5 Nano | 95B parameters, ~7B used per token | [NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | 63 GB | a 95B model on two cards or on one, up to 1M tokens of context; text only here |
 
 A checkpoint is one compressed version of a model's weights; "bpw" is bits per weight
 ([glossary](docs/rdna3/README.md#terms-used-in-these-pages)). On the maintainers' agentic benchmark (29 planted bugs to
 fix in long agent sessions, an earlier build), Qwen3.8-Flash-Next fixed 12 and 18 with NVFP4 (two runs) and 13 with
-EXL3 3.05 bpw (one run): too few runs to rank the two. The other models were not run on it.
+EXL3 3.05 bpw (one run), and Mistral 5 Nano fixed 18 (one run): too few runs to rank them. Qwen4-35B-A3B was not run
+on it.
 
 ## What you get on your cards
 
@@ -41,20 +42,19 @@ running together share the cards, and each one is slower.
 | Model | RAM locked | Writing | Reading | Agent turn |
 |---|---:|---:|---:|---:|
 | Qwen4-35B-A3B, NVFP4 | 32 GiB | 181-281 tok/s | 6000-7000 tok/s | 0.20-0.24 s |
+| Mistral 5 Nano, MXFP4 experts | 54 GiB | 138-150 tok/s | 5870-8220 tok/s | 0.31-1.26 s |
 | Qwen3.8-Flash-Next, EXL3 3.05 bpw | 63 GiB | 135-172 tok/s | 3490-3770 tok/s | 0.45-0.46 s |
 | Qwen3.8-Flash-Next, NVFP4 | 85 GiB | 115-142 tok/s | 3160-4030 tok/s | 0.55-0.65 s |
-| Mistral 5 Nano, MXFP4 experts | 51 GiB | 18.0-18.3 tok/s | 1300-1400 tok/s | 1.2-3.0 s |
 
-The Mistral 5 Nano row is its own two-card profile `mistral5-nano-xtx-xt` (4 requests sharing one 262k-token pool):
-the decode figure is a 512-token answer (greedy 128-token prompts 18.45 tok/s), the read is a cold 8.3k-token prompt
-with the slot cache (5.9-6.3 s), and the full 9k-to-context sweep is not measured for this model yet; details in
-[mistral5-nano](docs/rdna3/mistral5-nano.md).
+Mistral 5 Nano has profiles of its own, `mistral5-nano-xtx-xt`, `mistral5-nano-xtx` and `mistral5-nano-xt`, with the same
+contexts and requests at once.
 
 **One RX 7900 XTX** (profile `xtx`: 1 request, 131k tokens of context; 262k with `--ctx 262144`, at a lower decode speed)
 
 | Model | RAM locked | Writing | Reading | Agent turn |
 |---|---:|---:|---:|---:|
 | Qwen4-35B-A3B, NVFP4 | 26 GiB | 156-179 tok/s | 4800-5200 tok/s | 0.26-0.28 s |
+| Mistral 5 Nano, MXFP4 experts | 52 GiB | 86-92 tok/s | 3640-4160 tok/s | 0.76-1.17 s |
 | Qwen3.8-Flash-Next, EXL3 3.05 bpw | 53 GiB | 68-75 tok/s | 2380-2680 tok/s | 0.79-0.91 s |
 | Qwen3.8-Flash-Next, NVFP4 | 74 GiB | 46-55 tok/s | 2350-2900 tok/s | 1.18-1.28 s |
 
@@ -63,6 +63,7 @@ with the slot cache (5.9-6.3 s), and the full 9k-to-context sweep is not measure
 | Model | RAM locked | Writing | Reading | Agent turn |
 |---|---:|---:|---:|---:|
 | Qwen4-35B-A3B, NVFP4 | 26 GiB | 138-157 tok/s | 4400-4700 tok/s | 0.31-0.34 s |
+| Mistral 5 Nano, MXFP4 experts | 52 GiB | 73-81 tok/s | 3380-3830 tok/s | 0.84-1.28 s |
 | Qwen3.8-Flash-Next, EXL3 3.05 bpw | 53 GiB | 54-60 tok/s | 2160-2420 tok/s | 0.90-1.03 s |
 | Qwen3.8-Flash-Next, NVFP4 | 74 GiB | 37-43 tok/s | 2180-2630 tok/s | 1.30-1.39 s |
 
@@ -79,7 +80,7 @@ tokens each: [by model](#contexts-and-conversations-at-once)):
 | Qwen4-35B-A3B, NVFP4 | yes on one card (26 GiB); on two cards with little else running (32 GiB) | yes |
 | Qwen3.8-Flash-Next, EXL3 3.05 bpw | with `--low-ram`, on a machine kept for the server: 52 GiB locked on two cards, 47 on one | yes (63 GiB on two cards, 53 on one) |
 | Qwen3.8-Flash-Next, NVFP4 | no | yes (85 GiB on two cards, 74 on one) |
-| Mistral 5 Nano, MXFP4 experts | no | yes (51 GiB on two cards) |
+| Mistral 5 Nano, MXFP4 experts | no | yes (54 GiB on two cards, 52 on one) |
 
 The 64 GB column is what `rdna3/serve.sh --check` counts for such a machine; `--low-ram` was measured under a 56 GiB
 limit on the 128 GB reference machine. No 64 GB machine was tried
@@ -108,8 +109,9 @@ rdna3/serve.sh xtx-xt --model ~/models/Qwen4-35B-A3B-NVFP4      # use the profil
 
 For Qwen3.8-Flash-Next: `rdna3/download.sh nvfp4` or `rdna3/download.sh exl3-3.05`, then `--model` with the directory
 the download prints (its NVFP4 checkpoint loads in ~1.5 minutes on the reference machine). For Mistral 5 Nano:
-`rdna3/download.sh mistral5-nano` (59 GiB into `~/models/NemoChonk-Nano-95B-A7B-Preview`), then
-`rdna3/serve.sh mistral5-nano-xtx-xt --model ~/models/NemoChonk-Nano-95B-A7B-Preview` (two cards, 262k, 51 GiB RAM).
+`rdna3/download.sh mistral5-nano` (63 GB into `~/models/NemoChonk-Nano-95B-A7B-Preview`), then
+`rdna3/serve.sh mistral5-nano-xtx-xt --model ~/models/NemoChonk-Nano-95B-A7B-Preview` (or `mistral5-nano-xtx`,
+`mistral5-nano-xt` on one card).
 The first start of a new image also compiles GPU kernels for a few minutes. The server is ready when `curl -s http://127.0.0.1:1919/health` answers `"ok"`. Then, from another terminal:
 
 ```bash
@@ -137,7 +139,7 @@ Every step explained, with client set-ups and running it as a service:
   ([by model](#contexts-and-conversations-at-once)).
 - **Switch between conversations**: one pushed off the GPUs is kept in system RAM and resumes in ~2 s instead of being
   read again.
-- **Send images** with `rdna3/serve.sh ... --vision` ([images](docs/rdna3/limits.md#images-vision)).
+- **Send images** with `rdna3/serve.sh ... --vision`, the two Qwen models only ([images](docs/rdna3/limits.md#images-vision)).
 - **Script it** with any OpenAI or Anthropic SDK, or serve your network (`--host 0.0.0.0`, add an API key:
   [security](docs/rdna3/limits.md#anything-else-to-know)).
 
@@ -155,10 +157,9 @@ A profile holds every setting for one set of cards; `rdna3/serve.sh <profile>` p
 | two RX 7900 XT | `xt-xt` | 262k | 4 | untested |
 | one RX 7900 GRE | `gre` | 65k | 1 | untested |
 
-Mistral 5 Nano has its own two-card profiles: `mistral5-nano-xtx-xt` (262k, decode graphs, 51 GiB locked),
-`mistral5-nano-xtx-xt-4x262k` (four 262k conversations in RAM, 67 GiB after `/health`) and
-`mistral5-nano-xtx-xt-1m` (native 1,048,576-token context in RAM, 70 GiB after `/health`; details in
-[mistral5-nano.md](docs/rdna3/mistral5-nano.md)).
+Mistral 5 Nano has profiles of its own with the same contexts, `mistral5-nano-xtx-xt`, `mistral5-nano-xtx` and
+`mistral5-nano-xt`, and two with the conversations in RAM, `mistral5-nano-xtx-xt-4x262k` and `mistral5-nano-xtx-xt-1m`
+([its page](docs/rdna3/mistral5-nano.md)).
 
 An untested profile is derived from the measured ones, and the script says so when you start one. If you measure one,
 please open an issue with your numbers. Details and other cards: [profiles](docs/rdna3/profiles.md).
@@ -175,7 +176,7 @@ RAM: `--agents N` says how many conversations, `--ctx C` how long each can be, a
 | [Qwen4-35B-A3B](docs/rdna3/qwen4-35b.md#contexts-and-conversations-at-once), NVFP4 | 1 of 131k, or of 262k with `--ctx 262144` | 4 sharing 262k | 4 of 262k in 47 GiB, 6 of 262k in 58 GiB, 6 of 500k or 3 of 1M in 88 GiB | 1M, as trained |
 | [Qwen3.8-Flash-Next](docs/rdna3/qwen3.8-flash-next.md#contexts-and-conversations-at-once), EXL3 3.05 bpw | 1 of 131k, or of 262k with `--ctx 262144` | 4 sharing 262k | 4 of 262k in 82 GiB | 1M with `xtx-xt-1m` (~80 GiB), past the 262k it was trained to |
 | [Qwen3.8-Flash-Next](docs/rdna3/qwen3.8-flash-next.md#contexts-and-conversations-at-once), NVFP4 | 1 of 131k, or of 262k with `--ctx 262144` | 4 sharing 262k | 3 of 262k in 97 GiB (four do not fit 128 GB) | 262k |
-| [Mistral 5 Nano](docs/rdna3/mistral5-nano.md#contexts-prefix-cache-and-memory), MXFP4 experts | no | 4 sharing 262k | 4 of 262k in 67 GiB (`mistral5-nano-xtx-xt-4x262k`) | 1M native, with `mistral5-nano-xtx-xt-1m` (~70 GiB) |
+| [Mistral 5 Nano](docs/rdna3/mistral5-nano.md#contexts-prefix-cache-and-memory), MXFP4 experts | 1 of 131k, or of 262k with `--ctx 262144` | 4 sharing 262k | 4 of 262k in 63 GiB | 1M, as trained (63 GiB) |
 
 With four agents at 257-260k tokens each, Qwen3.8-Flash-Next EXL3 3.05 bpw writes 29.6-31.6 tok/s for each of them
 (an earlier build); with four conversations of 223-240k tokens, Qwen4-35B-A3B writes 88-98 tok/s for each. How the

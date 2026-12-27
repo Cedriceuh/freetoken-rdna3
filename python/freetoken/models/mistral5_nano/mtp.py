@@ -21,7 +21,7 @@ from freetoken.layers.quantization import finalize_quant
 from freetoken.models.mistral5_nano import ops
 from freetoken.models.mistral5_nano.attention import Mistral5SDSA
 from freetoken.models.mistral5_nano.weight import iter_mtp_expert_pieces, iter_mtp_weights
-from freetoken.utils import div_even, torch_dtype
+from freetoken.utils import div_even, release_cached_vram, torch_dtype
 
 if TYPE_CHECKING:
     from freetoken.layers.embedding import VocabParallelEmbedding
@@ -73,6 +73,10 @@ def mtp_expert_method(config: ModelConfig):
     return Mxfp4MoEMethod(cfg)
 
 
+# 0: every prompt row goes through the whole draft block, as before
+_PREFILL_KV_ONLY = os.environ.get("FREETOKEN_MTP_PREFILL_KV_ONLY", "1") != "0"
+
+
 class Mistral5MTPBlock(BaseOP):
     """One MTP decoder block: plain residual SDSA attention + shortcut MoE (no wide residual)."""
 
@@ -107,8 +111,12 @@ class Mistral5MTPBlock(BaseOP):
 
 
 class Mistral5MTPDraft(BaseOP):
+    int8_dense_skip = ("routed_expert_down_proj",)
     attention_backend = "sdsa_sparse"
     drafts_agree_across_ranks = True
+    # verify only while at most FREETOKEN_SPEC_BS_MAX requests decode (default 1): the 4-row verify step is
+    # slower than one-row decode at concurrency (N6.9); the scheduler runs a plain decode step beyond it
+    verify_concurrency_cap = True
 
     draft_config = staticmethod(draft_config)
 
@@ -147,6 +155,7 @@ class Mistral5MTPDraft(BaseOP):
         self._comm = DistributedCommunicator()
         self._tp_size = tp.size
         self._embed_tokens = target_model.model.embed_tokens
+        self._head_fp4: tuple | None = None
 
     @classmethod
     def load(cls, config: ModelConfig, target_model, model_path: str, device: torch.device, dtype: torch.dtype) -> Mistral5MTPDraft:
@@ -171,18 +180,68 @@ class Mistral5MTPDraft(BaseOP):
         )
         for module in (draft.eagle_linear, draft.layers):
             finalize_quant(module)
+        if ops.fused_enabled() and draft.norm.weight.is_cuda:
+            from freetoken.layers.quantization import int8_weight_only
+
+            if int8_weight_only.enabled():
+                int8_weight_only.convert_model(draft)
+            draft.layers.op_list[0].self_attn.prepare_fused()
+            draft.layers.op_list[0].mlp.prepare_fused()
+            if os.environ.get("FREETOKEN_MTP_HEAD_FP4", "1") == "1":
+                draft._prepare_head(target_model.lm_head)
         return draft
+
+    def _prepare_head(self, head) -> None:
+        """An MXFP4 copy of the target's LM head (204 MiB a rank at TP=2) for the drafts only: it finds the candidates,
+        the head's own BF16 rows rank them, and verification still reads the full head."""
+        from freetoken.kernel.triton.mistral5_fused import quantize_mxfp4
+
+        if head.kept_rows is None and head.weight is not None:
+            weight = ops.weight_of(head)
+        else:
+            return
+        if ((not isinstance(weight, torch.Tensor) or weight.dtype is torch.bfloat16) and weight.shape[0] & (weight.shape[0] - 1) == 0 and weight.shape[1] % 1024 == 0):
+            offset = head.vocab_shards[get_tp_info().rank][0] if head.vocab_shards else get_tp_info().rank * weight.shape[0]
+            self._head_fp4 = (weight, *quantize_mxfp4(weight), offset)
+            release_cached_vram()  # the expert cache is sized from the free memory next
+
+    def draft_token(self, hidden: torch.Tensor) -> torch.Tensor | None:
+        """The LM head's argmax for each draft row from the MXFP4 copy, or None without one."""
+        if self._head_fp4 is None:
+            return None
+        from freetoken.kernel.triton.mistral5_fused import head_top1
+
+        weight, packed, codes, offset = self._head_fp4
+        best = head_top1(hidden, weight, packed, codes, id_offset=offset)
+        if self._tp_size > 1:
+            best = self._comm.all_gather(best).view(self._tp_size, -1, 2)
+            best = best.gather(0, best[..., 0].argmax(0)[None, :, None].expand(1, -1, 2))[0]
+        return best[:, 1].long()
 
     @property
     def embed_tokens(self) -> VocabParallelEmbedding:
         return self._embed_tokens
+
+    @property
+    def prefill_kv_only(self) -> bool:
+        """A prompt's rows only feed the draft's K/V, its last row aside: ``forward_kv`` stops there."""
+        return _PREFILL_KV_ONLY and ops.fused_enabled()
+
+    def forward_kv(self, embeds: torch.Tensor, prev_hidden: torch.Tensor) -> None:
+        x_in = torch.cat([self.norm_e.forward(embeds), self.norm_h.forward(prev_hidden)], dim=-1)
+        x = ops.linear_bf16(x_in[:, self._eagle_off:self._eagle_off + self._eagle_local].contiguous(),
+                            ops.weight_of(self.eagle_linear))
+        if self._tp_size > 1:
+            x = self._comm.all_reduce(x)
+        block = self.layers.op_list[0]
+        block.self_attn.forward(block.input_layernorm.forward(x), batch=get_global_ctx().batch, kv_only=True)
 
     def forward_hidden(self, embeds: torch.Tensor, prev_hidden: torch.Tensor) -> torch.Tensor:
         e = self.norm_e.forward(embeds)
         h = self.norm_h.forward(prev_hidden)
         x_in = torch.cat([e, h], dim=-1)
         x_local = x_in[:, self._eagle_off:self._eagle_off + self._eagle_local]
-        x = ops.linear_fp32(x_local, self.eagle_linear.weight)
+        x = ops.linear_fp32(x_local, ops.weight_of(self.eagle_linear))
         if self._tp_size > 1:
             x = self._comm.all_reduce(x)
         x = x.to(embeds.dtype)

@@ -8,8 +8,8 @@ GiB as Linux reports it, a desktop on):
 
 **what the server locks + ~3 GiB it grows by in use + ~30 GiB for everything else <= your RAM (`free -g`)**
 
-- With ~31 GiB left beside it after the start (NVFP4, three conversations of 262k in RAM: 94.4 GiB locked on an earlier build, 97 now), it served
-  751 requests with 16 GB still free; hours later it held ~97 GiB.
+- With ~31 GiB left beside it after the start (NVFP4, three conversations of 262k in RAM), it served 751 requests with
+  16 GB still free.
 - With ~29 GiB left and 13-15 GiB of other programs beside the desktop, the host ran out of memory
   ([journey.md](journey.md#30-a-rank-killed-by-the-hosts-oom-killer-2026-10-17)); with ~25 GiB left (four
   conversations, 100.3 GiB locked) and benchmark tools running beside it, too.
@@ -26,8 +26,9 @@ What the server locks after its start ([how these figures are taken](#how-the-ra
 | one card (`xtx`, `xt`) | 74 GiB | 53 GiB |
 
 Qwen4-35B-A3B NVFP4 locks 32 GiB on `xtx-xt`, 26 GiB on one card and 47 GiB on `xtx-xt-4x262k` with four
-conversations ([every layout](qwen4-35b.md#contexts-and-conversations-at-once)); the rest of this section is
-Qwen3.8-Flash-Next's ([its layouts](qwen3.8-flash-next.md#contexts-and-conversations-at-once)). What each option
+conversations ([every layout](qwen4-35b.md#contexts-and-conversations-at-once)). Mistral 5 Nano locks 54 GiB on two
+cards, 52 GiB on one and 63 GiB with four conversations of 262k ([its profiles](mistral5-nano.md#running-it)). The rest
+of this section is Qwen3.8-Flash-Next's ([its layouts](qwen3.8-flash-next.md#contexts-and-conversations-at-once)). What each option
 adds or frees: [options.md](options.md#at-a-glance-what-each-choice-costs-in-ram-and-vram).
 
 1.2 GiB of each is the input embedding kept in RAM rather than VRAM (`FREETOKEN_EMBED_HOST`) and a RAM cache of the PLE
@@ -158,12 +159,14 @@ only (more ranks would use RCCL). Nothing beyond two GPUs has been run.
 
 The profiles are tuned for Qwen3.8-Flash-Next NVFP4 (the tuned kernel tiles, the chunk sizes and the memory ratios are
 this model's). Qwen4-35B-A3B NVFP4, the 35B model of the same family, runs on the same profiles: 173-180 tok/s and four
-262k conversations in ~47 GiB of RAM on `xtx-xt-4x262k` ([qwen4-35b.md](qwen4-35b.md)). ERNIE 5.5 Flash Preview, a
-280B model of another family, runs from its Q3_K_M GGUF on the two cards through a server and profiles of its own
-([ernie55.md](ernie55.md)). Other models FreeToken supports ([models.md](../models.md)) should load with upstream's behavior plus
+262k conversations in ~47 GiB of RAM on `xtx-xt-4x262k` ([qwen4-35b.md](qwen4-35b.md)). Mistral 5 Nano (95B, text only)
+runs on one card or two with its own profiles ([mistral5-nano.md](mistral5-nano.md)). ERNIE 5.5 Flash Preview has a server
+of its own ([ernie55.md](ernie55.md)). Other models FreeToken supports ([models.md](../models.md)) should load with upstream's behavior plus
 the ROCm fixes (untested here); the tuning options may or may not apply to them.
 
 ## Images (vision)?
+
+The two Qwen models only: this build serves the text of Mistral 5 Nano, and `rdna3/serve.sh` refuses `--vision` with it.
 
 Off by default: `rdna3/serve.sh` passes `--text-model-only` unless it is started with `--vision`. Measured on
 `xtx-xt`, `xtx` and `xt`, up to each profile's full context ([benchmarks.md](benchmarks.md#images---vision-xtx-xt)).

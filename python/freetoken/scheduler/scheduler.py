@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, List, NamedTuple, NoReturn, Set, Tuple, TypeAl
 
 import torch
 from freetoken.core import Batch, Req
-from freetoken.engine.vram_guard import PrefillVramGuard
+from freetoken.engine.vram_guard import SLACK, PrefillVramGuard
 from freetoken.env import ENV
 from freetoken.gpu_select import gpu_identity
 from freetoken.message import (
@@ -31,6 +31,8 @@ from freetoken.utils import (
     load_eos_token_ids,
     load_tokenizer,
     load_toolcall_anchor_id,
+    map_ahead,
+    side_stream,
 )
 
 from .cache import CacheManager
@@ -53,6 +55,10 @@ _VRAM_STARVED_PASSES = 600
 # FREETOKEN_DECODE_INTERLEAVE_LONG=1: the credit follows only a chunk that leaves prompt to read (a long read), so a
 # turn read in one chunk (an agent's tool output) never waits behind other requests' decode steps
 _INTERLEAVE_LONG = os.environ.get("FREETOKEN_DECODE_INTERLEAVE_LONG", "0") == "1"
+# FREETOKEN_SCHED_ONE_STREAM (default 1 with FREETOKEN_MISTRAL_FUSED=1, else 0): the scheduler's copies run on the engine's
+# stream. On a stream of their own they wait for the running step anyway, and a hardware queue left waiting beside a decode
+# graph can slow it by half until the server restarts (docs/rdna3/journey.md section 63)
+_ONE_STREAM = os.environ.get("FREETOKEN_SCHED_ONE_STREAM", os.environ.get("FREETOKEN_MISTRAL_FUSED", "0")) == "1"
 
 Indice2D: TypeAlias = Tuple[torch.Tensor, torch.Tensor]
 
@@ -82,7 +88,7 @@ class Scheduler(SchedulerIOMixin):
 
         # use another stream to overlap metadata processing with computation
         self.device = self.engine.device
-        self.stream = torch.cuda.Stream(device=self.device)
+        self.stream = self.engine.stream if _ONE_STREAM else side_stream(device=self.device)
         self.engine_stream_ctx = torch.cuda.stream(self.engine.stream)
         torch.cuda.set_stream(self.stream)
         # sent on the readiness ack for /v1/stats gpus; a list so TP can add one entry per rank
@@ -182,6 +188,17 @@ class Scheduler(SchedulerIOMixin):
         if cap is not None and os.environ.get("FREETOKEN_PREFILL_VRAM_GUARD", "1") != "0":
             tp = config.tp_info
             self._vram_guard = PrefillVramGuard(cap, self.engine.tp_cpu_group, tp.rank, tp.size, logger.info)
+
+    def map_prompt_memory(self) -> None:
+        """Before the first request: the scratch of the largest prompt chunk, mapped while the card is idle (utils.map_ahead).
+        The first prompt would map it beside the experts' copies, and a kernel can then write a page too early."""
+        guard = self._vram_guard
+        if guard is None:
+            return
+        # two slacks over the plan: the first 8k-token chunk mapped 220-260 MiB more than it (the pieces between blocks)
+        size = min(guard.fixed + guard.per_token * self.prefill_budget + 2 * SLACK, guard.cap.headroom() - SLACK)
+        if size > 0:
+            map_ahead(self.engine.stream, size)
 
     def _moe_stats_line(self) -> str | None:
         # on the engine stream, so the read and the zeroing fall between decode replays
@@ -970,13 +987,18 @@ class Scheduler(SchedulerIOMixin):
             logger.warning(f"could not log cache geometry: {e!r}")
 
     def _prepare_batch(self, batch: Batch) -> ForwardInput:
-        if self.spec is not None and batch.is_decode:
+        # A proposer may ask for a plain one-row decode step past a concurrency cap (MTPProposer's
+        # verify_concurrency_cap); the engine then captures both graph families.
+        verify = (self.spec is not None and batch.is_decode
+                  and getattr(self.spec, "use_verify", lambda reqs: True)(batch.reqs))
+        if verify:
             batch.phase, batch.rows_per_req = "verify", self.config.decode_rows_per_req
         # spec_decode verify step: every request runs m rows (its token, then the drafts) -- allocation, positions,
         # input mapping and attention metadata see device_len + m - 1; the write/sampling side sees the real one.
         # Set before the padding: the graphs of m > 1 rows exist for the small batch sizes only.
         batch.spec_m = rows_for(batch.reqs) if batch.is_decode else 1
-        self.engine.graph_runner.pad_batch(batch)
+        (self.engine.graph_runner_for(batch) if hasattr(self.engine, "graph_runner_for")
+         else self.engine.graph_runner).pad_batch(batch)
         if not batch.is_prefill:
             # Free each decoding request's now-out-of-window SWA slots BEFORE the alloc below,
             # so they can back the new token -- this is what bounds the per-request swa

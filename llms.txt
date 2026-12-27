@@ -3,10 +3,9 @@
 > A tuned build of the FreeToken Mixture-of-Experts inference engine for AMD Radeon RX 7900 XTX / 7900 XT (RDNA3,
 > gfx1100, ROCm), serving Qwen3.8-Flash-Next (125B-parameter MoE) from its NVFP4 checkpoint or an EXL3 checkpoint at
 > 3.05 bits per weight, on one or two consumer GPUs, with an OpenAI- and Anthropic-compatible API; the same
-> profiles serve Qwen4-35B-A3B (NVFP4) and Mistral 5 Nano (95B, MXFP4 experts, two cards). The figures below are
-> Qwen3.8-Flash-Next's. With NVFP4
-> on an RX 7900 XTX + RX 7900 XT and the model's MTP head drafting tokens (on by default): 122 tok/s decode at the
-> sampling `rdna3/serve.sh` gives (79 without the head), 115-142 tok/s greedy up to 260k tokens of context, 2.29 s to
+> profiles serve Qwen4-35B-A3B (NVFP4), and Mistral 5 Nano (95B, MXFP4 experts) has profiles of its own. The figures
+> below are Qwen3.8-Flash-Next's. With NVFP4 on an RX 7900 XTX + RX 7900 XT and the model's MTP head drafting tokens
+> (on by default): 122 tok/s decode at the sampling `rdna3/serve.sh` gives (79 without the head), 115-142 tok/s greedy up to 260k tokens of context, 2.29 s to
 > read a cold 8.3k-token prompt (~3640 tok/s), up to 4 concurrent requests; locks ~85 GiB of system RAM for this model.
 > EXL3 3.05 bpw on the same cards: 135-172 tok/s greedy up to 260k tokens, ~63 GiB of RAM.
 
@@ -38,11 +37,9 @@ build).
   156-179 on an XTX and 138-157 on an XT up to 124k; reading at 6.0-7.0k, 4.8-5.2k and 4.4-4.7k tok/s) and memory
   (four 262k conversations in ~47 GiB of RAM, six in 58, six of 500k or three of 1M in 88; 26 GiB on one card).
 
-- [Mistral 5 Nano](docs/rdna3/mistral5-nano.md): the 95B MoE from its MXFP4 checkpoint on two cards -- wide
-  residual, GDP and SDSA sparse attention, 262k with CUDA-graph decode and slot-cache prefill (18.0-18.3 tok/s on
-  512 tokens, cold 8.3k read 5.9-6.3 s, 50.5 GiB RAM), a 4x262k host-K/V profile (4x4 soak 49.5 s, 35.8 tok/s
-  aggregate, 66.5 GiB) and a native 1M host-K/V profile (70.1 GiB; staged 1M prefill 2,536.3 s / 410 tok/s), its
-  options and limits.
+- [Mistral 5 Nano](docs/rdna3/mistral5-nano.md): the 95B MoE from its MXFP4 checkpoint, text only, on the two cards or on
+  one: 138-150 tok/s decode and 5,870-8,220 tok/s of prompt up to 260k tokens of context on the XTX + XT, 54 GiB of RAM;
+  four conversations of 262k in 63 GiB, or 1M tokens as trained; its profiles, precision and limits.
 
 - [README](README.md): what it is, which model, what you need, quick start, what you can do, which profile and checkpoint, what the options cost, speed
 - [Getting started](docs/rdna3/getting-started.md): machine check (`serve.sh --check`), host settings, image build, model download (`rdna3/download.sh`), first run, options, clients (OpenCode, Claude Code, Python), systemd, updating

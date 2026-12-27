@@ -226,6 +226,19 @@ class HostAllReduce:
                 self._mid_bytes(piece, self.counter, self.mid_base, self.rank, self.mid_bytes, 1, int(self._ahead == 2))
         return x
 
+    def exchange(self, mine: torch.Tensor, theirs: torch.Tensor) -> None:
+        """Each rank's ``mine`` into the other's ``theirs`` (any dtype, the two as large as each other or a rank's
+        last piece shorter), by bytes, a mid slot at a time."""
+        send, recv = (t.view(-1).view(torch.uint8) for t in (mine, theirs))
+        for lo in range(0, max(send.numel(), recv.numel()), self.mid_bytes):
+            out, into = send[lo:lo + self.mid_bytes], recv[lo:lo + self.mid_bytes]
+            if out.numel():
+                self._mid_bytes(out, self.counter, self.mid_base, self.rank, self.mid_bytes, 0, 0)
+            self._run(self._empty(mine.device), self.counter, self.base, self.rank, self.slot_bytes, self.timeout_ticks,
+                      self.wait_log, self._ahead)
+            if into.numel():
+                self._mid_bytes(into, self.counter, self.mid_base, self.rank, self.mid_bytes, 1, int(self._ahead == 2))
+
     def _empty(self, device) -> torch.Tensor:
         """The handshake's no-element tensor (the one-block kernel publishes, waits and bumps the sequence)."""
         if getattr(self, "_no_elems", None) is None:

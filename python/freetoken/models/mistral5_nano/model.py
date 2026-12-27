@@ -23,7 +23,7 @@ from freetoken.models.blocks import BaseLLMModel, embed_input_ids
 from freetoken.models.mistral5_nano import ops
 from freetoken.models.mistral5_nano.attention import Mistral5SDSA
 from freetoken.models.mistral5_nano.gdp import Mistral5GDP
-from freetoken.utils import nvtx_annotate
+from freetoken.utils import nvtx_annotate, release_cached_vram
 
 if TYPE_CHECKING:
     from freetoken.models.config import ModelConfig
@@ -88,7 +88,7 @@ class Mistral5DecoderLayer(BaseOP):
             else:
                 self.mlp = ops.Mistral5DenseMLP(config, prefix=f"{prefix}.mlp")
 
-    def _gdp(self, normed: torch.Tensor, batch) -> torch.Tensor:
+    def _gdp(self, normed: torch.Tensor, batch, copy=None) -> torch.Tensor:
         ctx = get_global_ctx()
         pool = ctx.linear_state_pool
         assert pool is not None, "Mistral 5 Nano GDP layers need ctx.linear_state_pool"
@@ -121,6 +121,12 @@ class Mistral5DecoderLayer(BaseOP):
                     track_conv_dst=fla.track_dst,
                     track_conv_src=fla.track_conv_src,
                 )
+            bounds = getattr(fla, "seq_bounds", None)
+            if bounds is not None and len(bounds) == int(fla.cache_indices.numel()):
+                from freetoken.kernel.fla.chunk import CHUNK_SIZE
+
+                track_kwargs.update(seq_bounds=bounds, snap_tokens=[
+                    (seq, c * CHUNK_SIZE) for seq, c in getattr(fla, "track_seq_chunk", None) or []])
         return self.self_attn.forward(
             normed,
             state_source=state,
@@ -133,8 +139,73 @@ class Mistral5DecoderLayer(BaseOP):
             rows_per_req=int(getattr(batch, "rows_per_req", 1) or 1),
             verify_scratch=getattr(fla, "verify_scratch", None) if is_verify else None,
             verify_li=li,
+            copy=copy,
             **track_kwargs,
         )
+
+    def forward_fused(self, streams: torch.Tensor, pending: dict, batch):
+        """``forward`` with the stream ops of kernel/triton/mistral5_fused.py: the previous block's write (``pending``)
+        runs in the launch that reads this block's ports, and this block's last write is returned pending."""
+        from freetoken.kernel.triton.mistral5_fused import streams_step
+
+        reads = [(self.attention_wide_residual._read_c, self.input_layernorm.weight)]
+        if self._is_moe:
+            reads.append((self.mlp.shortcut_wide_residual._read_c, self.mlp.shortcut_norm.weight))
+        streams, ports = streams_step(streams, reads=reads, eps=self.eps, **pending)
+        pending.clear()
+        normed = ports.pop(0)
+        is_prefill = bool(getattr(batch, "is_prefill", getattr(batch, "phase", None) == "prefill"))
+        side = ops.SideReduce.get(normed.shape[0]) if self._is_moe and is_prefill and self.mlp.experts is not None else None
+        if side is not None:
+            return self._prefill_overlapped(streams, normed, ports[0], batch, side)
+        early = self.mlp.route_early(ports[0]) if self._is_moe and not is_prefill else None
+        copy = early[1] if early is not None else None
+        update = (self._gdp(normed, batch, copy=copy) if self._is_gdp
+                  else self.self_attn.forward(normed, batch=batch, copy=copy))
+        del normed
+        write = dict(write=self.attention_wide_residual._write_c, update=update)
+        if not self._has_ffn:
+            return streams, write
+        streams, (ffn_input,) = streams_step(
+            streams, reads=[(self.ffn_wide_residual._read_c, self.post_attention_layernorm.weight)],
+            eps=self.eps, **write)
+        ffn_write = self.ffn_wide_residual._write_c
+        if not self._is_moe:
+            return streams, dict(write=ffn_write, update=self.mlp.forward(ffn_input))
+        res = self.mlp.forward(ports.pop(0), ffn_input, is_prefill=is_prefill, sum_update=False, early=early)
+        return streams, dict(write=ffn_write, update=res["routed_output"], update2=res["shared_output"])
+
+    def _prefill_overlapped(self, streams: torch.Tensor, normed: torch.Tensor, routed_in: torch.Tensor, batch, side):
+        """A prompt chunk's MoE block: the routed experts only read the block's input, so the mixer's all-reduce runs under
+        their first projection, and the shared expert's (queued between the two) under the second."""
+        from freetoken.kernel.triton.mistral5_fused import streams_step
+
+        o_proj = self.self_attn.o_proj
+        o_proj.defer_all_reduce = True
+        try:
+            update = self._gdp(normed, batch) if self._is_gdp else self.self_attn.forward(normed, batch=batch)
+        finally:
+            o_proj.defer_all_reduce = False
+        out, theirs = {}, None
+        if update.shape[1] != normed.shape[1]:  # GDP heads (gdp.py _GATHER)
+            theirs, mixer_done = side.exchange(update, self.self_attn._peer_o.shape[1])
+        else:
+            mixer_done = side.start(update)
+
+        def between():
+            nonlocal update
+            side.wait(mixer_done)
+            if theirs is not None:
+                update = self.self_attn.finish(update, theirs)
+            out["streams"], (ffn_input,) = streams_step(
+                streams, reads=[(self.ffn_wide_residual._read_c, self.post_attention_layernorm.weight)], eps=self.eps,
+                write=self.attention_wide_residual._write_c, update=update)
+            out["shared"] = self.mlp.shared_experts.forward(ffn_input, defer_all_reduce=True)
+            out["done"] = side.start(out["shared"])
+
+        routed = self.mlp.forward_overlapped(routed_in, side, between)
+        side.wait(out["done"])
+        return out["streams"], dict(write=self.ffn_wide_residual._write_c, update=routed, update2=out["shared"])
 
     @nvtx_annotate("Layer_{}", layer_id_field="_layer_id")
     def forward(self, streams: torch.Tensor, batch=None) -> torch.Tensor:
@@ -195,6 +266,34 @@ class Mistral5Model(BaseOP):
         self.wide_residual_readout = ops.WideResidualReadout(args.num_residual_streams)
         self.num_streams = int(args.num_residual_streams)
         self.eps = float(config.rms_norm_eps)
+        self._fused = False
+
+    def release_fused(self) -> None:
+        """Drop the merged decode weights, which the state just loaded replaces."""
+        for layer in self.layers.op_list:
+            layer.self_attn._merged = None
+            if layer._is_gdp:
+                layer.self_attn._peer_o = None
+            if layer._is_moe:
+                layer.mlp._merged = None
+
+    def prepare_fused(self) -> None:
+        """FREETOKEN_MISTRAL_FUSED: after the weights load, before VRAM sizing and graph capture."""
+        self.wide_residual_readout.prepare_fused()
+        for layer in self.layers.op_list:
+            layer.attention_wide_residual.prepare_fused()
+            layer.self_attn.prepare_fused()
+            if layer._has_ffn:
+                layer.ffn_wide_residual.prepare_fused()
+            if layer._is_moe:
+                layer.mlp.shortcut_wide_residual.prepare_fused()
+                layer.mlp.prepare_fused()
+        gdps = [layer.self_attn for layer in self.layers.op_list if layer._is_gdp]
+        if any(gdp._peer_o is not None for gdp in gdps):
+            release_cached_vram()
+            for gdp in gdps:
+                gdp.place_peer()
+        self._fused = self.num_streams == 3
 
     def forward(self, input_ids: torch.Tensor, batch=None) -> torch.Tensor:
         if batch is None:
@@ -203,11 +302,20 @@ class Mistral5Model(BaseOP):
         if hidden.ndim != 2:
             hidden = hidden.reshape(-1, hidden.shape[-1])
         streams = hidden.repeat(*((1,) * (hidden.ndim - 1)), self.num_streams)
-        for layer in self.layers.op_list:
-            streams = layer.forward(streams, batch)
-        hidden = self.wide_residual_readout.read_normed(
-            streams, self.norm.weight, self.eps
-        )
+        if self._fused:
+            from freetoken.kernel.triton.mistral5_fused import streams_step
+
+            pending: dict = {}
+            for layer in self.layers.op_list:
+                streams, pending = layer.forward_fused(streams, pending, batch)
+            _, (hidden,) = streams_step(
+                streams, reads=[(self.wide_residual_readout._read_c, self.norm.weight)], eps=self.eps, **pending)
+        else:
+            for layer in self.layers.op_list:
+                streams = layer.forward(streams, batch)
+            hidden = self.wide_residual_readout.read_normed(
+                streams, self.norm.weight, self.eps
+            )
         # a draft model (MTP proposer) reads the final normed hidden
         features = getattr(batch, "features", None)
         if features is not None:
@@ -219,7 +327,12 @@ class Mistral5LMHead(ParallelLMHead):
     """Untied vocab-parallel head with fp32 logits (``unemb_logits_in_fp32``)."""
 
     def logits(self, x: torch.Tensor, local: bool = False) -> torch.Tensor:
-        if ops.fast_dense_enabled():
+        if ops.fused_enabled() and x.is_cuda:
+            # the BF16 weight read once, fp32 sums and logits; four rows at a time
+            from freetoken.kernel.triton.mistral5_fused import gemv_rows, weight_of
+
+            logits = gemv_rows(x, weight_of(self), out_dtype=torch.float32)
+        elif ops.fast_dense_enabled():
             logits = ops.lm_head_logits_fp32(x, self.weight)
         else:
             # The default head computes fp32 logits from the stored BF16 weight by widening it
@@ -236,6 +349,9 @@ class Mistral5LMHead(ParallelLMHead):
 
 
 class MistralLarge5ForCausalLM(BaseLLMModel):
+    # FREETOKEN_INT8_DENSE: merged with the router's rows, which stay BF16
+    int8_dense_skip = ("routed_expert_down_proj",)
+
     def __init__(self, config: "ModelConfig") -> None:
         self._config = config
         self.model = Mistral5Model(config)
@@ -263,6 +379,15 @@ class MistralLarge5ForCausalLM(BaseLLMModel):
 
     def load_state_dict(self, state_dict, **kwargs):
         super().load_state_dict(state_dict, **kwargs)
+        if ops.fused_enabled():
+            self.model.release_fused()
+            if self.model.norm.weight.is_cuda:
+                from freetoken.layers.quantization import int8_weight_only
+
+                if int8_weight_only.enabled():  # before the merges: the engine's own pass then finds nothing left
+                    int8_weight_only.convert_model(self)
+                self.model.prepare_fused()
+            return
         # Widen the head once, before the engine sizes its VRAM pools: the default fp32-logits
         # path would cast the BF16 weight on every call, and a graph would pin that transient.
         head = getattr(self, "lm_head", None)

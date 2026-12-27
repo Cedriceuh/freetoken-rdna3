@@ -13,6 +13,16 @@ those waits from forming a cycle (issued from a thread, a 96k-token read hung on
 
 Env:
   FREETOKEN_DMA_ALLREDUCE=1            enable (with FREETOKEN_HOST_ALLREDUCE, two ranks, ROCm)
+  FREETOKEN_DMA_ALLREDUCE=out          for a prefill whose experts cross PCIe meanwhile: a copy engine sends, a kernel adds
+                                       the peer's piece straight from host memory. HIP's batch call puts a layer of
+                                       experts on both copy engines and a message then waits for all of it (15-30 ms):
+                                       the expert copies go one by one instead (FREETOKEN_BATCH_MEMCPY_ROCM=loop), and
+                                       the messages take the engine they did not get (ordered_copy.py). Defaults of the
+                                       three below: 4096, 112, 4096
+  FREETOKEN_DMA_ALLREDUCE_SWAP=0       with "out": a message sent while its caller computes (prefill_hooks.SIDE_AR) keeps the
+                                       kernel that reads host memory instead of the copy engine both ways
+  FREETOKEN_PREFILL_EXPERT_BATCHES=0   with "out": the expert copies stay on HIP's stream copies
+  FREETOKEN_PREFILL_EXPERTS_YIELD=0    with "out": they no longer pause while the caller waits for a message
   FREETOKEN_DMA_ALLREDUCE_MIN_KB       smallest message taken (default 20480: a 4096-token block); smaller ones stay on
                                        RCCL / the host path (a short prefill streams its experts over PCIe meanwhile)
   FREETOKEN_DMA_ALLREDUCE_SLOT_MB      largest message (default 80: a 16k-token chunk of hidden 2560 in bf16)
@@ -27,7 +37,9 @@ import secrets
 
 import torch
 
-from .host_allreduce import _hip_library_path
+from .host_allreduce import _HIP_REGISTER_UNCACHED, _hip_library_path, _module
+from .ordered_copy import CopyBatches, OrderedCopier
+from freetoken.moe import prefill_hooks
 
 ENABLE_ENV = "FREETOKEN_DMA_ALLREDUCE"
 _HDR = 4096
@@ -38,7 +50,12 @@ _GTE = 0  # hipStreamWaitValueGte
 
 
 def enabled() -> bool:
-    return os.environ.get(ENABLE_ENV, "").strip().lower() in ("1", "true", "yes", "on")
+    return os.environ.get(ENABLE_ENV, "").strip().lower() in ("1", "true", "yes", "on", "out")
+
+
+def send_only() -> bool:
+    """FREETOKEN_DMA_ALLREDUCE=out."""
+    return os.environ.get(ENABLE_ENV, "").strip().lower() == "out"
 
 
 _lib = None
@@ -87,9 +104,11 @@ class DmaAllReduce:
         import torch.distributed as dist
 
         self.rank, self.peer = rank, 1 - rank
-        self.min_bytes = int(os.environ.get("FREETOKEN_DMA_ALLREDUCE_MIN_KB", "20480")) << 10
-        self.slot_bytes = int(os.environ.get("FREETOKEN_DMA_ALLREDUCE_SLOT_MB", "80")) << 20
-        self.piece = int(os.environ.get("FREETOKEN_DMA_ALLREDUCE_PIECE_KB", "8192")) << 10
+        self._shader_in = send_only()
+        least, slot, piece = ("4096", "112", "4096") if self._shader_in else ("20480", "80", "8192")
+        self.min_bytes = int(os.environ.get("FREETOKEN_DMA_ALLREDUCE_MIN_KB", least)) << 10
+        self.slot_bytes = int(os.environ.get("FREETOKEN_DMA_ALLREDUCE_SLOT_MB", slot)) << 20
+        self.piece = int(os.environ.get("FREETOKEN_DMA_ALLREDUCE_PIECE_KB", piece)) << 10
         size = _HDR + 2 * self.slot_bytes
         name = [f"/dev/shm/freetoken-dmaar-{os.getpid()}-{secrets.token_hex(6)}" if rank == 0 else None]
         dist.broadcast_object_list(name, src=0, group=cpu_group)
@@ -106,7 +125,8 @@ class DmaAllReduce:
             os.unlink(name[0])  # both ranks hold the mapping; nothing is left in /dev/shm
         self._host = ctypes.addressof(ctypes.c_char.from_buffer(self._map))
         hip = _hip()
-        _check(hip.hipHostRegister(ctypes.c_void_p(self._host), size, 0x2), "hipHostRegister")  # mapped
+        flags = 0x2 | (_HIP_REGISTER_UNCACHED if self._shader_in else 0)  # mapped; 16-byte loads need uncached pages
+        _check(hip.hipHostRegister(ctypes.c_void_p(self._host), size, flags), "hipHostRegister")
         dev = ctypes.c_void_p()
         _check(hip.hipHostGetDevicePointer(ctypes.byref(dev), ctypes.c_void_p(self._host), 0), "hipHostGetDevicePointer")
         flags = int(dev.value)
@@ -114,8 +134,31 @@ class DmaAllReduce:
         self._ready = [ctypes.c_void_p(flags + r * 64) for r in range(2)]
         self._read = [ctypes.c_void_p(flags + 256 + r * 64) for r in range(2)]
         self._slot = [self._host + _HDR + r * self.slot_bytes for r in range(2)]
-        self._out, self._in = torch.cuda.Stream(), torch.cuda.Stream()  # D2H; H2D and the sums
-        self._ring = torch.empty(_RING * self.piece, dtype=torch.uint8, device=torch.cuda.current_device())
+        # D2H; H2D and the sums. "out": hardware queues of their own (the high-priority pool), not the expert copies'
+        prio = -1 if self._shader_in else 0
+        self._out, self._in = torch.cuda.Stream(priority=prio), torch.cuda.Stream(priority=prio)
+        device = torch.cuda.current_device()
+        self._sender = None
+        if self._shader_in:
+            self._peer_dev = int(dev.value) + _HDR + self.peer * self.slot_bytes
+            self._mine_dev = int(dev.value) + _HDR + self.rank * self.slot_bytes
+            self._sender = OrderedCopier(self._host + self.rank * 64)
+            # FREETOKEN_DMA_ALLREDUCE_SWAP
+            self._swap = os.environ.get("FREETOKEN_DMA_ALLREDUCE_SWAP", "1") == "1"
+            self._stage: torch.Tensor | None = None
+            # the experts' engine is the other one: HIP's choice, avoided, or ours (FREETOKEN_PREFILL_EXPERT_BATCHES)
+            self._experts = None
+            if os.environ.get("FREETOKEN_PREFILL_EXPERT_BATCHES", "1") == "1":
+                # FREETOKEN_PREFILL_EXPERTS_YIELD
+                first = self._sender if os.environ.get("FREETOKEN_PREFILL_EXPERTS_YIELD", "1") == "1" else None
+                self._experts = CopyBatches(self._host + 512 + self.rank * 64, int(dev.value) + 512 + self.rank * 64, 2, first)
+                prefill_hooks.EXPERT_BATCHES[0] = self._experts
+            else:
+                prefill_hooks.EXPERTS_QUEUED[0] = self._sender.avoid_busy_engine
+            self._add, self._fetch = _module().mid, _module().mid_bytes
+            self._zero = torch.zeros(1, dtype=torch.int64, device=device)
+        else:
+            self._ring = torch.empty(_RING * self.piece, dtype=torch.uint8, device=device)
         self._pieces = 0  # pieces each rank has sent so far: the same count on both ranks
         dist.barrier(group=cpu_group)
 
@@ -123,6 +166,12 @@ class DmaAllReduce:
         if getattr(self, "_map", None) is None:
             return
         torch.cuda.synchronize()
+        if self._sender is not None:
+            if self._experts is not None:  # first: it looks at the sender's messages
+                self._experts.close()
+                prefill_hooks.EXPERT_BATCHES[0] = self._experts = None
+            self._sender.close()
+            self._sender = None
         _hip().hipHostUnregister(ctypes.c_void_p(self._host))
         self._map.close()
         self._map = None
@@ -134,6 +183,8 @@ class DmaAllReduce:
 
     def all_reduce_async(self, x: torch.Tensor) -> _Done:
         """Queue the in-place sum of ``x`` on both ranks; ``x`` must stay alive and untouched until ``wait()``."""
+        if self._shader_in:
+            return self._reduce_swap(x) if self._swap and prefill_hooks.SIDE_AR[0] else self._reduce_out(x)
         hip = _hip()
         start = torch.cuda.Event()
         start.record()
@@ -163,6 +214,91 @@ class DmaAllReduce:
         done = torch.cuda.Event()
         done.record(self._in)
         return _Done(done)
+
+    def _announce(self, base: int, pieces: int) -> None:
+        """The caller waits for the message whose copies were just queued: the expert copies pause meanwhile. Not for a
+        message sent beside a computation: it uses the bus towards the GPU half of its time only, the experts need the rest."""
+        self._sender.announce(self._host + 256 + self.rank * 64, base + pieces)
+
+    def _reduce_out(self, x: torch.Tensor) -> _Done:
+        hip = _hip()
+        start = torch.cuda.current_stream().record_event()
+        self._out.wait_event(start)
+        self._in.wait_event(start)
+        si = ctypes.c_void_p(self._in.cuda_stream)
+        n, el, base = x.numel() * x.element_size(), x.element_size(), self._pieces
+        offs = torch.arange(0, n, self.piece, dtype=torch.int64)
+        with torch.cuda.stream(self._out):
+            # sent once the other rank has added every piece of this rank's earlier messages (the slot is written again)
+            self._sender.copy(offs + self._mine_dev, offs + x.data_ptr(), (n - offs).clamp(max=self.piece), to_host=True,
+                              first=base + 1, each=True, after=(self._read[self.peer].value, base))
+        self._announce(base, len(offs))
+        flat = x.view(-1)
+        for i, off in enumerate(range(0, n, self.piece)):
+            ln, g = min(self.piece, n - off), base + i + 1
+            with torch.cuda.stream(self._in):
+                # the other rank's piece is in host memory, and this rank's too (the sum overwrites it)
+                self._sender.wait(self._ready[self.peer].value, g, self._ready[self.rank].value, g)
+                # the mid slots' add step, whose peer slot (parity 0) is this piece
+                self._add(flat, self._zero, self._peer_dev + off - 2 * self.peer * self.slot_bytes, self.rank,
+                          self.slot_bytes, off // el, ln // el, 0, 0, 1)
+            _check(hip.hipStreamWriteValue64(si, self._read[self.rank], g, 0), "hipStreamWriteValue64")
+        self._pieces = base + (n + self.piece - 1) // self.piece
+        return _Done(self._in.record_event())
+
+    def _reduce_swap(self, x: torch.Tensor) -> _Done:
+        """``_reduce_out`` for a message whose caller computes meanwhile: the copy engine brings the other rank's bytes to VRAM
+        too, and one short kernel adds them. A kernel that reads host memory gets no waves beside a GEMM that fills the
+        GPU: the message stood still until that one ended."""
+        n, base = x.numel() * x.element_size(), self._pieces
+        if self._stage is None or self._stage.numel() < n:
+            torch.cuda.synchronize()
+            self._stage = torch.empty(n, dtype=torch.uint8, device=x.device)
+        self._in.wait_event(torch.cuda.current_stream().record_event())
+        self._pieces = base + (n + self.piece - 1) // self.piece
+        with torch.cuda.stream(self._in):
+            self._sender.swap(x, self._stage[:n], self._mine_dev, self._peer_dev, self.piece, base,
+                              ready=self._host + self.peer * 64, read=self._host + 256 + self.rank * 64,
+                              after=self._read[self.peer].value)
+            self._sender.wait(self._read[self.rank].value, self._pieces)
+            x.view(-1).add_(self._stage[:n].view(x.dtype))
+        return _Done(self._in.record_event())
+
+    def supports_exchange(self, mine: torch.Tensor, theirs: torch.Tensor) -> bool:
+        """Rank-invariant: both ranks see the two sizes."""
+        sizes = [t.numel() * t.element_size() for t in (mine, theirs)]
+        return (self._shader_in and mine.is_contiguous() and theirs.is_contiguous() and min(sizes) >= self.piece // 4
+                and max(sizes) <= self.slot_bytes)
+
+    def exchange(self, mine: torch.Tensor, theirs: torch.Tensor) -> None:
+        """Each rank's ``mine`` into the other's ``theirs`` (any dtype, by bytes; the sizes may differ)."""
+        send, recv = (t.view(-1).view(torch.uint8) for t in (mine, theirs))
+        n, base = send.numel(), self._pieces
+        if self._swap and prefill_hooks.SIDE_AR[0]:  # beside a computation: _reduce_swap's reason
+            self._pieces = base + (max(n, recv.numel()) + self.piece - 1) // self.piece
+            self._sender.swap(send, recv, self._mine_dev, self._peer_dev, self.piece, base,
+                              ready=self._host + self.peer * 64, read=self._host + 256 + self.rank * 64,
+                              after=self._read[self.peer].value)
+            self._sender.wait(self._read[self.rank].value, self._pieces)
+            return
+        offs = torch.arange(0, max(n, recv.numel()), self.piece, dtype=torch.int64)
+        sizes = (n - offs).clamp(max=self.piece)
+        # a rank whose message ends first still reports the other's piece count
+        src, sizes = torch.where(sizes > 0, offs, 0), torch.where(sizes > 0, sizes, 16)
+        self._sender.copy(offs + self._mine_dev, src + send.data_ptr(), sizes, to_host=True, first=base + 1, each=True,
+                          after=(self._read[self.peer].value, base))
+        self._announce(base, len(offs))
+        cur = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
+        for i, off in enumerate(offs.tolist()):
+            into = recv[off:off + self.piece]
+            self._sender.wait(self._ready[self.peer].value, base + i + 1)
+            if into.numel():
+                self._fetch(into, self._zero, self._peer_dev + off - 2 * self.peer * self.slot_bytes, self.rank,
+                            self.slot_bytes, 1, 1)
+            _check(_hip().hipStreamWriteValue64(cur, self._read[self.rank], base + i + 1, 0), "hipStreamWriteValue64")
+        self._pieces = base + len(offs)
+        # nothing may write over ``mine`` before it has left
+        self._sender.wait(self._ready[self.rank].value, self._pieces)
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         self.all_reduce_async(x).wait()

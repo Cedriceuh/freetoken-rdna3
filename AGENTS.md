@@ -41,6 +41,7 @@ python/freetoken/      the engine (upstream layout: server/, scheduler/, kvcache
   kernel/triton/              RDNA3 GEMVs, top-k-first sampler, sampling (ROCm sorted threshold)
   kvcache/host_kv_pool.py     conversations kept in RAM (with kvcache/hybrid_radix_cache.py)
   models/qwen4_exp/           Qwen3.8-Flash-Next and Qwen4-35B-A3B, tensor-parallel port
+  models/mistral5_nano/       Mistral 5 Nano (its fused kernels: kernel/triton/mistral5_fused.py, mistral5_prefill.py, kernel/mistral5_*.py)
   models/ernie55/             ERNIE 5.5 Flash Preview and its own server (a layer split, one process a card)
 tests/                 CPU tests, mirroring python/freetoken/
 rdna3/                 profiles, serve.sh, GPU checks (tests/), micro-benchmarks (bench/), tools/

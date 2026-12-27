@@ -67,7 +67,7 @@ class MHAKVCache(BaseKVCachePool):
         shape = (2, num_storage_layers, num_pages, page_size, local_kv_heads, elem_dim)
         if fmt.quantized:
             # zeros: an unwritten e4m3 code can be NaN
-            self._kv_buffer = torch.zeros(shape, device=self._device, dtype=fmt.elem_tensor_dtype(self._dtype))
+            self._kv_buffer = self._new_kv_buffer(shape, fmt.elem_tensor_dtype(self._dtype), self._device).zero_()
         else:
             self._kv_buffer = self._new_kv_buffer(shape, self._dtype, self._device)
         self._scale_buffer = None

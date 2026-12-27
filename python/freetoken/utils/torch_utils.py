@@ -61,6 +61,61 @@ def vram_release_settle() -> float:
     return _SETTLE_SEEN if _release_race_seen else 0.0
 
 
+# With expandable segments on ROCm, an allocation that grows a stream's memory returns before the driver has written the
+# new pages in the GPU's tables: it does so on a copy engine, behind the copies in flight. A kernel that starts at once
+# (its stream was idle) then faults, and the server dies or hangs. So every stream gets its first pages while the card
+# is idle: at the end of the start, and again after each release.
+_streams: list = []
+_primed = False
+
+
+def side_stream(**kwargs):
+    """A ``torch.cuda.Stream`` whose first pages are mapped ahead of its use (``prime_streams``)."""
+    import torch
+
+    stream = torch.cuda.Stream(**kwargs)
+    _streams.append(stream)
+    if _primed:
+        prime_streams([stream])
+    return stream
+
+
+def prime_streams(streams: list | None = None) -> None:
+    """Map 2 MiB for each of ``streams`` (default: every ``side_stream``), with nothing in flight on the card."""
+    import torch
+
+    global _primed
+    _primed = True
+    streams = _streams if streams is None else streams
+    if not streams:
+        return
+    torch.cuda.synchronize()
+    held = []
+    for stream in streams:
+        with torch.cuda.stream(stream):
+            held.append(torch.empty(1 << 20, dtype=torch.uint8, device=stream.device))
+    time.sleep(0.02)
+    for stream, block in zip(streams, held):
+        with torch.cuda.stream(stream):
+            block.zero_()
+        stream.synchronize()
+
+
+def map_ahead(stream, size: int) -> None:
+    """Map ``size`` bytes for ``stream`` with nothing in flight on the card, and 64 MiB for its blocks of 1 MiB and less,
+    which the allocator keeps apart; both stay cached for the stream's next allocations."""
+    import torch
+
+    torch.cuda.synchronize()
+    with torch.cuda.stream(stream):
+        blocks = [torch.empty(n, dtype=torch.uint8, device=stream.device) for n in [size] + [1 << 20] * 64]
+        time.sleep(0.02)
+        for block in blocks:
+            block[:: 1 << 21].zero_()
+        del block, blocks
+    stream.synchronize()
+
+
 def release_cached_vram() -> None:
     """``torch.cuda.empty_cache()``, then the settle time when VRAM actually went back to the driver."""
     import torch
@@ -72,3 +127,5 @@ def release_cached_vram() -> None:
     torch.cuda.empty_cache()
     if wait and sum(torch.cuda.memory_reserved(i) for i in range(torch.cuda.device_count())) < held:
         time.sleep(wait)
+    if _primed:
+        prime_streams()

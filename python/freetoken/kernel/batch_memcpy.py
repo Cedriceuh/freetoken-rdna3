@@ -56,7 +56,10 @@ def _load_rocm():
     if mode not in ("", "batch", "loop"):
         raise RuntimeError(f"{BATCH_MEMCPY_ROCM_ENV}={mode!r}: expected batch or loop")
     module = _jit_batch_memcpy_rocm_module()
-    modes = [mode] if mode else ["batch", "loop"]
+    from .dma_allreduce import send_only
+
+    # FREETOKEN_DMA_ALLREDUCE=out: the batch call would keep both copy engines, one is the all-reduces'
+    modes = [mode] if mode else ["loop"] if send_only() else ["batch", "loop"]
     errors = []
     for m in modes:
         if m == "batch" and hip < (7, 1):

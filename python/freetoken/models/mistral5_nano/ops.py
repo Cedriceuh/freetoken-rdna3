@@ -17,6 +17,8 @@ import torch
 import torch.nn.functional as F
 from freetoken.distributed import DistributedCommunicator, get_tp_info
 from freetoken.distributed.split import intermediate_partition, shared_intermediate_partition
+from freetoken.moe import prefill_hooks
+from freetoken.utils import side_stream
 from freetoken.layers import (
     BaseOP,
     LinearColParallelMerged,
@@ -29,16 +31,40 @@ if TYPE_CHECKING:
     from freetoken.models.config import ModelConfig
 
 
+# with FREETOKEN_MISTRAL_FUSED: a decode step routes a block's experts before its mixer, whose first launch also copies the
+# missing ones from host memory (0: routed after the mixer, copied by the expert GEMVs)
+_EARLY_ROUTE = os.environ.get("FREETOKEN_MISTRAL_EARLY_ROUTE", "1") != "0"
+_AR_OVERLAP = os.environ.get("FREETOKEN_MISTRAL_AR_OVERLAP", "1") != "0"  # SideReduce
+# with it and FREETOKEN_INT8_DENSE: the missing experts cross on the copy engine, driven by a host thread, while the mixer
+# and the shared expert run
+_DMA_MISSES = os.environ.get("FREETOKEN_MOE_DMA_MISSES", "0") == "1"
+# FREETOKEN_MISTRAL_EXPERT_STEP (with FREETOKEN_MOE_DMA_MISSES; 0: off): a decode step's experts in one launch, where each
+# missing one is waited for by its own route only
+_EXPERT_STEP = _DMA_MISSES and os.environ.get("FREETOKEN_MISTRAL_EXPERT_STEP", "1") == "1"
+
 # ---------------------------------------------------------------------------
 # Reference-exact torch primitives
 # ---------------------------------------------------------------------------
 
 def rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-5) -> torch.Tensor:
     """RMSNorm: cast x to weight dtype, fp32 variance, weight in fp32, cast back."""
+    if weight.dtype is torch.bfloat16 and x.stride(-1) == 1 and _fused_for(x):
+        from freetoken.kernel.triton.mistral5_fused import rmsnorm
+
+        return rmsnorm(x, weight, eps)
     xw = x.to(weight.dtype).float()
     variance = (xw * xw).mean(dim=-1, keepdim=True)
     out = xw * torch.rsqrt(variance + eps) * weight.float()
     return out.to(weight.dtype)
+
+
+def fused_enabled() -> bool:
+    """FREETOKEN_MISTRAL_FUSED=1 (off by default): the one-launch kernels of kernel/triton/mistral5_fused.py."""
+    return os.environ.get("FREETOKEN_MISTRAL_FUSED") == "1"
+
+
+def _fused_for(x: torch.Tensor) -> bool:
+    return x.is_cuda and x.ndim == 2 and x.dtype is torch.bfloat16 and fused_enabled()
 
 
 FAST_DENSE_ENV = "FREETOKEN_MISTRAL_FAST_DENSE"
@@ -46,6 +72,20 @@ FAST_DENSE_ENV = "FREETOKEN_MISTRAL_FAST_DENSE"
 
 def fast_dense_enabled() -> bool:
     return os.environ.get(FAST_DENSE_ENV) == "1"
+
+
+def weight_of(layer):
+    """The layer's weight as the linears below take it: the stored tensor, or its Int8Rows (FREETOKEN_INT8_DENSE)."""
+    if layer.weight.dtype is not torch.int8:
+        return layer.weight
+    from freetoken.kernel.triton.mistral5_fused import Int8Rows
+
+    return Int8Rows(layer.weight, layer.weight_scale)
+
+
+def dense_linear(x: torch.Tensor, weight) -> torch.Tensor:
+    """F.linear; an int8 weight is dequantized to BF16 for the call (a prompt's GEMM)."""
+    return F.linear(x, weight if isinstance(weight, torch.Tensor) else weight.bf16())
 
 
 def _gemv_fp32_or_none(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor | None:
@@ -66,6 +106,13 @@ def linear_bf16(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     With ``FREETOKEN_MISTRAL_FAST_DENSE=1``: BF16 GEMV/GEMM on the stored BF16 weight
     (fp32 accumulation, no per-call fp32 weight copy); default keeps the exact old path.
     """
+    int8 = not isinstance(weight, torch.Tensor)
+    if (int8 or weight.dtype is torch.bfloat16) and _fused_for(x):
+        from freetoken.kernel.triton.mistral5_fused import gemv_rows, gemv_rows_ok
+
+        return gemv_rows(x, weight) if gemv_rows_ok(x, weight) else dense_linear(x, weight)
+    if int8:
+        weight = weight.bf16()
     if fast_dense_enabled() and x.is_cuda and x.dtype is torch.bfloat16 and weight.dtype is torch.bfloat16:
         if x.ndim == 2 and 1 <= x.shape[0] <= 8 and weight.stride(1) == 1:
             from freetoken.kernel.triton.dense_gemv import gemv_bf16, gemv_config
@@ -79,6 +126,18 @@ def linear_bf16(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
 
 def linear_fp32(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     """Dense linear with fp32 output from stored BF16 weights (router/head)."""
+    if _fused_for(x):
+        from freetoken.kernel.triton.mistral5_fused import as_bf16, gemv_rows, gemv_rows_ok
+
+        if gemv_rows_ok(x, weight):
+            return gemv_rows(x, weight, out_dtype=torch.float32)
+        weight = as_bf16(weight)
+        if x.ndim == 2 and x.stride(1) == 1 and x.dtype is weight.dtype is torch.bfloat16 and weight.stride(1) == 1:
+            from freetoken.kernel.triton.mistral5_prefill import gemm
+
+            return gemm(x, weight)
+    if not isinstance(weight, torch.Tensor):
+        weight = weight.bf16()
     if fast_dense_enabled():
         out = _gemv_fp32_or_none(x, weight)
         if out is not None:
@@ -167,6 +226,15 @@ class WideResidualConnection(BaseOP):
         self.retention_logit = torch.empty(num_streams, dtype=torch.float32)
         self.num_streams = num_streams
         self.max_forget = max_forget
+        self._read_c: torch.Tensor | None = None
+        self._write_c: torch.Tensor | None = None
+
+    def prepare_fused(self) -> None:
+        """The connection's constant coefficients, computed once (outside CUDA-graph capture)."""
+        from freetoken.kernel.triton.mistral5_fused import read_coeffs, write_coeffs
+
+        self._read_c = read_coeffs(self.read_logit)
+        self._write_c = write_coeffs(self.write_logit, self.retention_logit, self.max_forget)
 
     def read(self, streams: torch.Tensor, norm_weight: torch.Tensor, eps: float = 1e-5) -> torch.Tensor:
         return wide_residual_read(streams, self.read_logit, norm_weight, eps)
@@ -182,6 +250,12 @@ class WideResidualReader(BaseOP):
 
     def __init__(self, num_streams: int = 3) -> None:
         self.read_logit = torch.empty(num_streams, dtype=torch.float32)
+        self._read_c: torch.Tensor | None = None
+
+    def prepare_fused(self) -> None:
+        from freetoken.kernel.triton.mistral5_fused import read_coeffs
+
+        self._read_c = read_coeffs(self.read_logit)
 
     def read(self, streams: torch.Tensor, norm_weight: torch.Tensor, eps: float = 1e-5) -> torch.Tensor:
         return wide_residual_read(streams, self.read_logit, norm_weight, eps)
@@ -192,6 +266,12 @@ class WideResidualReadout(BaseOP):
 
     def __init__(self, num_streams: int = 3) -> None:
         self.read_logit = torch.empty(num_streams, dtype=torch.float32)
+        self._read_c: torch.Tensor | None = None
+
+    def prepare_fused(self) -> None:
+        from freetoken.kernel.triton.mistral5_fused import read_coeffs
+
+        self._read_c = read_coeffs(self.read_logit)
 
     def read_normed(self, streams: torch.Tensor, norm_weight: torch.Tensor, eps: float = 1e-5) -> torch.Tensor:
         return wide_residual_read(streams, self.read_logit, norm_weight, eps)
@@ -238,13 +318,30 @@ class Mistral5DenseMLP(BaseOP):
         *,
         mxfp8: bool = False,
         round_before_square: bool = False,
+        copy=None,
+        defer_all_reduce: bool = False,
     ) -> torch.Tensor:
+        if not mxfp8 and not round_before_square and _fused_for(x):
+            from freetoken.kernel.triton.mistral5_fused import gemv_rows, gemv_rows_ok
+
+            w1, w2 = weight_of(self.w1), weight_of(self.w2)
+            if gemv_rows_ok(x, w1):
+                h = gemv_rows(x, w1, relu2_clamp=self.clamp_scale)
+            else:
+                from freetoken.kernel.triton.mistral5_prefill import relu2_
+
+                h = relu2_(dense_linear(x, w1), self.clamp_scale)
+                # a prompt: BF16 partial sums, as the GDP output projection (an fp32 all-reduce moves twice the bytes)
+                y = dense_linear(h, w2)
+                return self._comm.all_reduce(y) if self._tp_size > 1 and not defer_all_reduce else y
+            y = gemv_rows(h, w2, out_dtype=torch.float32, copy=copy)
+            return (self._comm.all_reduce(y) if self._tp_size > 1 else y).to(x.dtype)
         if self._tp_size > 1:
             if mxfp8:
                 raise NotImplementedError("Mistral5DenseMLP MXFP8 path is TP=1 only for now")
-            h = linear_bf16(x, self.w1.weight)
+            h = linear_bf16(x, weight_of(self.w1))
             h = clamped_relu2(h, self.clamp_scale, round_before_square=round_before_square)
-            y = linear_fp32(h, self.w2.weight)
+            y = linear_fp32(h, weight_of(self.w2))
             y = self._comm.all_reduce(y)
             return y.to(x.dtype)
         if mxfp8:
@@ -252,13 +349,13 @@ class Mistral5DenseMLP(BaseOP):
 
             h = linear_mxfp8(x, self.w1.weight, self.w1.qscale_weight)
         else:
-            h = linear_bf16(x, self.w1.weight)
+            h = linear_bf16(x, weight_of(self.w1))
         h = clamped_relu2(h, self.clamp_scale, round_before_square=round_before_square)
         if mxfp8:
             from .reference import linear_mxfp8
 
             return linear_mxfp8(h, self.w2.weight, self.w2.qscale_weight)
-        return linear_bf16(h, self.w2.weight)
+        return linear_bf16(h, weight_of(self.w2))
 
 
 class Mistral5Router(BaseOP):
@@ -299,6 +396,11 @@ class Mistral5Router(BaseOP):
         return logits, weights.to(torch.float32), ids.to(torch.int64)
 
     def route(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if self.bias_space == "score" and self.router_biases.dtype is torch.float32 and _fused_for(x):
+            from freetoken.kernel.triton.mistral5_fused import router_topk
+
+            logits = self.logits(x)
+            return logits, *router_topk(logits, self.router_biases, self.top_k, self.routed_scale)
         return self.route_from_logits(self.logits(x))
 
 
@@ -325,6 +427,95 @@ class Mistral5RoutedExperts(OffloadMoELayer):
             quant_config=getattr(config, "quant", None),
             prefix=prefix,
         )
+
+    def admit(self, topk_ids: torch.Tensor):
+        """Decode: ``topk_ids`` to cache slots in place, the missing experts' copy left to the returned CopyPlan (a
+        gemv launch of the mixer runs it, else ``finish_copy``); None where the cache cannot hand its plan over."""
+        from freetoken.kernel.triton.mistral5_fused import CopyPlan, DmaPlan
+
+        cache = self.offload_cache
+        if cache is None or cache.decode_target != "gpu" or cache.is_cpu_layer(self.layer_id):
+            return None
+        reads = cache.miss_reads(self.layer_id, cache.bank_schema)
+        if reads is None or len(reads[1]) != 4:
+            return None
+        (slots, rows, num, src), banks = reads
+        cache.ensure_experts_copy_except(self.layer_id, topk_ids, tuple(range(4)))
+        dma = cache.expert_dma() if _DMA_MISSES else None
+        if dma is not None:
+            return DmaPlan(dma, slots, rows, num, self.layer_id)
+        dst = cache._copy_dst_ptrs_pool[cache.pool_of_layer[self.layer_id]]
+        return CopyPlan(dst, src, slots, rows, num, tuple(size for _, size in banks.values()))
+
+    def finish_copy(self, plan) -> None:
+        if plan.done:
+            return
+        if plan.dma is not None and plan.rung:
+            plan.dma.wait(plan.num)
+        else:
+            self.offload_cache.copy_missing()
+        plan.done = True
+
+    def forward_step(self, latent: torch.Tensor, weights: torch.Tensor, slots: torch.Tensor, plan) -> torch.Tensor | None:
+        """The experts in one launch that waits for each missing one on its own (kernel/mistral5_expert_step.py), or None
+        where it does not apply."""
+        from freetoken.kernel import mistral5_expert_step as step
+
+        if (not _EXPERT_STEP or plan.dma is None or not plan.rung or plan.done or slots.shape[0] > step.ROWS_MAX
+                or slots.shape[1] != step.ROUTES or latent.shape[1] != step.LATENT):
+            return None
+        plan.done = True
+        return self._maybe_all_reduce(step.expert_step(
+            latent, self.offload_cache.pool_bank_views(self.layer_id), slots.contiguous(), weights.contiguous(),
+            plan.dma.step, mail=plan.dma.mail, counter=plan.dma.counter, filled=plan.slots, num=plan.num, clamp=self.limit))
+
+    def forward_admitted(self, latent: torch.Tensor, weights: torch.Tensor, slots: torch.Tensor) -> torch.Tensor:
+        cache = self.offload_cache
+        return self._maybe_all_reduce(self._expert_gemm(
+            cache, latent, weights, slots, views=cache.pool_bank_views(self.layer_id), n=None,
+            alphas=cache.alphas_for_slots(self.layer_id), is_prefill=False))
+
+
+class SideReduce:
+    """FREETOKEN_MISTRAL_AR_OVERLAP (default 1; two ranks, FREETOKEN_MISTRAL_FUSED=1): a prompt chunk's all-reduces on a
+    stream of their own, under work that does not need them. Both ranks start them in the same order."""
+
+    MIN_ROWS = 2048
+    _one: "SideReduce | None" = None
+
+    def __init__(self) -> None:
+        self.comm, self.stream = DistributedCommunicator(), side_stream(priority=-1)
+
+    @classmethod
+    def get(cls, rows: int) -> "SideReduce | None":
+        if not _AR_OVERLAP or rows < cls.MIN_ROWS or get_tp_info().size != 2:
+            return None
+        cls._one = cls._one or cls()
+        return cls._one
+
+    def start(self, x: torch.Tensor, waits: bool = False) -> torch.cuda.Event:
+        """Queue the in-place sum of ``x``, which must stay alive and untouched until ``wait``. ``waits``: the caller has
+        nothing to run meanwhile."""
+        self.stream.wait_event(torch.cuda.current_stream().record_event())
+        with torch.cuda.stream(self.stream):
+            prefill_hooks.SIDE_AR[0] = not waits
+            self.comm.all_reduce(x)
+            prefill_hooks.SIDE_AR[0] = False
+        return self.stream.record_event()
+
+    def exchange(self, mine: torch.Tensor, width: int) -> tuple[torch.Tensor, torch.cuda.Event]:
+        """Queue the swap of ``mine`` [rows, its width] with the other rank's [rows, ``width``]: (theirs, the event)."""
+        theirs = torch.empty((mine.shape[0], width), dtype=mine.dtype, device=mine.device)
+        self.stream.wait_event(torch.cuda.current_stream().record_event())
+        with torch.cuda.stream(self.stream):
+            prefill_hooks.SIDE_AR[0] = True
+            self.comm.exchange(mine, theirs)
+            prefill_hooks.SIDE_AR[0] = False
+        return theirs, self.stream.record_event()
+
+    def wait(self, event: torch.cuda.Event) -> None:
+        prefill_hooks.ASYNC_AR[0] = True
+        torch.cuda.current_stream().wait_event(event)
 
 
 class Mistral5MoE(Mistral5Router):
@@ -374,6 +565,51 @@ class Mistral5MoE(Mistral5Router):
                     prefix=f"{prefix}.experts",
                 )
 
+    _merged: torch.Tensor | None = None
+
+    def prepare_fused(self) -> None:
+        """One [gate | latent down projection, hidden] weight for the decode GEMV; the two layers become views of it."""
+        layers = [self.gate, self.routed_expert_down_proj]
+        if any(l.weight.dtype is not torch.bfloat16 for l in layers):
+            return
+        from freetoken.kernel.triton.mistral5_fused import merge_rows
+
+        self._merged = merge_rows(layers)
+
+    def route_latent(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """(router logits, weights, ids, expert input latent) of the routed branch's normed input."""
+        if self._merged is not None and self.bias_space == "score" and x.shape[0] <= 16 and _fused_for(x):
+            from freetoken.kernel.triton.mistral5_fused import gemv_rows, router_topk
+
+            logits, latent = gemv_rows(x, self._merged, out_dtype=torch.float32).split(
+                [self.num_experts, self.routed_expert_down_proj.weight.shape[0]], dim=-1)
+            return logits, *router_topk(logits, self.router_biases, self.top_k, self.routed_scale), latent
+        return *self.route(x), linear_bf16(x, weight_of(self.routed_expert_down_proj))
+
+    def route_early(self, x: torch.Tensor):
+        """Decode, before the mixer: the routed branch only reads the block's input streams, so its missing experts can
+        cross PCIe inside the mixer's launches. (route_latent's result, CopyPlan) or None."""
+        if self.experts is None or self._merged is None or x.shape[0] > 16 or not _EARLY_ROUTE:
+            return None
+        routed = self.route_latent(x)
+        plan = self.experts.admit(routed[2])
+        return (routed, plan)
+
+    def forward_overlapped(self, routed_normed: torch.Tensor, side: SideReduce, between) -> torch.Tensor:
+        """A prompt chunk's routed branch; ``between()`` queues other work once the experts' first projection is queued."""
+        _, weights, ids, latent = self.route_latent(routed_normed)
+        prefill_hooks.BETWEEN[0], self.experts.defer_all_reduce = between, True
+        try:
+            combined = self.experts.routed_forward(
+                latent.to(torch.bfloat16), weights.contiguous(), ids.to(torch.int32).contiguous()).to(torch.bfloat16)
+        finally:
+            self.experts.defer_all_reduce = False
+        if prefill_hooks.BETWEEN[0] is not None:
+            prefill_hooks.BETWEEN[0] = None
+            between()
+        side.wait(side.start(combined, waits=True))
+        return linear_bf16(self.routed_expert_norm.forward(combined), weight_of(self.routed_expert_up_proj))
+
     def read_routed(self, streams: torch.Tensor, eps: float | None = None) -> torch.Tensor:
         return self.shortcut_wide_residual.read(
             streams, self.shortcut_norm.weight, self.eps if eps is None else eps
@@ -390,11 +626,22 @@ class Mistral5MoE(Mistral5Router):
         mxfp8_shared: bool = False,
         clamp_scale: float | None = None,
         comm=None,
+        sum_update: bool = True,
+        early=None,
     ) -> dict[str, Any]:
         clamp = self.clamp_scale if clamp_scale is None else clamp_scale
-        logits, weights, ids = self.route(routed_normed)
-        latent = linear_bf16(routed_normed, self.routed_expert_down_proj.weight)
-        if experts_fn is not None:
+        (logits, weights, ids, latent), plan = early or (self.route_latent(routed_normed), None)
+        if plan is None:
+            latent = latent.to(torch.bfloat16)  # a short prefill chunk's: only the decode kernel reads the GEMV's fp32
+        shared = None
+        if plan is not None:
+            if plan.dma is not None and plan.rung:  # more time for the copies: their wait rides the shared expert's w2
+                shared = self.shared_experts.forward(ffn_input, copy=None if _EXPERT_STEP else plan)
+            combined = self.experts.forward_step(latent, weights, ids, plan)
+            if combined is None:
+                self.experts.finish_copy(plan)
+                combined = self.experts.forward_admitted(latent, weights, ids)
+        elif experts_fn is not None:
             combined = experts_fn(latent, ids, weights)
         elif expert_bank is not None:
             from freetoken.moe.fused_mistral_fp4 import (
@@ -415,9 +662,10 @@ class Mistral5MoE(Mistral5Router):
             raise ValueError("Mistral5MoE.forward needs expert_bank, experts_fn or an attached offload cache")
         combined_bf = combined.to(torch.bfloat16)
         normed = self.routed_expert_norm.forward(combined_bf)
-        routed_out = linear_bf16(normed, self.routed_expert_up_proj.weight)
-        shared = self.shared_experts.forward(ffn_input, mxfp8=mxfp8_shared)
-        update = routed_out + shared
+        routed_out = linear_bf16(normed, weight_of(self.routed_expert_up_proj))
+        if shared is None:
+            shared = self.shared_experts.forward(ffn_input, mxfp8=mxfp8_shared)
+        update = routed_out + shared if sum_update else None  # else the stream-write kernel adds them
         return {
             "routed_output": routed_out,
             "shared_output": shared,

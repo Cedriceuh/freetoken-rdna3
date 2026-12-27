@@ -38,17 +38,27 @@ _ALL_RESIDENT = os.environ.get("FREETOKEN_PREFILL_ALL_RESIDENT", "1") == "1"
 # graphs are captured, instead of on first use (Qwen4-35B-A3B on two cards: ~3,300 of 10,496 experts resident after a
 # few conversations, so every short prefill chunk copied the experts it routed to that were still absent)
 _WARM_ALL = os.environ.get("FREETOKEN_MOE_WARM_ALL", "1") == "1"
+# FREETOKEN_MOE_WARM_PART (default 1 with FREETOKEN_MISTRAL_FUSED=1, else 0): a slot cache smaller than the model's experts
+# is filled too, evenly over the layers, instead of starting empty: with --moe-prefill-hit-d2d the first long read copies
+# only the others
+_WARM_PART = os.environ.get("FREETOKEN_MOE_WARM_PART", os.environ.get("FREETOKEN_MISTRAL_FUSED", "0")) == "1"
 # FREETOKEN_MOE_MISS_READS (default 1): a decode expert kernel that reads the slots being filled from host memory itself
 # (decode_reads_misses: the EXL3 and NVFP4 Triton GEMVs) gets the step's copy plan, and the cache copies only the other
 # banks
 _MISS_READS = os.environ.get("FREETOKEN_MOE_MISS_READS", "1") == "1"
+
+# FREETOKEN_PREFILL_HOST_AHEAD (default 1 with FREETOKEN_MISTRAL_FUSED=1, else 0): the staging buffers' slots are cleared by
+# value instead of through a masked index, whose size the host had to wait for: at every layer it stood until the layer two
+# before had run, then queued the next one late. The same slot map.
+_HOST_AHEAD = os.environ.get("FREETOKEN_PREFILL_HOST_AHEAD", os.environ.get("FREETOKEN_MISTRAL_FUSED", "0")) == "1"
 
 # FREETOKEN_PREFILL_HIT_LOG=1: log each prefill chunk's hit-D2D share (expert rows gathered
 # from the cache instead of crossing PCIe).
 _PREFILL_HIT_LOG = os.getenv("FREETOKEN_PREFILL_HIT_LOG", "").strip().lower() in ("1", "true", "yes", "on")
 
 from freetoken.kernel.fast_index_copy import default_blocks_per_bank
-from freetoken.utils import init_logger, release_cached_vram
+from freetoken.moe import prefill_hooks
+from freetoken.utils import init_logger, release_cached_vram, side_stream
 
 if TYPE_CHECKING:
     from freetoken.moe.offload_kernels import HybridRoutes
@@ -351,6 +361,7 @@ class OffloadMoeCache:
         # Source pointers are per layer (_copy_src_ptrs[layer_id] -> [num_banks] device
         # tensor); dst pointers are per pool and row bytes per layout.
         self._copy_fused_ok = False
+        self._expert_dma = None  # expert_dma()
         self._copy_side_stream: torch.cuda.Stream | None = None
         self._copy_blocks_per_bank = 8
         self._copy_dst_ptrs: torch.Tensor | None = None
@@ -386,6 +397,10 @@ class OffloadMoeCache:
         self._prefill_slot_snapshot: torch.Tensor | None = None
         self._prefill_snapshot_np = None
         self._prefill_hit_d2d_active = False
+        self.prefill_hits_in_place = False  # set by the layer when its kernel takes a slot map
+        self._prefill_rows: list[torch.Tensor | None] = [None, None]
+        self._prefill_tickets: list[int | None] = [None, None]  # the copies of a buffer's misses, where CopyBatches runs them
+        self._probe_copy_engine = False
         self._prefill_prefetch: dict = {}  # layer -> (ready event, slots) of a predicted prefetch on the copy stream
         self._prefetch_deferred = None  # FREETOKEN_PREFILL_PREFETCH_DEFER: the plan copy not yet read (_flush_prefetch)
         self._prefetch_plan_host: torch.Tensor | None = None
@@ -691,6 +706,9 @@ class OffloadMoeCache:
         self._copy_feat_bytes = [ptrs(rows) for rows in self._row_bytes]
         self._copy_dst_ptrs_host = dst_ptrs
         self._copy_src_ptrs_host = layer_src_ptrs
+        if self._expert_dma is not None:  # its tables hold the old pool's addresses
+            self._expert_dma.close()
+            self._expert_dma = None
         # hit-D2D gather serves only the big banks; small banks are whole-layer
         # H2D entries (see _SMALL_BANK_FEAT_BYTES), so their rows never need D2D.
         # The gather copies cache rows of the layer's pool into its staging buffer, row == expert id.
@@ -881,7 +899,7 @@ class OffloadMoeCache:
         self._prefill_buffer_has_release_event = [False, False]
         # the double buffers are the staging views (_slice_pools), on top of the first pools' slots
         if self.device.type == "cuda":
-            self.prefill_copy_stream = torch.cuda.Stream(device=self.device)
+            self.prefill_copy_stream = side_stream(device=self.device)
             self.prefill_ready_events = [torch.cuda.Event() for _ in range(2)]
             self.prefill_release_events = [torch.cuda.Event() for _ in range(2)]
             self.prefill_begin_event = torch.cuda.Event()
@@ -901,8 +919,12 @@ class OffloadMoeCache:
     def _invalidate_prefill_buffer(self, buffer_id: int, layer_id: int) -> None:
         """Take buffer ``buffer_id``'s slots for staging ``layer_id``."""
         slots = self._inval[buffer_id]
-        old_ids = self.id_of_slot[slots]
-        self.slot_for_id.view(-1)[old_ids[old_ids >= 0].long()] = -1
+        if _HOST_AHEAD and isinstance(slots, slice) and len(self.pool_sizes) == 1:
+            held = self.slot_for_id
+            held.masked_fill_((held >= slots.start) & (held < slots.stop), -1)
+        else:
+            old_ids = self.id_of_slot[slots]
+            self.slot_for_id.view(-1)[old_ids[old_ids >= 0].long()] = -1
         self.id_of_slot[slots] = -1
         # usage=0 makes these slots the oldest, so the argmin(usage) victim selection in
         # ensure_experts evicts them first.
@@ -954,6 +976,7 @@ class OffloadMoeCache:
             with torch.cuda.stream(self.prefill_copy_stream):
                 self._prefill_slot_snapshot.copy_(self.slot_for_id, non_blocking=True)
             self.prefill_copy_stream.synchronize()
+            self._probe_copy_engine = True
 
     def prefetch_prefill_layer(self, layer_id: int, step: int | None = None) -> None:
         """Stage ``layer_id`` in the overlap buffer of ``step`` (``prefill_step``; the layer id by default)."""
@@ -1074,7 +1097,8 @@ class OffloadMoeCache:
                     f"from the cache ({100 * self._chunk_hit_rows / (self.num_layers * E):.1f} %)"
                 )
                 self._chunk_hit_rows = 0
-        if self._gather_feat_bytes[layout] is not None:
+        self._prefill_rows[buffer_id] = self._rows_in_place(layer_id, buffer_id) if self.prefill_hits_in_place else None
+        if self._gather_feat_bytes[layout] is not None and self._prefill_rows[buffer_id] is None:
             prefill_hit_compact(self, layer_id)
             # blocks_per_bank=64 vs the PCIe-tuned default of 8: HBM D2D needs the
             # wider grid (~22 GB/s per 1024-thread block on H100).
@@ -1112,14 +1136,17 @@ class OffloadMoeCache:
                     dst.extend(stage + starts * feat)
                     src.extend(self._copy_src_ptrs_host[layer_id][b] + starts * feat)
                     nbytes.extend(lengths * feat)
+            batches, self._prefill_tickets[buffer_id] = prefill_hooks.EXPERT_BATCHES[0], None
             if dst:
-                self._batch_memcpy(
-                    torch.tensor(dst, dtype=torch.int64),
-                    torch.tensor(src, dtype=torch.int64),
-                    torch.tensor(nbytes, dtype=torch.int64),
-                    torch.cuda.current_stream(self.device).cuda_stream,
-                )
+                tables = [torch.tensor(t, dtype=torch.int64) for t in (dst, src, nbytes)]
+                if batches is not None:
+                    self._prefill_tickets[buffer_id] = batches.copy(*tables)
+                else:
+                    self._batch_memcpy(*tables, torch.cuda.current_stream(self.device).cuda_stream)
             self.prefill_ready_events[buffer_id].record(self.prefill_copy_stream)
+        if self._probe_copy_engine and miss.size and prefill_hooks.EXPERTS_QUEUED[0] is not None:
+            self._probe_copy_engine = False
+            prefill_hooks.EXPERTS_QUEUED[0]()
 
     def wait_prefill_layer(self, layer_id: int, step: int | None = None) -> tuple[torch.Tensor, ...]:
         """Full-layer ``[num_experts, ...]`` bank views for ``layer_id``, one per
@@ -1133,7 +1160,24 @@ class OffloadMoeCache:
         assert self._prefill_buffer_layer[buffer_id] == layer_id
         if self.prefill_ready_events:
             torch.cuda.current_stream(self.device).wait_event(self.prefill_ready_events[buffer_id])
+            if self._prefill_hit_d2d_active and self._prefill_tickets[buffer_id] is not None:
+                prefill_hooks.EXPERT_BATCHES[0].wait(self._prefill_tickets[buffer_id])
         return self.stage_views(layer_id, buffer_id)
+
+    def _rows_in_place(self, layer_id: int, buffer_id: int) -> torch.Tensor | None:
+        """Expert id -> pool row of a staged layer whose resident experts stay where they are: the staging buffers are the
+        pool's first rows, so a kernel that takes a slot map reads both without the gather. None: the layout forbids it."""
+        E = self.num_experts
+        row_bytes = self._row_bytes[self.layer_layout[layer_id]]
+        if len(self.pool_sizes) != 1 or any(s != E * r for s, r in zip(self._stage_bytes, row_bytes)):
+            return None
+        live = self.slot_for_id[layer_id]
+        staged = torch.arange(buffer_id * E, (buffer_id + 1) * E, dtype=live.dtype, device=live.device)
+        return torch.where(live >= self._pool_stable_from[0], live, staged)
+
+    def prefill_rows(self, layer_id: int, step: int | None = None) -> torch.Tensor | None:
+        """The rows of ``pool_bank_views`` holding a waited layer's experts, or None when ``wait_prefill_layer``'s views do."""
+        return self._prefill_rows[(layer_id if step is None else step) % 2] if self._prefill_hit_d2d_active else None
 
     def release_prefill_layer(self, layer_id: int, step: int | None = None) -> None:
         if step is None:
@@ -1218,11 +1262,31 @@ class OffloadMoeCache:
             self.collect_decode_freq = freq
         return bool((self.slot_for_id >= 0).all())
 
+    def _fill_evenly(self, group: int = 32) -> None:
+        """Fill a cache smaller than the model with the same number of experts of every layer, ``group`` at a time around the
+        layers: the slots a prefill stages over (the first ones) then cost every layer the same."""
+        layers = sorted(set(self.layer_order or range(self.num_layers)))  # without a bank no forward reads
+        rounds = min(self.cache_size // (len(layers) * group), self.num_experts // group)
+        freq, self.collect_decode_freq = self.collect_decode_freq, False
+        try:
+            for start in range(0, rounds * group, group):
+                for layer in layers:
+                    ids = torch.arange(start, start + group, dtype=torch.int32, device=self.device).view(-1, 1)
+                    self.ensure_experts(layer, ids)
+                    self.copy_missing()
+        finally:
+            self.collect_decode_freq = freq
+        torch.cuda.synchronize(self.device)
+        held = int((self.slot_for_id >= 0).sum())
+        logger.info_rank0(f"MoE slot cache: {held} experts resident at the start ({rounds * group} of {self.num_experts} a layer)")
+
     def warm_all(self) -> bool:
         """Fill every expert's slot when the cache holds them all (FREETOKEN_MOE_WARM_ALL): decode steps then never
         miss and short prefill chunks skip the slot bookkeeping (FREETOKEN_PREFILL_ALL_RESIDENT). False where the
         cache is smaller than the model's experts or a layer is not a plain GPU layer with pinned banks."""
         if not (_WARM_ALL and self._holds_every_expert()):
+            if _WARM_PART and len(self.pool_sizes) == 1 and self._copy_fused_ok and not self._unpinned_layers:
+                self._fill_evenly()
             return False
         done = self._fill_absent()
         torch.cuda.synchronize(self.device)
@@ -1629,7 +1693,7 @@ class OffloadMoeCache:
         the slots. CUDA-graph capturable (the fork and join are captured as graph edges)."""
         cur = torch.cuda.current_stream(self.device)
         if self._copy_side_stream is None:
-            self._copy_side_stream = torch.cuda.Stream(device=self.device)
+            self._copy_side_stream = side_stream(device=self.device)
         self._copy_side_stream.wait_stream(cur)
         with torch.cuda.stream(self._copy_side_stream):
             self.copy_missing()
@@ -1657,6 +1721,21 @@ class OffloadMoeCache:
         plan = (self.evict_slots, self.src_indices, self.num_indices, self._copy_src_ptrs[layer_id])
         rows = self._row_bytes[self.layer_layout[layer_id]]
         return plan, {name: (k, rows[k]) for name, k in index.items()}
+
+    def expert_dma(self):
+        """The copy engine's host thread over this cache's banks and slots (kernel/expert_dma.py), or None where it cannot
+        serve (another bank count, a layer without pinned banks) or, not built yet, inside a graph capture."""
+        if self._expert_dma is None and not torch.cuda.is_current_stream_capturing():
+            from freetoken.kernel.expert_dma import ExpertDma
+
+            if len(self.bank_schema) != 4 or not self._copy_fused_ok or self._unpinned_layers:
+                return None
+            layers, banks = range(self.num_layers), range(4)
+            self._expert_dma = ExpertDma(
+                [list(self._copy_src_ptrs_host[l]) for l in layers],
+                [[self._copy_dst_ptrs_host[k] + self._pool_offsets[k][self.pool_of_layer[l]] for k in banks] for l in layers],
+                [[self._row_bytes[self.layer_layout[l]][k] for k in banks] for l in layers], self.device)
+        return self._expert_dma
 
     def ensure_experts_copy_except(self, layer_id: int, expert_ids: torch.Tensor, skip: tuple[int, ...]) -> None:
         """``ensure_experts`` then ``copy_missing_except(skip)``, in one launch where the sequential admission serves

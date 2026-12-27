@@ -1,110 +1,79 @@
 <!doctype html>
 <!-- Source of social-preview.png (1280x640, the README banner and the repository's social preview). Every figure comes
-     from docs/rdna3/benchmarks.md: decode = the depth sweep's TG range (one request, MTP head on, greedy, from 9k
-     tokens to the profile's maximum context; a bar's fill goes to the lowest step, its lighter part to the highest,
-     300 tok/s = the full track), PP = the same sweep's new blocks, RAM = memory locked while serving;
-     update both together, then render (fonts: Ubuntu Sans, Ubuntu Sans Mono):
+     from docs/rdna3/benchmarks.md, qwen4-35b.md and mistral5-nano.md: writing = the depth sweep's TG range (one request,
+     MTP head on, greedy, from 9k tokens to 260k on two cards and 124k on one; a bar's bright part goes to the slowest
+     step, its dim part to the fastest, 300 tok/s = the full track), reading = the same sweep's new blocks (9,000 tok/s =
+     the full track), RAM = locked while serving (rdna3/tools/ram-locked.sh), max context = one conversation with a
+     profile or --ctx; update both together, then render (fonts: Ubuntu Sans, Ubuntu Sans Mono):
        google-chrome --headless=new --disable-gpu --hide-scrollbars --window-size=1280,640 \
          --screenshot=docs/rdna3/assets/social-preview.png docs/rdna3/assets/social-preview.html -->
 <html><head><meta charset="utf-8"><style>
-  :root { --bg: #111214; --card: #1a1b1f; --line: #2c2e34; --text: #f4f4f5; --dim: #a1a1aa; --mute: #71717a;
+  :root { --bg: #111214; --card: #1a1b1f; --line: #2c2e34; --text: #f4f4f5; --dim: #a1a1aa; --mute: #8a8a94;
           --red: #ff3d3d; --orange: #ff8a3d; --amber: #ffb340; }
   html, body { margin: 0; width: 1280px; height: 640px; overflow: hidden; background: var(--bg); }
-  body { position: relative; box-sizing: border-box; padding: 40px 56px 0; color: var(--text);
+  body { position: relative; box-sizing: border-box; padding: 26px 48px 0; color: var(--text);
          font-family: "Ubuntu Sans", "Noto Sans", "DejaVu Sans", sans-serif; }
   body::before { content: ""; position: absolute; inset: 0; pointer-events: none;
          background: radial-gradient(900px 420px at 100% -10%, rgba(255, 61, 61, .20), transparent 60%),
                      radial-gradient(700px 380px at -10% 110%, rgba(255, 138, 61, .10), transparent 60%); }
   .mono { font-family: "Ubuntu Sans Mono", "Noto Sans Mono", monospace; }
   header { display: flex; justify-content: space-between; align-items: flex-start; position: relative; }
-  h1 { font-size: 60px; font-weight: 800; letter-spacing: -1.5px; margin: 0; line-height: 1; }
+  h1 { font-size: 46px; font-weight: 800; letter-spacing: -1px; margin: 0; line-height: 1; }
   h1 span { background: linear-gradient(90deg, var(--red), var(--amber)); -webkit-background-clip: text; color: transparent; }
-  .sub { font-size: 25px; color: var(--dim); margin-top: 12px; }
-  .chips { display: flex; flex-direction: column; align-items: flex-end; gap: 9px; margin-top: 2px; }
-  .chip { font-size: 18px; color: var(--text); border: 1px solid var(--line); background: rgba(255, 255, 255, .03);
-          border-radius: 999px; padding: 6px 15px; }
-  .chip b { color: var(--orange); font-weight: 700; }
-  .model { position: relative; margin: 22px 0 13px; font-size: 19px; color: var(--dim); letter-spacing: .3px; }
-  .model b { color: var(--text); font-weight: 700; }
-  .model { display: flex; gap: 22px; }
-  .model .two { flex: 2; min-width: 0; margin-right: 22px; }
-  .model .one { flex: 1; min-width: 0; }
-  .cards { display: flex; gap: 22px; position: relative; }
-  .card { flex: 1; min-width: 0; background: var(--card); border: 1px solid var(--line); border-radius: 18px;
-          padding: 19px 22px 16px; box-shadow: 0 18px 50px -24px rgba(255, 61, 61, .35); }
-  .fmt { font-size: 26px; font-weight: 800; }
-  .size { font-size: 16px; color: var(--mute); margin-top: 4px; }
-  .big { margin-top: 12px; font-size: 54px; font-weight: 800; letter-spacing: -1px; line-height: 1; }
-  .big small { font-size: 22px; font-weight: 600; color: var(--dim); letter-spacing: 0; margin-left: 4px; }
-  .big.pending { color: var(--mute); }
-  .rows { margin-top: 16px; display: grid; grid-template-columns: 58px 1fr 92px; column-gap: 10px; row-gap: 3px;
-          align-items: center; font-size: 16px; }
-  .rows .k { color: var(--dim); font-size: 15px; }
-  .rows .v { text-align: right; font-weight: 700; white-space: nowrap; }
-  .rows .v small { font-weight: 400; font-size: 12px; color: var(--dim); }
-  .rows .sub { grid-column: 1 / span 3; font-size: 12.5px; color: var(--mute); margin-bottom: 12px; white-space: nowrap;
-               font-family: "Ubuntu Sans", sans-serif; }
-  .rows .sub b { color: var(--dim); font-weight: 600; font-family: "Ubuntu Sans Mono", monospace; }
-  .track { position: relative; height: 12px; border-radius: 6px; background: #24262b; overflow: hidden; }
-  .ext { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 6px; background: rgba(255, 138, 61, .38); }
-  .fill { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 6px; background: linear-gradient(90deg, var(--red), var(--orange)); }
-  .todo { height: 100%; background: repeating-linear-gradient(45deg, #2b2d33 0 6px, #24262b 6px 12px); }
-  .card { padding: 20px 20px 16px; }
-  .legal span { white-space: nowrap; }
-  .ref { margin-top: 11px; font-size: 14px; line-height: 1.45; color: var(--orange); }
-  .ref span { color: var(--mute); }
-  .legal { position: absolute; left: 56px; right: 56px; bottom: 18px; display: flex; justify-content: space-between;
-           font-size: 15px; color: var(--mute); }
+  .sub { font-size: 21px; color: var(--dim); margin-top: 8px; }
+  .chips { display: grid; grid-template-columns: auto auto; gap: 8px; justify-items: end; }
+  .chip { font-size: 16px; border: 1px solid var(--line); background: rgba(255, 255, 255, .03); border-radius: 999px;
+          padding: 5px 14px; white-space: nowrap; }
+  .chips .chip:last-child { grid-column: 1 / span 2; }
+  .t { position: relative; margin-top: 13px; background: var(--card); border: 1px solid var(--line); border-radius: 16px;
+       padding: 0 24px; box-shadow: 0 18px 50px -24px rgba(255, 61, 61, .35); }
+  .hd, .m { display: grid; grid-template-columns: 318px 1fr; column-gap: 20px; align-items: center; }
+  .hd { height: 44px; font-size: 15px; font-weight: 600; line-height: 1.15; }
+  .hd small { display: block; font-size: 13px; font-weight: 400; color: var(--mute); }
+  .hd .r { text-align: right; }
+  .g { display: grid; grid-template-columns: 80px 1fr 82px 16px 1fr 118px 60px 88px; column-gap: 10px; align-items: center; }
+  .m { border-top: 1px solid var(--line); padding: 7px 0; }
+  .nm { font-size: 21px; font-weight: 800; line-height: 1.15; white-space: nowrap; display: flex; align-items: center; gap: 8px; }
+  .tag { font-size: 13px; font-weight: 600; border: 1px solid #474a53; border-radius: 6px; padding: 1px 6px;
+         line-height: 1.4; letter-spacing: -.2px; }
+  .ds { font-size: 15px; color: var(--dim); margin-top: 4px; white-space: nowrap; }
+  .rp { font-size: 12.5px; color: var(--orange); margin-top: 4px; white-space: nowrap; }
+  .row { height: 29px; }
+  .gpu { font-size: 16px; color: var(--dim); white-space: nowrap; }
+  .v { font-size: 18.5px; font-weight: 700; text-align: right; white-space: nowrap; }
+  .track { position: relative; height: 11px; border-radius: 6px; background: #24262b; overflow: hidden; }
+  .ext, .fill { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 6px; }
+  .ext { background: rgba(255, 138, 61, .38); }
+  .fill { background: linear-gradient(90deg, var(--red), var(--orange)); }
+  .legal { position: absolute; left: 48px; right: 48px; bottom: 12px; display: flex; justify-content: space-between;
+           font-size: 14px; color: var(--mute); white-space: nowrap; }
 </style></head><body>
-  <header>
-    <div>
-      <h1>freetoken<span>-rdna3</span></h1>
-      <div class="sub">Big MoE models on AMD Radeon RX 7900 XTX / XT, one or two cards</div>
-    </div>
-    <div class="chips">
-      <div class="chip">OpenAI / Anthropic API</div>
-      <div class="chip">tool calls &nbsp;·&nbsp; thinking &nbsp;·&nbsp; images</div>
-      <div class="chip">one Docker image &nbsp;·&nbsp; ROCm 10.1</div>
-    </div>
-  </header>
-
-  <div class="model"><div class="two"><b>Qwen3.8-Flash-Next</b> &nbsp;·&nbsp; 125B MoE, 6B active</div><div class="one"><b>Qwen4-35B-A3B</b> &nbsp;·&nbsp; 35B MoE, 3B active</div></div>
-
-  <div class="cards">
-    <div class="card">
-      <div class="fmt">NVFP4</div>
-      <div class="size">4-bit experts &nbsp;·&nbsp; 135 GB</div>
-      <div class="rows mono">
-<div class="k">XTX+XT</div><div class="track"><div class="ext" style="width: 47.3%"></div><div class="fill" style="width: 38.3%"></div></div><div class="v">115–142<small> tok/s</small></div><div class="sub">PP <b>3.2–4.0k</b> tok/s &nbsp;·&nbsp; RAM <b>85</b> GiB &nbsp;·&nbsp; max context <b>262k</b></div>
-        <div class="k">XTX</div><div class="track"><div class="ext" style="width: 18.3%"></div><div class="fill" style="width: 15.3%"></div></div><div class="v">46–55<small> tok/s</small></div><div class="sub">PP <b>2.4–2.9k</b> tok/s &nbsp;·&nbsp; RAM <b>74</b> GiB &nbsp;·&nbsp; max context <b>262k</b></div>
-        <div class="k">XT</div><div class="track"><div class="ext" style="width: 14.3%"></div><div class="fill" style="width: 12.3%"></div></div><div class="v">37–43<small> tok/s</small></div><div class="sub">PP <b>2.2–2.6k</b> tok/s &nbsp;·&nbsp; RAM <b>74</b> GiB &nbsp;·&nbsp; max context <b>262k</b></div>
-      </div>
-      <div class="ref mono">RadixArk/Qwen3.8-Flash-Next-NVFP4</div>
-    </div>
-
-    <div class="card">
-      <div class="fmt">EXL3 3.05 bpw</div>
-      <div class="size">3-bit experts &nbsp;·&nbsp; 85 GB</div>
-      <div class="rows mono">
-        <div class="k">XTX+XT</div><div class="track"><div class="ext" style="width: 57.3%"></div><div class="fill" style="width: 45.0%"></div></div><div class="v">135–172<small> tok/s</small></div><div class="sub">PP <b>3.5–3.8k</b> tok/s &nbsp;·&nbsp; RAM <b>63</b> GiB &nbsp;·&nbsp; max context <b>262k</b></div>
-        <div class="k">XTX</div><div class="track"><div class="ext" style="width: 25.0%"></div><div class="fill" style="width: 22.7%"></div></div><div class="v">68–75<small> tok/s</small></div><div class="sub">PP <b>2.4–2.7k</b> tok/s &nbsp;·&nbsp; RAM <b>53</b> GiB &nbsp;·&nbsp; max context <b>262k</b></div>
-        <div class="k">XT</div><div class="track"><div class="ext" style="width: 20.0%"></div><div class="fill" style="width: 18.0%"></div></div><div class="v">54–60<small> tok/s</small></div><div class="sub">PP <b>2.2–2.4k</b> tok/s &nbsp;·&nbsp; RAM <b>53</b> GiB &nbsp;·&nbsp; max context <b>262k</b></div>
-      </div>
-      <div class="ref mono">turboderp/Qwen3.8-Flash-Next-exl3</div>
-    </div>
-
-    <div class="card">
-      <div class="fmt">NVFP4</div>
-      <div class="size">4-bit experts &nbsp;·&nbsp; 47 GB</div>
-      <div class="rows mono">
-        <div class="k">XTX+XT</div><div class="track"><div class="ext" style="width: 93.7%"></div><div class="fill" style="width: 60.3%"></div></div><div class="v">181–281<small> tok/s</small></div><div class="sub">PP <b>6.0–7.0k</b> tok/s &nbsp;·&nbsp; RAM <b>32</b> GiB &nbsp;·&nbsp; max context <b>1M</b></div>
-        <div class="k">XTX</div><div class="track"><div class="ext" style="width: 59.7%"></div><div class="fill" style="width: 52.0%"></div></div><div class="v">156–179<small> tok/s</small></div><div class="sub">PP <b>4.8–5.2k</b> tok/s &nbsp;·&nbsp; RAM <b>26</b> GiB &nbsp;·&nbsp; max context <b>262k</b></div>
-        <div class="k">XT</div><div class="track"><div class="ext" style="width: 52.3%"></div><div class="fill" style="width: 46.0%"></div></div><div class="v">138–157<small> tok/s</small></div><div class="sub">PP <b>4.4–4.7k</b> tok/s &nbsp;·&nbsp; RAM <b>26</b> GiB &nbsp;·&nbsp; max context <b>262k</b></div>
-      </div>
-      <div class="ref mono">RadixArk/Qwen4-35B-A3B-NVFP4</div>
-    </div>
-  </div>
-
-  <div class="legal"><span>FreeToken engine &nbsp;·&nbsp; ROCm &nbsp;·&nbsp; Apache-2.0</span>
-    <span>bars: decode speed, one request &nbsp;·&nbsp; PP: prompt reading speed</span></div>
+<header>
+  <div><h1>freetoken<span>-rdna3</span></h1><div class="sub">Big MoE models on AMD Radeon RX 7900 XTX / XT, one or two cards</div></div>
+  <div class="chips"><div class="chip">OpenAI / Anthropic API</div><div class="chip">one Docker image &nbsp;·&nbsp; ROCm 10.1</div><div class="chip">tool calls &nbsp;·&nbsp; thinking &nbsp;·&nbsp; images (Qwen)</div></div>
+</header>
+<div class="t">
+  <div class="hd"><div>Model<small>parameters &nbsp;·&nbsp; weights &nbsp;·&nbsp; download</small></div><div class="g"><div>Cards<small>RX 7900</small></div><div style="grid-column:2 / span 2">Writing speed<small>answer, tok/s</small></div><div style="grid-column:5 / span 2">Reading speed<small>prompt, tok/s</small></div><div class="r">RAM<small>GiB</small></div><div class="r">Max context<small>tokens</small></div></div></div>
+  <div class="m"><div><div class="nm">Qwen4-35B-A3B<span class="tag">NVFP4</span></div><div class="ds">35B, 3B active &nbsp;·&nbsp; 4-bit experts &nbsp;·&nbsp; 44 GiB</div><div class="rp mono">RadixArk/Qwen4-35B-A3B-NVFP4</div></div><div>
+    <div class="g row"><div class="gpu">XTX + XT</div><div class="track"><div class="ext" style="width:93.7%"></div><div class="fill" style="width:60.3%"></div></div><div class="v mono">181–281</div><div></div><div class="track"><div class="ext" style="width:77.8%"></div><div class="fill" style="width:66.7%"></div></div><div class="v mono">6,000–7,000</div><div class="v mono">32</div><div class="v mono">1M</div></div>
+    <div class="g row"><div class="gpu">XTX</div><div class="track"><div class="ext" style="width:59.7%"></div><div class="fill" style="width:52.0%"></div></div><div class="v mono">156–179</div><div></div><div class="track"><div class="ext" style="width:57.8%"></div><div class="fill" style="width:53.3%"></div></div><div class="v mono">4,800–5,200</div><div class="v mono">26</div><div class="v mono">262k</div></div>
+    <div class="g row"><div class="gpu">XT</div><div class="track"><div class="ext" style="width:52.3%"></div><div class="fill" style="width:46.0%"></div></div><div class="v mono">138–157</div><div></div><div class="track"><div class="ext" style="width:52.2%"></div><div class="fill" style="width:48.9%"></div></div><div class="v mono">4,400–4,700</div><div class="v mono">26</div><div class="v mono">262k</div></div>
+  </div></div>
+  <div class="m"><div><div class="nm">Mistral 5 Nano<span class="tag">MXFP4</span></div><div class="ds">95B, 7B active &nbsp;·&nbsp; 4-bit experts &nbsp;·&nbsp; 59 GiB</div><div class="rp mono">mistralai/NemoChonk-Nano-95B-A7B-Preview</div></div><div>
+    <div class="g row"><div class="gpu">XTX + XT</div><div class="track"><div class="ext" style="width:50.0%"></div><div class="fill" style="width:46.0%"></div></div><div class="v mono">138–150</div><div></div><div class="track"><div class="ext" style="width:91.3%"></div><div class="fill" style="width:65.2%"></div></div><div class="v mono">5,870–8,220</div><div class="v mono">54</div><div class="v mono">1M</div></div>
+    <div class="g row"><div class="gpu">XTX</div><div class="track"><div class="ext" style="width:30.7%"></div><div class="fill" style="width:28.7%"></div></div><div class="v mono">86–92</div><div></div><div class="track"><div class="ext" style="width:46.2%"></div><div class="fill" style="width:40.4%"></div></div><div class="v mono">3,640–4,160</div><div class="v mono">52</div><div class="v mono">262k</div></div>
+    <div class="g row"><div class="gpu">XT</div><div class="track"><div class="ext" style="width:27.0%"></div><div class="fill" style="width:24.3%"></div></div><div class="v mono">73–81</div><div></div><div class="track"><div class="ext" style="width:42.6%"></div><div class="fill" style="width:37.6%"></div></div><div class="v mono">3,380–3,830</div><div class="v mono">52</div><div class="v mono">262k</div></div>
+  </div></div>
+  <div class="m"><div><div class="nm">Qwen3.8-Flash-Next<span class="tag">EXL3 3.05 bpw</span></div><div class="ds">125B, 6B active &nbsp;·&nbsp; 3-bit experts &nbsp;·&nbsp; 79 GiB</div><div class="rp mono">turboderp/Qwen3.8-Flash-Next-exl3</div></div><div>
+    <div class="g row"><div class="gpu">XTX + XT</div><div class="track"><div class="ext" style="width:57.3%"></div><div class="fill" style="width:45.0%"></div></div><div class="v mono">135–172</div><div></div><div class="track"><div class="ext" style="width:41.9%"></div><div class="fill" style="width:38.8%"></div></div><div class="v mono">3,490–3,770</div><div class="v mono">63</div><div class="v mono">262k</div></div>
+    <div class="g row"><div class="gpu">XTX</div><div class="track"><div class="ext" style="width:25.0%"></div><div class="fill" style="width:22.7%"></div></div><div class="v mono">68–75</div><div></div><div class="track"><div class="ext" style="width:29.8%"></div><div class="fill" style="width:26.4%"></div></div><div class="v mono">2,380–2,680</div><div class="v mono">53</div><div class="v mono">262k</div></div>
+    <div class="g row"><div class="gpu">XT</div><div class="track"><div class="ext" style="width:20.0%"></div><div class="fill" style="width:18.0%"></div></div><div class="v mono">54–60</div><div></div><div class="track"><div class="ext" style="width:26.9%"></div><div class="fill" style="width:24.0%"></div></div><div class="v mono">2,160–2,420</div><div class="v mono">53</div><div class="v mono">262k</div></div>
+  </div></div>
+  <div class="m"><div><div class="nm">Qwen3.8-Flash-Next<span class="tag">NVFP4</span></div><div class="ds">125B, 6B active &nbsp;·&nbsp; 4-bit experts &nbsp;·&nbsp; 126 GiB</div><div class="rp mono">RadixArk/Qwen3.8-Flash-Next-NVFP4</div></div><div>
+    <div class="g row"><div class="gpu">XTX + XT</div><div class="track"><div class="ext" style="width:47.3%"></div><div class="fill" style="width:38.3%"></div></div><div class="v mono">115–142</div><div></div><div class="track"><div class="ext" style="width:44.8%"></div><div class="fill" style="width:35.1%"></div></div><div class="v mono">3,160–4,030</div><div class="v mono">85</div><div class="v mono">262k</div></div>
+    <div class="g row"><div class="gpu">XTX</div><div class="track"><div class="ext" style="width:18.3%"></div><div class="fill" style="width:15.3%"></div></div><div class="v mono">46–55</div><div></div><div class="track"><div class="ext" style="width:32.2%"></div><div class="fill" style="width:26.1%"></div></div><div class="v mono">2,350–2,900</div><div class="v mono">74</div><div class="v mono">262k</div></div>
+    <div class="g row"><div class="gpu">XT</div><div class="track"><div class="ext" style="width:14.3%"></div><div class="fill" style="width:12.3%"></div></div><div class="v mono">37–43</div><div></div><div class="track"><div class="ext" style="width:29.2%"></div><div class="fill" style="width:24.2%"></div></div><div class="v mono">2,180–2,630</div><div class="v mono">74</div><div class="v mono">262k</div></div>
+  </div></div>
+</div>
+<div class="legal"><span>FreeToken engine &nbsp;·&nbsp; ROCm &nbsp;·&nbsp; Apache-2.0</span><span>one request at a time &nbsp;·&nbsp; RAM at the default context &nbsp;·&nbsp; bright bar: slowest measured, dim bar: fastest</span></div>
 </body></html>

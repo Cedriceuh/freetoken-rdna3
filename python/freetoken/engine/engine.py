@@ -33,7 +33,7 @@ from freetoken.moe.host_banks import PinFailed
 from freetoken.moe.locked_fetch import attach_locked_fetch, check_locked_fetch_config, locked_pool_tags, settle_banks, staging_reserve
 from freetoken.moe.offload_cache import OffloadMoeCache, attach_offload_moe_cache, bank_layouts
 from freetoken.moe.pool_policy import group_layers, make_pools, pool_of_layer, resolve_profile, split_slots, stage_floor
-from freetoken.utils import align_ceil, init_logger, is_sm100_family, is_sm90_family, mem_GB, release_cached_vram, torch_dtype
+from freetoken.utils import align_ceil, init_logger, is_sm100_family, is_sm90_family, mem_GB, release_cached_vram, side_stream, torch_dtype
 
 from .config import EngineConfig
 from .graph import GraphRunner, _determine_cuda_graph_bs
@@ -633,7 +633,7 @@ class Engine:
         self.device = bind_assigned_gpu(config.tp_info.rank)
         _adjust_config(config)
         torch.manual_seed(42)
-        self.stream = torch.cuda.Stream()
+        self.stream = side_stream()
         torch.cuda.set_stream(self.stream)
         self.dtype = config.dtype
         self.config = config  # retained for runtime cache rebuild (rebuild_runtime_cache)
@@ -783,20 +783,7 @@ class Engine:
         # ======================= Sampler initialization ========================
         self.sampler = Sampler(self.device, config.model_config.vocab_size)
 
-        # padded rows replay this request, so it carries one token per decode row
-        self.dummy_req = Req(
-            input_ids=torch.zeros(config.decode_rows_per_req, dtype=torch.int32, device="cpu"),
-            table_idx=config.max_running_req,
-            cached_len=0,
-            output_len=1,
-            uid=-1,
-            sampling_params=None,  # type: ignore
-            cache_handle=None,  # type: ignore
-        )
-        # padded/dummy rows index the GDN padding slot (0) so gather/scatter hits scratch.
-        # Naive GDN keys state by table_idx, where slot 0 is a live request and the dummy's own row is the scratch.
-        if self.linear_state_pool is not None and config.cache_type == "hybrid_radix":
-            self.dummy_req.linear_slot_idx = self.linear_state_pool.padding_slot
+        self.dummy_req = self._padding_req(config.decode_rows_per_req)
         self.page_table[self.dummy_req.table_idx].fill_(num_tokens)  # point to dummy page
 
         # ======================= Verify state initialization ========================
@@ -1657,6 +1644,9 @@ class Engine:
         if self.linear_backend is not None:
             self.linear_backend.reset_capture()
         self.graph_runner.destroy_cuda_graphs()
+        if getattr(self, "decode_graph_runner", None) is not None:
+            self.decode_graph_runner.destroy_cuda_graphs()
+            self.decode_graph_runner = None
         if self.spec is not None:
             # the draft KV is keyed by the target's slots, so it can stay only when the target KV pool does
             self.spec.detach(keep_kv=num_pages is None and num_swa_pages is None)
@@ -1695,41 +1685,76 @@ class Engine:
         # reuse the startup-resolved bs set (see above)
         self.graph_runner = self._make_graph_runner(prior_graph_bs, free_min, aligned_max_seq_len)
 
+    def _padding_req(self, rows: int) -> Req:
+        """The request a graph batch's padded rows replay: one token per decode row."""
+        req = Req(
+            input_ids=torch.zeros(rows, dtype=torch.int32, device="cpu"),
+            table_idx=self.config.max_running_req,
+            cached_len=0,
+            output_len=1,
+            uid=-1,
+            sampling_params=None,  # type: ignore
+            cache_handle=None,  # type: ignore
+        )
+        # padded/dummy rows index the GDN padding slot (0) so gather/scatter hits scratch.
+        # Naive GDN keys state by table_idx, where slot 0 is a live request and the dummy's own row is the scratch.
+        if self.linear_state_pool is not None and self.config.cache_type == "hybrid_radix":
+            req.linear_slot_idx = self.linear_state_pool.padding_slot
+        return req
+
     def _make_graph_runner(self, cuda_graph_bs, free_memory: int, max_seq_len: int) -> GraphRunner:
-        """The target's graphs: the decode family, or with speculative decoding the verify family in its place."""
+        """The target's graphs: the decode family, or with speculative decoding the verify family in its place.
+        A proposer whose verify falls back to a plain one-row decode past a concurrency cap gets the decode
+        family too, captured on its own buffers; the attention backend's capture scratch serves both row counts."""
         config = self.config
         self._graph_vocab(config)  # FREETOKEN_SPARSE_LOGITS: the decode forwards return this rank's logits shard
         rows = config.decode_rows_per_req
-        verify = {}
-        if rows > 1:
-            # every decode step is a verify; the verify scratch has max_running_req rows
-            cuda_graph_bs = [
-                bs for bs in _determine_cuda_graph_bs(cuda_graph_bs, config.cuda_graph_max_bs, free_memory)
-                if bs <= config.max_running_req
-            ]
-            verify = dict(rows_per_req=rows, phase="verify", batch_hook=self._prepare_verify_batch)
-        runner = GraphRunner(
+        common = dict(
             stream=self.stream,
             device=self.device,
             forward=self.model.forward,
             attn_backend=self.attn_backend,
-            cuda_graph_bs=cuda_graph_bs,
             cuda_graph_max_bs=config.cuda_graph_max_bs,
-            free_memory=free_memory,
             max_seq_len=max_seq_len,
             dummy_req=self.dummy_req,
             moe_offload_cache=self.moe_offload_cache,
             mrope=config.model_config.model_is_mrope,
             out_dtype=torch.float32,
             max_running_req=config.max_running_req,
-            **verify,
         )
+        self.decode_graph_runner = None
+        if rows > 1:
+            # verify steps run rows per request; the verify scratch has max_running_req requests
+            cuda_graph_bs = [
+                bs for bs in _determine_cuda_graph_bs(cuda_graph_bs, config.cuda_graph_max_bs, free_memory)
+                if bs <= config.max_running_req
+            ]
+            runner = GraphRunner(**common, cuda_graph_bs=cuda_graph_bs, free_memory=free_memory,
+                                 rows_per_req=rows, phase="verify", batch_hook=self._prepare_verify_batch)
+            needed = (self.spec is not None
+                      and getattr(self.spec, "decode_graphs_needed", lambda n: False)(config.max_running_req))
+            if needed and runner.graph_bs_list:
+                # the verify runner called the backend's init_capture_graph with this rows_per_req, whose
+                # scratch holds token_to_req for both 1 and rows_per_req
+                self.decode_graph_runner = GraphRunner(
+                    **{**common, "dummy_req": self._padding_req(1)}, cuda_graph_bs=runner.graph_bs_list, free_memory=free_memory,
+                    rows_per_req=1, phase="decode", init_attn_capture=False,
+                )
+        else:
+            runner = GraphRunner(**common, cuda_graph_bs=cuda_graph_bs, free_memory=free_memory)
         if self.spec is not None:
             self.spec.capture_graphs(runner.graph_bs_list, runner.graph_pool)
         if self.moe_offload_cache is not None:
             # the captures reset the slot cache: where it holds every expert, fill it now (FREETOKEN_MOE_WARM_ALL)
             self.moe_offload_cache.warm_all()
         return runner
+
+    def graph_runner_for(self, batch: Batch) -> GraphRunner:
+        """The captured graph family for ``batch``: the plain decode runner when the verify family exists and the
+        step fell back to one row per request, else the primary runner."""
+        if batch.phase == "decode" and getattr(self, "decode_graph_runner", None) is not None:
+            return self.decode_graph_runner
+        return self.graph_runner
 
     def _graph_vocab(self, config: EngineConfig) -> int:
         """The graphs' logits width: the vocabulary, or this rank's shard of it under FREETOKEN_SPARSE_LOGITS (which
@@ -1807,7 +1832,8 @@ class Engine:
 
     def forward_logits(self, batch: Batch) -> torch.Tensor:
         """The batch's logits from its captured graph, or eagerly when none fits."""
-        use_graph = self.graph_runner.can_use_cuda_graph(batch)
+        runner = self.graph_runner_for(batch)
+        use_graph = runner.can_use_cuda_graph(batch)
         timer = self.__dict__.get("_spec_timer")
         if timer is None:
             from freetoken.spec_decode import SpecTimer
@@ -1825,7 +1851,7 @@ class Engine:
         counted = use_graph or (prof.eager and not batch.is_prefill)
         prof.start(counted)
         with self.ctx.forward_batch(batch), self.model.forward_host_ctx(batch, use_graph):
-            logits = self.graph_runner.replay(batch) if use_graph else self.model.forward()
+            logits = runner.replay(batch) if use_graph else self.model.forward()
         prof.end(counted)
         if batch.is_decode:
             timer.mark("forward")
@@ -2340,6 +2366,8 @@ class Engine:
 
     def shutdown(self) -> None:
         self.graph_runner.destroy_cuda_graphs()
+        if getattr(self, "decode_graph_runner", None) is not None:
+            self.decode_graph_runner.destroy_cuda_graphs()
         torch.distributed.destroy_process_group()
         destroy_distributed()
 

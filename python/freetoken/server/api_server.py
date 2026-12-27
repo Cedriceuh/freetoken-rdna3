@@ -1218,6 +1218,9 @@ def run_api_server(config: ServerArgs, start_backend: Callable[[], "Any"], run_s
         daemon=True,
     ).start()
 
+    # built beside the load, or the first request waits for it (5 s for Mistral 5 Nano's Tekken vocabulary)
+    _GLOBAL_STATE.warm_frontend_tokenizer()
+
     if run_shell:
         _serve_and_run_shell(host, port, config.api_key)
         return

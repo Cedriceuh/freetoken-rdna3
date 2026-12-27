@@ -147,8 +147,8 @@ ckpt_label() { case "$1" in nvfp4) echo NVFP4 ;; nvfp4-35b) echo "Qwen4-35B-A3B 
 # three layouts.
 RAM_GDN_HOST=2.2
 RAM_GDN_HOST_ONE=0.8
-ram_kv_bytes() { case "$1" in nvfp4-35b) echo 11267 ;; mistral5-nano) echo 8192 ;; *) echo 14144 ;; esac; }  # K/V in RAM: bytes per token and card
-ram_kv_extra() { case "$1" in mistral5-nano) echo 3.5 ;; *) echo 0 ;; esac; }      # measured host-mapped lock charge beyond bytes (1M: 70.1 GiB locked)
+ram_kv_bytes() { case "$1" in nvfp4-35b) echo 11267 ;; mistral5-nano) echo 4096 ;; *) echo 14144 ;; esac; }  # K/V in RAM: bytes per token and card
+ram_kv_extra() { case "$1" in mistral5-nano) echo 1 ;; *) echo 0 ;; esac; }      # measured host-mapped lock charge beyond the K/V's bytes
 ram_tier_two() { case "$1" in nvfp4-35b) echo 7.3 ;; *) echo 9.5 ;; esac; }      # the RAM tier on two cards, GiB
 ram_gdn_two() { case "$1" in nvfp4-35b) echo 1.2 ;; mistral5-nano) echo 0 ;; *) echo "$RAM_GDN_HOST" ;; esac; }
 ram_core() {
@@ -156,7 +156,7 @@ ram_core() {
     2:nvfp4-35b) echo 23.8 ;; 1:nvfp4-35b) echo 19.8 ;;
     2:nvfp4) echo 73.7 ;; 2:exl3-3.05) echo 51.7 ;;
     1:nvfp4) echo 69.2 ;; 1:exl3-3.05) echo 47.2 ;;
-    2:mistral5-nano) echo 51 ;;  # measured 50.5 GiB locked after /health (ram-locked.sh), 2 cards
+    2:mistral5-nano) echo 53.7 ;; 1:mistral5-nano) echo 51.6 ;;  # measured after /health (ram-locked.sh)
   esac
 }
 ram_locked() {  # $1 GPUs, $2 checkpoint, $3 K/V pool in host RAM in tokens (0: K/V in VRAM), $4 the RAM tier's
@@ -328,10 +328,12 @@ check_machine() {  # --check: what this machine has, what is missing, which prof
     fail "no profile fits these GPUs (rdna3/serve.sh --list; docs/rdna3/profiles.md#adapting-a-profile-to-other-cards-untested)"
   else
     best="${profile:-${fit[0]}}"
-    # a family whose profiles are still untested is still its own profile, not the Qwen one fit[0] picks
-    if [ -z "$profile" ] && [ "$(ckpt_kind "$model")" = mistral5-nano ] &&
-       profile_fits "$HERE/profiles/mistral5-nano-xtx-xt.env"; then
-      best=mistral5-nano-xtx-xt
+    # Mistral 5 Nano has profiles of its own, not the Qwen one fit[0] picks
+    mistral=""
+    if [ -z "$profile" ] && { [ -z "$model" ] || [ "$(ckpt_kind "$model")" = mistral5-nano ]; }; then
+      for n in mistral5-nano-xtx-xt mistral5-nano-xtx mistral5-nano-xt; do
+        if profile_fits "$HERE/profiles/$n.env"; then mistral="$n"; [ -z "$model" ] || best="$n"; break; fi
+      done
     fi
     ok "profiles for these GPUs: $(for n in "${fit[@]}"; do
          [ "$(pval "$HERE/profiles/$n.env" TESTED 1)" = 0 ] && printf '%s (untested)\n' "$n" || printf '%s\n' "$n"; done |
@@ -342,6 +344,7 @@ check_machine() {  # --check: what this machine has, what is missing, which prof
         fail "profile $profile needs $(pval "$HERE/profiles/$profile.env" GPUS 1) GPU(s) with $(pval "$HERE/profiles/$profile.env" VRAM_GIB 0) GiB"
     else
       printf '        suggested: %s\n' "$best"
+      [ -z "$mistral" ] || [ -n "$model" ] || printf '        for Mistral 5 Nano: %s\n' "$mistral"
       # the profiles that run a family's own server pin their card order (GPU_ORDER), so the rule above skips them
       pair="$(for f in "$HERE"/profiles/*.env; do
         if [ "$(pval "$f" ENTRY engine)" = pair ] && pair_fits "$f"; then basename "$f" .env; fi; done | paste -sd, | sed 's/,/, /g')"
@@ -359,7 +362,8 @@ check_machine() {  # --check: what this machine has, what is missing, which prof
   if [ -z "$profile" ] && [ -n "$kind" ] && [ -n "$(ram_core 2 "$kind")" ] && [ "${#fit[@]}" -gt 0 ]; then
     for n in "${fit[@]}"; do
       case "$n" in *-4x262k|*-1m) continue ;; esac
-      [ "$kind" != mistral5-nano ] || [ "$n" = mistral5-nano-xtx-xt ] || continue
+      # Mistral 5 Nano runs on its own profiles only, and they run nothing else
+      case "$kind:$n" in "mistral5-nano:$best") ;; mistral5-nano:*|*:mistral5-nano-*) continue ;; esac
       [ "$n" = "$best" ] || [ "$(pval "$HERE/profiles/$n.env" TESTED 1)" = 1 ] || continue
       hkn="$(pval "$HERE/profiles/$n.env" FREETOKEN_HOST_KV_TOKENS 262144)"
       [ "$(pval "$HERE/profiles/$n.env" FREETOKEN_HOST_KV 1)" = 0 ] && hkn=0
@@ -384,7 +388,7 @@ check_machine() {  # --check: what this machine has, what is missing, which prof
     else [ "$kind" = "$v" ] || continue; fi
     [ -n "$(ram_core "$g" "$v")" ] || continue
     hkv="$hk" rowbase="$base"
-    if [ "$v" = mistral5-nano ]; then hkv=0; rowbase="mistral5-nano-xtx-xt"; fi
+    if [ "$v" = mistral5-nano ]; then hkv=0; [ "$g" != 2 ] || rowbase=mistral5-nano-xtx-xt; fi
     locked="$(ram_locked "$g" "$v" 0 "$hkv")" n=""
     [ "$(pval "$HERE/profiles/${rowbase}.env" TESTED 1)" = 1 ] || n=" (estimated)"
     low="$(ram_locked "$g" "$v" 0 0)"  # --low-ram: without the RAM tier
@@ -658,6 +662,13 @@ while IFS= read -r line || [ -n "$line" ]; do
     *) envs+=(-e "$key=$val") ;;
   esac
 done < "$pfile"
+if [ -n "$no_mtp" ]; then  # a profile may turn the head on with the engine's flags (Mistral 5 Nano)
+  kept=()
+  for ((i = 0; i < ${#ft_args[@]}; i++)); do
+    case "${ft_args[i]}" in --speculative-*) i=$((i + 1)) ;; *) kept+=("${ft_args[i]}") ;; esac
+  done
+  ft_args=("${kept[@]}")
+fi
 user_ctx="$ctx" ctx="${ctx:-$p_ctx}" user_memory="$memory" memory="${memory:-$p_memory}"
 # the K/V pool the requests share: the profile's KV_TOKENS, never less than one request's context
 kv="${p_kv:-$ctx}"
@@ -677,6 +688,9 @@ if [ -n "$agents" ]; then
       case "${ft_args[$i]}" in --max-running-requests|--cuda-graph-max-bs) ft_args[$((i + 1))]="$agents" ;; esac
     done
   fi
+fi
+if [ "${mm_args[0]}" != --text-model-only ] && [ "$(ckpt_kind "$model")" = mistral5-nano ]; then
+  echo "--vision: this build serves the text of Mistral 5 Nano only (docs/rdna3/mistral5-nano.md)" >&2; exit 2
 fi
 if [ -z "${image_set:-}" ] && [ -n "$p_image" ]; then image="$p_image"; fi
 if [ -z "${served_set:-}" ] && [ -n "$p_served" ]; then served="$p_served"; fi

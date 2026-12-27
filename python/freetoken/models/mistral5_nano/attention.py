@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
+import torch.nn.functional as F
 from freetoken.core import get_global_ctx
 from freetoken.distributed.split import attn_local_heads
 from freetoken.layers import BaseOP, LinearColParallelMerged, LinearReplicated, LinearRowParallel
@@ -121,21 +122,60 @@ class Mistral5SDSA(BaseOP):
         )
         self.indexer = _SDSAIndexer(config, layer_id, prefix=f"{prefix}.indexer")
 
+    _merged: torch.Tensor | None = None
+
+    def prepare_fused(self) -> None:
+        """One [q | k | v | indexer k | head weights, hidden] weight for the decode GEMV; the five layers become views."""
+        layers = [self.wq, self.wk, self.wv, self.indexer.wk, self.indexer.weights_proj]
+        from freetoken.kernel.triton.mistral5_fused import merge_rows
+
+        self._merged = merge_rows(layers)
+
+    def _forward_fused(self, hidden: torch.Tensor, batch, backend, copy=None) -> torch.Tensor:
+        from freetoken.kernel.triton.mistral5_fused import gemv_rows, layer_norm, weight_of
+
+        idx = self.indexer
+        merged = gemv_rows(hidden, self._merged, copy=copy)
+        qb = gemv_rows(layer_norm(hidden, idx.q_input_norm.weight, idx.q_input_norm.bias, idx.eps),
+                       weight_of(idx.wq_b))
+        out = backend.sdsa_decode_fused(merged, qb, self.local_q_dim, idx.k_norm, self.layer_id, batch)
+        out = gemv_rows(out.reshape(hidden.shape[0], self.local_q_dim), weight_of(self.o_proj))
+        return self.o_proj._comm.all_reduce(out) if self.o_proj._tp_size > 1 else out
+
+    def _prefill_fused(self, hidden: torch.Tensor, batch, backend) -> torch.Tensor:
+        """A prompt chunk's: two projections instead of seven, the rest of a row's preparation in one launch."""
+        from freetoken.kernel.triton.mistral5_fused import as_bf16, layer_norm, weight_of
+
+        idx = self.indexer
+        merged = F.linear(hidden, as_bf16(self._merged))
+        qb = F.linear(layer_norm(hidden, idx.q_input_norm.weight, idx.q_input_norm.bias, idx.eps),
+                      as_bf16(weight_of(idx.wq_b)))
+        out = backend.sdsa_prefill_fused(merged, qb, self.local_q_dim, idx.k_norm, self.layer_id, batch)
+        return self.o_proj.forward(out.reshape(hidden.shape[0], self.local_q_dim))
+
     def forward(
         self,
         hidden: torch.Tensor,
         batch=None,
         kv_only: bool = False,
+        copy=None,
     ) -> torch.Tensor | None:
         backend = get_global_ctx().attn_backend
         t_len = hidden.shape[0]
+        if kv_only:
+            keys = SDSAIndexerInputs(q=None, k=self.indexer.k_norm.forward(self.indexer.wk.forward(hidden)), w=None)
+            return backend.sdsa_forward(
+                None, self.wk.forward(hidden), self.wv.forward(hidden), keys, self.layer_id, batch, kv_only=True)
+        if (self._merged is not None and t_len <= 16 and hidden.dtype is torch.bfloat16
+                and hidden.stride(1) == 1 and backend.fused_decode_ok(batch)):
+            return self._forward_fused(hidden, batch, backend, copy=copy)
+        if self._merged is not None and hidden.dtype is torch.bfloat16 and backend.fused_prefill_ok(batch):
+            return self._prefill_fused(hidden, batch, backend)
         q = self.wq.forward(hidden).view(t_len, self.num_heads, self.head_dim)
         k = self.wk.forward(hidden)
         v = self.wv.forward(hidden)
         index = self.indexer.forward(hidden)
-        out = backend.sdsa_forward(q, k, v, index, self.layer_id, batch, kv_only=kv_only)
-        if kv_only:
-            return None
+        out = backend.sdsa_forward(q, k, v, index, self.layer_id, batch)
         return self.o_proj.forward(out.reshape(t_len, self.local_q_dim))
 
 

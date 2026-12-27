@@ -34,7 +34,7 @@ from typing import List, Sequence, Tuple
 
 import torch
 
-from freetoken.utils import init_logger
+from freetoken.utils import init_logger, side_stream
 
 logger = init_logger(__name__)
 
@@ -107,7 +107,7 @@ class HostKVPool:
         self._kv_pool = kv_pool
         self._linear_pool = linear_state_pool
         self._pin = device.type == "cuda"
-        self.stream = torch.cuda.Stream(device=device) if self._pin else None
+        self.stream = side_stream(device=device) if self._pin else None
         self._build_page_sections()
         self._build_snap_sections()
         self.page_buf = _host_buffer(num_pages, self.page_bytes, self._pin)

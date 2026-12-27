@@ -239,7 +239,7 @@ class ParallelLMHead(VocabParallelEmbedding):
         for a in range(0, x.shape[0], rows):
             part = x[a: a + rows].contiguous()
             local = self.tied_embedding.quant_method.logits(self.tied_embedding, part, self.bias) \
-                if self.tied_embedding is not None else self.quant_method.apply(self, part)
+                if self.tied_embedding is not None else self.logits(part, local=True)
             if self.tp_size > 1:
                 local = self.gather_full(local)
             lp = torch.log_softmax(local[:, : self.num_embeddings].float(), dim=-1)
@@ -275,8 +275,10 @@ class ParallelLMHead(VocabParallelEmbedding):
             x = x[indices].contiguous()
             del indices
         # FREETOKEN_SPARSE_LOGITS: a decode step keeps this rank's shard (the engine gathers what it needs: gather_full
-        # or candidates)
-        return self.logits(x, local=self.decode_local and batch.is_decode)
+        # or candidates). A verify step is a decode-row forward too: keep it local so the spec runner gathers once,
+        # outside the captured graph (the gathered full logits would be a non-contiguous view).
+        decode_rows = batch.is_decode or getattr(batch, "phase", None) == "verify"
+        return self.logits(x, local=self.decode_local and decode_rows)
 
     def logits(self, x: torch.Tensor, local: bool = False) -> torch.Tensor:
         """``num_embeddings`` logits for each row of ``x`` (``local``: this rank's shard at TP > 1); reads no batch state."""

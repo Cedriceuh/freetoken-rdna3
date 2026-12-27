@@ -232,12 +232,6 @@ class Mistral5Args:
     def num_moe_layers(self) -> int:
         return len(self.moe_layer_ids)
 
-    def is_gdp_layer(self, layer_id: int) -> bool:
-        return self.layer_types[layer_id] == "linear_attention"
-
-    def is_sdsa_layer(self, layer_id: int) -> bool:
-        return self.layer_types[layer_id] == "full_attention"
-
     def is_moe_layer(self, layer_id: int) -> bool:
         return self.ffn_layer_types[layer_id] == "moe"
 

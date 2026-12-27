@@ -34,7 +34,7 @@ def sdsa_kv_host_enabled() -> bool:
 
 
 class SDSAKVCache(MHAKVCache):
-    """Paged BF16 MQA K/V + uint8 132-byte indexer key rows per SDSA layer."""
+    """Paged BF16 or fp8 MQA K/V + uint8 132-byte indexer key rows per SDSA layer."""
 
     host_tier_supported = False
     kv_formats: ClassVar[frozenset[str]] = frozenset({NONE.name, FP8_DS_MLA.name})
@@ -63,10 +63,6 @@ class SDSAKVCache(MHAKVCache):
             raise ValueError(
                 f"SDSAKVCache num_index_layers={num_index_layers} != len(layer_ids)={len(layer_ids)}"
             )
-        if sdsa_kv_host_enabled() and kv_format.quantized:
-            raise ValueError(
-                f"FREETOKEN_SDSA_KV_HOST=1 does not support quantized SDSA KV ({kv_format.name}) yet"
-            )
         self._index_head_dim = index_head_dim
         self._num_index_layers = num_index_layers
         self._index_k_buffer: torch.Tensor | None = None
@@ -87,22 +83,23 @@ class SDSAKVCache(MHAKVCache):
 
     @classmethod
     def kv_cost(cls, config):
-        # FREETOKEN_SDSA_KV_HOST=1: the BF16 K/V slab lives in pinned device-mapped host
-        # memory (zero-copy over PCIe), while the small FP8 indexer slab stays in VRAM.
+        # FREETOKEN_SDSA_KV_HOST=1: the K/V slab lives in pinned device-mapped host memory (zero-copy over PCIe), while
+        # the small FP8 indexer slab and an fp8 slab's scales (16 bytes a token and layer) stay in VRAM.
         # Price only the VRAM half so the planner keeps the expert cache and the index slab.
         if not sdsa_kv_host_enabled():
             return super().kv_cost(config)
         from freetoken.attention import AttnType
         from .base import _local_kv_heads, spec_kv_bytes_per_token
 
+        fmt = getattr(config, "kv_format", NONE)
         per_token = 0
         for spec in config.model_config.kv_cache_group_specs():
             if spec.is_swa:
                 continue
-            per_token += spec_kv_bytes_per_token(spec, config, getattr(config, "kv_format", NONE))
+            per_token += spec_kv_bytes_per_token(spec, config, fmt)
             if spec.attn_type is AttnType.SDSA:
                 heads = _local_kv_heads(spec, config)
-                kv_bytes = 2 * heads * spec.head_dim * config.dtype.itemsize
+                kv_bytes = 2 * heads * fmt.elem_dim(spec.head_dim) * fmt.elem_tensor_dtype(config.dtype).itemsize
                 per_token -= kv_bytes * spec.num_layers
                 if _SDSA_STAGE_SELECTED:
                     # one layer's K + V staged in VRAM (reused across the SDSA layers), at the same physical pages
@@ -133,7 +130,9 @@ class SDSAKVCache(MHAKVCache):
         if self._staging is None:
             return self.k_cache(layer_id), self.v_cache(layer_id)
         dense = self._dense(layer_id)
-        src_k, src_v = self._k_buffer[dense], self._v_buffer[dense]
+        src_k, src_v, (dst_k, dst_v) = self._k_buffer[dense], self._v_buffer[dense], self._staging
+        if self.kv_format.quantized:  # fp8 codes, copied by words
+            src_k, src_v, dst_k, dst_v = (t.view(torch.int32) for t in (src_k, src_v, dst_k, dst_v))
         if indices is not None:
             if self._stage_mark is None:
                 self._stage_mark = torch.zeros(self._staging.shape[1] * self._staging.shape[2],
@@ -142,11 +141,11 @@ class SDSAKVCache(MHAKVCache):
             if self._stage_stamp >= 1 << 30:
                 self._stage_mark.zero_()
                 self._stage_stamp = 1
-            stage_selected_pages(src_k, self._staging[0], src_v, self._staging[1], pages, indices,
+            stage_selected_pages(src_k, dst_k, src_v, dst_v, pages, indices,
                                  token_to_req, block_table, self._stage_mark, self._stage_stamp)
         else:
-            stage_pages(src_k, self._staging[0], pages)
-            stage_pages(src_v, self._staging[1], pages)
+            stage_pages(src_k, dst_k, pages)
+            stage_pages(src_v, dst_v, pages)
         return self._staging[0], self._staging[1]
 
     def _alloc(self, num_storage_layers: int, num_pages: int, page_size: int, local_kv_heads: int) -> None:

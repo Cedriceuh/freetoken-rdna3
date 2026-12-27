@@ -1,6 +1,7 @@
 # How it works
 
-What this build changes in FreeToken, and why, for Qwen3.8-Flash-Next on RDNA3. Upstream's own design (expert
+What this build changes in FreeToken, and why, for Qwen3.8-Flash-Next on RDNA3; what is Mistral 5 Nano's own is on
+[its page](mistral5-nano.md#the-model-in-this-build). Upstream's own design (expert
 offload, radix cache, FTW weights, APIs) is described in [FREETOKEN_UPSTREAM_README.md](../FREETOKEN_UPSTREAM_README.md).
 
 ## The whole picture
@@ -160,7 +161,7 @@ routes to only part of the experts, so it does not stream whole layers:
   pass, and the expert tiles are sized for a few rows an expert.
 
 On `xtx-xt-4x262k`, a ~520-token agent turn at 45k of context takes ~0.49 s to its first token with EXL3 3.05 bpw and
-0.71-0.73 s with NVFP4 (three 262k contexts); a 142-360-token turn at 224k took 0.46-0.59 s with EXL3 on an earlier build.
+0.71-0.73 s with NVFP4 (three 262k contexts).
 How each step was measured: [journey.md](journey.md#27-agent-turns-short-prefills-through-the-expert-cache-2026-10-14),
 [section 31](journey.md#31-short-agent-turns-2026-10-17-and-18) and
 [section 33](journey.md#33-short-turns-the-host-waiting-at-every-layer-2026-10-18-and-19).

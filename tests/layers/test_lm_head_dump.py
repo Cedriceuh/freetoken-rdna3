@@ -38,9 +38,9 @@ def test_decode_logits_stay_local_with_sparse_logits(monkeypatch):
     gathered = []
     monkeypatch.setattr(ParallelLMHead, "gather_full", lambda self, t: gathered.append(t) or torch.cat([t, t], -1))
     x = torch.ones(3, 4)
-    for phase, local in (("decode", True), ("prefill", False)):
-        batch = SimpleNamespace(size=3, is_prefill=phase == "prefill", is_decode=phase == "decode", features=None,
-                                attn_metadata=SimpleNamespace(get_last_indices=lambda bs: torch.arange(bs)))
+    for phase, local in (("decode", True), ("verify", True), ("prefill", False)):
+        batch = SimpleNamespace(size=3, phase=phase, is_prefill=phase == "prefill", is_decode=phase == "decode",
+                                features=None, attn_metadata=SimpleNamespace(get_last_indices=lambda bs: torch.arange(bs)))
         monkeypatch.setattr(E, "get_global_ctx", lambda: SimpleNamespace(batch=batch))
         monkeypatch.setattr(E, "_DUMP_DIR", None)
         out = head.forward(x)

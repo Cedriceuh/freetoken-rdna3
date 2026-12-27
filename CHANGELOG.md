@@ -8,6 +8,10 @@ What each change measured, and how it was found: [docs/rdna3/journey.md](docs/rd
 
 ### New
 
+- Mistral 5 Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, 95B, text only), on two cards or on one, with five profiles
+  of its own, its MTP draft head on: 138-150 tok/s decode and 5,870-8,220 tok/s of prompt from 9k to 260k tokens on the
+  XTX + XT, 54 GiB of RAM; four conversations of 262k in 63 GiB; up to 1M tokens. Agentic benchmark: 18 of 29 in one run
+  ([mistral5-nano.md](docs/rdna3/mistral5-nano.md)). `rdna3/serve.sh --check` suggests its profiles; `--vision` is refused.
 - A start no longer takes twice as long on a host short of free memory (`FREETOKEN_MLOCK_EARLY`, on): the expert
   banks and the device-mapped host blocks are locked as they are filled instead of once the model is loaded, so the
   kernel's compaction no longer moves pages the driver has mapped while the rest loads. Qwen3.8-Flash-Next NVFP4 with a
@@ -203,6 +207,14 @@ What each change measured, and how it was found: [docs/rdna3/journey.md](docs/rd
 
 ### Fixed
 
+- A rare GPU page fault at the first long prompt of a start, which hung or ended the server: PyTorch's expandable
+  segments hand out memory before the driver has written its pages, behind the experts' copies. The start now maps the
+  first memory of every stream and the scratch of the largest prompt chunk while the card is idle
+  ([journey.md](docs/rdna3/journey.md)).
+- Mistral 5 Nano: a server that stopped in the middle of a decode step, on an illegal instruction in the driver's log.
+  The sparse attention kernels over fp8 K/V spilled registers to scratch memory; none does now
+  (`tests/kernels/test_qsa_no_spill.py`). On one card prompts use the HIP attention too
+  ([options.md](docs/rdna3/options.md), `FREETOKEN_QSA_NO_SPILL`).
 - A non-streamed request whose client closed the connection was read and answered to the end (a 150k-token prompt:
   a minute of both cards for nobody). The generation is now cancelled and the request aborted in the engine, as for a
   streamed one; `request.is_disconnected()` could not see it behind the server's HTTP middleware.

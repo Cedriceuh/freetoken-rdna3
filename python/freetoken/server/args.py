@@ -528,7 +528,7 @@ def parse_args(
         "attention backends read "
         "them (not qsa_sparse in this tree: Qwen3.8-Flash-Next keeps compute-dtype K/V). They need --dtype bfloat16 and no tensor parallelism. An mtp draft stores its KV in the same format. "
         "fp8_ds_mla also stores Mistral 5 Nano's SDSA K/V (E4M3 with two 128-group fp32 pow2 scales per slab, "
-        "528 bytes a token and layer; sdsa_sparse reads it at TP=1 or TP>1, not with FREETOKEN_SDSA_KV_HOST). "
+        "528 bytes a token and layer; sdsa_sparse reads it at TP=1 or TP>1, in VRAM or in host memory). "
         "DeepSeek-V4 stores only fp8_ds_mla and DeepSeek-V4.1 only nvfp4_ds_mla (their own packed fp8 / fp4 layouts, "
         "named as in vLLM); 'auto' picks them there.",
     )

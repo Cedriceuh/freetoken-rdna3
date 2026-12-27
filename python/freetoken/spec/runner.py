@@ -143,3 +143,9 @@ class SpecRunner:
 
     def release(self, req: Req) -> None:
         self.proposer.release(req)
+
+    def use_verify(self, reqs: List[Req]) -> bool:
+        return self.proposer.use_verify(reqs)
+
+    def decode_graphs_needed(self, max_running_req: int) -> bool:
+        return self.proposer.decode_graphs_needed(max_running_req)

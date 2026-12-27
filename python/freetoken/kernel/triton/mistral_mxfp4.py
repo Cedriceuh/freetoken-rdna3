@@ -73,11 +73,11 @@ def _mxfp8_roundtrip_kernel(
     y = q * scale[:, None]
     tl.store(
         o_ptr + offs_m[:, None] * stride_om + offs_k[None, :] * stride_ok,
-        y.to(tl.bfloat16), mask=mask,
+        y.to(o_ptr.dtype.element_ty), mask=mask,
     )
 
 
-def _run(x: torch.Tensor, *, clamped_relu2: bool, clamp_scale: float, block: int = BLOCK) -> torch.Tensor:
+def _run(x: torch.Tensor, *, clamped_relu2: bool, clamp_scale: float, block: int = BLOCK, dtype=None) -> torch.Tensor:
     assert block == BLOCK, f"MXFP8 activation block must be {BLOCK}, got {block}"
     *lead, k = x.shape
     assert k % BLOCK == 0, (k, BLOCK)
@@ -85,7 +85,7 @@ def _run(x: torch.Tensor, *, clamped_relu2: bool, clamp_scale: float, block: int
     if x2d.stride(-1) != 1:
         x2d = x2d.contiguous()
     m = x2d.shape[0]
-    out = torch.empty_like(x2d)
+    out = torch.empty_like(x2d, dtype=dtype)
     grid = (triton.cdiv(m, 32), k // BLOCK)
     _mxfp8_roundtrip_kernel[grid](
         x2d, out, m, k,
@@ -97,9 +97,9 @@ def _run(x: torch.Tensor, *, clamped_relu2: bool, clamp_scale: float, block: int
     return out.reshape(*lead, k)
 
 
-def mxfp8_roundtrip(x: torch.Tensor, block: int = BLOCK) -> torch.Tensor:
-    """Dynamic MXFP8 block-32 round-trip, BF16 output (reference bit rule)."""
-    return _run(x, clamped_relu2=False, clamp_scale=16.0, block=block)
+def mxfp8_roundtrip(x: torch.Tensor, block: int = BLOCK, dtype=None) -> torch.Tensor:
+    """Dynamic MXFP8 block-32 round-trip, output in ``dtype`` (``x``'s, BF16, by default; reference bit rule)."""
+    return _run(x, clamped_relu2=False, clamp_scale=16.0, block=block, dtype=dtype)
 
 
 def clamped_relu2_mxfp8_roundtrip(

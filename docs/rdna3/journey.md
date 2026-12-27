@@ -3607,13 +3607,161 @@ template and parsers are in the tree).
   6.275/6.228 s vs 6.305/7.217 s, smoke 12/12 both arms; not bit-exact (real-weight continuation NLL 1.04994 ->
   1.03758, logits rms_rel 0.0356, top-1 identical), so it stays off by default and outside the profiles;
   `FREETOKEN_SDSA_KV_HOST=1` rejects it.
-- **MTP groundwork:** the checkpoint's MTP head loads on CPU (33 dense tensors, 512 MXFP4 experts) and its TP=1 GPU
-  forward matches the CPU reference (`rms_rel` 0.0047); `gdp_verify`/`gdp_state_replay` added for verify rows and
-  replay commit (bit-exact to sequential `gdp_recurrent` in the Triton interpreter and on both cards). Serving MTP
-  on the two-card profiles is blocked by the engine's rejection of speculative decoding at TP > 1 (the internal
-  `FREETOKEN_MTP` path is built for Qwen3.8's head only).
+- **MTP served on two cards (2026-12-18):** the checkpoint's MTP head loads on CPU (33 dense tensors, 512 MXFP4
+  experts) and its TP=1 GPU forward matches the CPU reference (`rms_rel` 0.0047); `gdp_verify`/`gdp_state_replay` are
+  bit-exact to sequential `gdp_recurrent` in the Triton interpreter and on both cards. Cross-rank draft agreement
+  (`MTPProposer.supports_tp`, rank-0 broadcast of drafts and verify rows) and `sdsa_sparse`'s verify graph let
+  `SpecRunner` verify on TP=2. The first served attempt exposed a sampling corruption: with `FREETOKEN_SPARSE_LOGITS=1`
+  a verify batch (phase `verify`) made `ParallelLMHead.forward` gather the logits inside the model (`is_decode` is
+  false for `verify`), and `SpecRunner.verify_step` gathered that already-full slice again; `gather_full`'s
+  `[:, :vocab]` slice of the doubled tensor is a non-contiguous view whose row stride is twice its width, so
+  `sampling.softmax` wrote its output rows past `probs` and into model weights (rank 0's layer-24 `o_proj.weight`
+  turned NaN on the first non-greedy request; every later answer was `<unk>`; greedy requests were unaffected because
+  `torch.argmax` honors strides). `ParallelLMHead.forward` now treats `phase == "verify"` like a decode row
+  (`local=self.decode_local and decode_rows`; `tests/layers/test_lm_head_dump.py` covers verify), so the verify graph
+  keeps local logits and the runner gathers once, contiguous, outside the graph. Served on `mistral5-nano-xtx-xt`
+  (rebuilt dev image): smoke 12/12 including temperature 0.6 and `/v1/messages`, a 22,336-token prefix-cache hit at
+  2.55 s TTFT with the planted code `7741-ALPHA` and a cached follow-up 2.54 s, a 22k-token cold read 15.5 s
+  (1,439 tok/s), `quick_bench` 512-token decode 23.8 tok/s (18.0 off), cold 8.3k read 6.05 vs 5.76 s, agent turn 0.97
+  vs 0.88 s; three fixed 128-token greedy prompts 26.57 tok/s (27.08/25.10/27.54) against 17.97 (17.81/18.00/18.11)
+  off on the same image (+48 %); `--speculative-num-steps 1` gave 24.93. Greedy answers differ on the fixed prompts
+  (first differing token after 12-65 tokens on five of six, and one 16-token budget missed `DONE` because of the
+  divergence; the one-step arm diverges at the same places): batched verify rows change bf16 `F.linear` sums with the
+  row count, as section 63 records. Off by default and not in the profiles until the maintainers' benchmark accepts
+  it. RAM locked 51.6 GiB after `/health` (50.5 without the head), VRAM min free XTX 1.48 / XT 0.70 GiB during a
+  4-session soak (2.32 / 1.46 without); four concurrent sessions' 4x4 soak took 95.7 s against 48.8 s (16/16, 0
+  errors both), because the verify step runs four rows per request for every request of the batch.
+  **Concurrency fallback (run 28, 2026-12-18):** the scheduler asks the proposer per decode batch
+  (`Mistral5MTPDraft.verify_concurrency_cap`, `Proposer.use_verify`, `SpecRunner.use_verify`): verify only while
+  at most `FREETOKEN_SPEC_BS_MAX` requests decode (default 1), a plain one-row decode step otherwise (the engine
+  captures a second graph family on its own buffers; the SDSA capture scratch holds both row counts, and the draft
+  graphs keep the verify family's pool). Rebuilt image `9a2f18c54411`: fixed 4-request 64-token workload
+  4.46 s off vs 4.64 s on (outputs identical), 4x4 soak **51.5 -> 59.0 s** (16/16, 0 errors; was 95.7), single-request
+  fixed 128-token greedy 18.15 -> 26.27 tok/s (+45 %), RAM locked 51.5 -> 51.8 GiB, VRAM min free during soak XTX
+  3.28 -> 1.84 / XT 2.39 -> 0.90 GiB; the residual gap is the loaded head's VRAM (expert cache 5,533 -> 5,211 slots)
+  and draft prefill of prompt chunks; CPU tests `test_mtp_proposer_verify_concurrency_cap` plus engine/scheduler/spec
+  suites pass (409 + 63).
 
-## 63. Still open
+## 63. Mistral 5 Nano: a decode step made of launches (2026-12-26)
+
+Other engines published several times our decode speed on this model (chonk.cpp, Strata, strata-nano, NInferno: see
+[credits.md](credits.md)). No per-kernel census had been made since decode
+moved into CUDA graphs. Replaying each part of a step alone gave ~5,800 launches and ~40 ms a token, most of them
+one-line torch ops of 2.8 us or more, and linears that widened their BF16 weight to fp32 at every call.
+
+- **Fused kernels** (`FREETOKEN_MISTRAL_FUSED`): the same parts, 40.0 -> 7.1 ms on the XT and 39.2 -> 9.0 ms on the
+  XTX. Served: 18.7 -> 54 tok/s.
+- **What was left**, measured by running one part twice in the served step (the added time is its cost): SDSA 4.0 ms for
+  8 blocks, experts 1.7 ms, all-reduces 1.0 ms. The SDSA decode still ran as separate torch ops; one kernel for the
+  K/V store, the indexer key and the query quantization, and merged projections: 54 -> 67 tok/s.
+- **MTP** then gained nothing (a 3-row verify 19.8 ms, the chained draft step 3.4 ms, eager). A fused GDP verify kernel
+  and a CUDA graph for the SDSA draft chain: 66 -> 78 tok/s at 2 steps; 3 steps are slower on most prompts.
+- **A smaller quant** (3-bit GGUFs that would fit both cards) was considered for the expert misses and not tried: a
+  miss-free step would be only ~0.5-2.5 ms shorter.
+
+The night after went on with the decode, then with the prompts (decode at temperature 0 with the MTP head, cold reads of
+repository text):
+
+- **Decode, 78 -> 144 tok/s**: dense layers in int8, the missing experts on the copy engines driven by a host thread, the
+  indexer's scores in HIP (610 -> 45 us a layer at 186k keys), and the VRAM this freed given to the expert cache.
+- **A crash** found on the way: the sparse attention kernel's 32-512-row profile spilled registers and returned NaN in a
+  few rows about once in 1,000 calls under load; the server then died of an illegal memory access. A profile meant to use
+  no scratch memory (`FREETOKEN_QSA_NO_SPILL`) ended that; over fp8 K/V it still spilled (section 65).
+- **Prompts, 1,460 -> 7,800-8,350 tok/s.** A chunk's time was spread over some twenty pieces, so no single change made it.
+  The largest: the selection of the 2,048 keys in HIP and split between the cards, the exchanges between the cards sent
+  under the experts' projections, the experts and the GDP recurrence in HIP, fp8 K/V with its own attention kernel, the
+  GDP heads swapped instead of their sums, chunks of 12,288 tokens.
+- **The K/V in RAM** (the 1M and 4 x 262k profiles) crossed PCIe in BF16. In fp8 (codes in RAM, scales in VRAM) half of it
+  does: 901,038 tokens in 197 s against 226, and four conversations of 15,600 tokens at 54.5 tok/s each against 47.9.
+- **PCIe was the limit of an 8,192-token chunk**: about 570 MiB of missing experts a layer on the slower card's 26 GB/s.
+  What did not help: experts in smaller batches, a pause of their copies during the exchanges, longer runs ahead. At
+  12,288 tokens the computation is, with both cards at their power limit.
+- **The first request took 7.3 s**: the API process loaded its tokenizer when it came. It now does while the engine loads:
+  2.0 s.
+- **Four conversations** miss ~2.5 experts a layer and step where one misses 0.15. Without any copy a step would take 12.8
+  ms instead of 16.0. The experts in one launch, each waiting for its own weights only (`FREETOKEN_MISTRAL_EXPERT_STEP`),
+  gave 3 to 7 %. More VRAM slots would give more: the misses come from the cache's size.
+- **A slow mode, and its cause.** Without the MTP head, some starts (4 of 24, later 2 of 3) decode at half speed until
+  the restart: 61 tok/s instead of 110. Timestamps in the captured graphs first showed the same GPU work a step and more
+  time between two; on later slow starts the graph itself took 15.3 ms instead of 8.7. More or fewer hardware queues,
+  synchronizing every stream or another process's queues changed nothing, but attaching and detaching a debugger, which
+  suspends and maps the queues again, cured a slow server. The scheduler has a GPU stream of its own, which waits on the
+  engine's while the decode graph runs, and a hardware queue that waits slows the one that works. Switched live on a slow
+  server, the scheduler on the engine's stream decodes at 111 tok/s and back on its own at 61. It now stays on the
+  engine's (`FREETOKEN_SCHED_ONE_STREAM`): 0 slow start of 13. With the MTP head the scheduler already worked there, and
+  0 start of 21 was slow. Why only some starts: not found; how the driver places the queues is a guess.
+- **Experts written over**, found while reading the code again: the cache holds 28 layers of experts and the draft head's.
+  After each long chunk the last layer prefetched the head's as if they were a 29th layer, and nothing waited for that
+  copy. Late, it could land on experts a decode step had just loaded. Comparing every resident expert with its copy in
+  RAM found 2 to 4 wrong ones after 4 of 12 prompts on a 7900 XTX alone, and none on two cards. The prefetch now stops at
+  the 28th layer: none in 30 checks (12 on two cards, 12 on the XTX, 6 on the XT).
+- **One card**: the same kernels serve the model on one RX 7900 XTX or XT. The draft head keeps its 512 experts in VRAM,
+  about 10 % of the cache, and still pays: 82 tok/s against 75 on the XTX, 69 against 66 on the XT.
+- **Agent turns**: a chunk of up to 2,048 tokens (1,024 before) reads its experts through the expert cache, where only the
+  missing ones are copied, instead of streaming every layer's: a turn of ~1k tokens 1.66 -> 1.16 s on one card, 0.76 ->
+  0.32 s on two.
+- **The depth sweep was wrong for this model**: it timed the answer only, and this model always thinks first. Thoughts are
+  timed now, and no longer sent back as answers. No figure here comes from the sweep before that.
+- **Where it ended**, once sections 64 and 65 were fixed (one request, contexts of 9k tokens up to 260k on two cards, 124k
+  on one): 138-150 tok/s and prompts at 5,870-8,220 on two cards, 86-92 and 3,640-4,160 on the XTX, 73-81 and
+  3,380-3,830 on the XT.
+- **What the RDNA3 cards taught.** A kernel copies to host memory at 14-18 GB/s, a copy engine at 26. HIP picks the engine
+  of a stream each time it goes from idle to busy. A copy submitted late from another thread can deadlock behind copies
+  that wait for it. Any other running dispatch, a sleeping wave included, made the GDP recurrence 2.7x slower. Two dot
+  products are issued together only when neither waits for the sums of the four instructions before: 2 sums in flight
+  give 15 T op/s on the XTX, 8 give 53. The compiler forms such pairs in fp16 and never in bf16.
+
+## 64. The rare GPU page fault: memory used before the card can see it (2026-12-27)
+
+A Mistral 5 Nano server alone on the RX 7900 XTX stopped answering at its first long prompt. The kernel's log had a
+`[gfxhub] page fault`, a write refused for lack of permission, the kind seen since October about once in 70 starts and
+listed below as unexplained. This time the process had hung instead of dying, so it could be questioned:
+
+- The address was the first byte of the first segment PyTorch had ever mapped for the prompts' copy stream, 14,848 bytes
+  of it in use. The mapping was there when looked at later.
+- **Reproduced alone in seconds, on both cards**: blocks taken on idle streams with expandable segments and written at
+  once, while another stream copies from host memory. The same fault status. Without the copies, 25,000 such blocks a card
+  gave none; with PyTorch's plain segments (`expandable_segments:False`) and the copies, 1,184 blocks gave none.
+- **Cause, as far as this shows**: the mapping call of an expandable segment returns before the driver has written the
+  pages in the GPU's tables. The driver does that on a copy engine, so behind the copies already there. A stream with
+  work queued hides the delay, an idle one starts its kernel at once and faults. Two milliseconds of wait were not enough.
+- **Fix for the side streams**: each takes its first 2 MiB while the card is idle, at the end of the start and after each
+  release of cached VRAM (`utils.side_stream`, `utils.prime_streams`). The reproduction with it: no fault in 24 programs
+  of 96 first writes; without it, a fault each time.
+- **The main stream grows too**, during the first prompts: blocks of 1 MiB taken one by one on it faulted in 5 of 12 runs,
+  blocks of 24 MiB in 1 of 6. Mapping one large block ahead did not help the small ones, which the allocator keeps in
+  segments of their own (4 faults in 6 runs). So the start now maps both: the scratch of the largest prompt chunk, and
+  64 MiB for the small blocks (`utils.map_ahead`). No fault in 18 runs.
+- **What it does not cover**: a stream that outgrows what was mapped, or a release of the cache while requests run (the
+  VRAM guard's, when another program takes VRAM), which maps the main stream's memory again beside the copies.
+- A plain allocation right after the mapping makes the driver wait most of the time, not always: not used.
+  `tests/kernels/test_prime_streams.py` keeps the two cases.
+- The writes reported lost right after a release on two RX 7900 XTX (kernel 7.2) may have the same cause. Not checked.
+
+## 65. A server that stops in the middle of a step: kernels short of registers (2026-12-27)
+
+With the page fault gone, the same bench on the RX 7900 XTX alone stopped twice in one start, each time in a decode step
+after a prompt: no answer, no error, the card idle. The first time it went on by itself twelve minutes later, when the
+driver took the queues off the card and put them back.
+
+- The kernel's log had no page fault, only a burst of `sq_intr: error` of type 1, an illegal instruction, with `priv 1`:
+  raised in the driver's trap handler, not in one of our kernels.
+- **The stuck launch**, read from the queue in the hung process's memory: the sparse attention of a decode step (3 rows,
+  64 splits), compiled with 260 bytes of scratch memory a lane. Section 63's crash came from the same kernel in another
+  shape, also spilling.
+- **Our own profile was at fault**: `FREETOKEN_QSA_NO_SPILL` was checked with BF16 K/V. Over `fp8_ds_mla` K/V, which the
+  profiles use, the scales take registers too: 260 bytes a lane up to 512 rows, on one card and on two, and 68 in the
+  merge of the splits. Prompt chunks on one card spilled as well (160 bytes).
+- **Fix**: tiles of 8 tokens over fp8 K/V, four warps in the merge. A decode step's attention costs the same.
+  `tests/kernels/test_qsa_no_spill.py` reads the compiled kernels and fails on any scratch.
+- **One card's prompts, by the way**: the HIP attention of two cards took at most 9 heads and left the 16 of a
+  single card to the spilling kernel. In two launches of 8 heads, a layer of 8,192 rows takes 10.4 ms instead of 20.9 on
+  the XT. Served on the XTX, prompts are read 0 to 4 % faster: there the attention is a small part of a chunk.
+- **Not found**: why a kernel with scratch memory fails there. The illegal instruction points at the trap handler
+  meeting a wave it cannot handle; the kernel driver's code was not looked into. The Qwen profiles keep their kernels,
+  some of which spill, and have not shown it.
+
+## 66. Still open
 
 - Qwen4-35B-A3B: two numerically different runs route 30-40 % of a layer's positions to another set of experts
   (section 56: a flat router, bf16 logits tied between the eighth and the ninth expert), which is where the floor of
@@ -3633,7 +3781,7 @@ template and parsers are in the tree).
   `F.linear` changes its sums with the row count for some shapes ((3072, 256), (6656, 2560)): serving does not use it
   for them (int8 or table GEMVs), but `test_qsa_spec_rows`' toy projections did, which made it fail on 3-4 rows;
   computed a row at a time they pass (the test now does so).
-- A rare GPU page fault (`[gfxhub] page fault`, permission fault, `sq_intr` errors): those while serving came with a
+- A rare GPU page fault (cause and fix in section 64, with what the fix leaves out; the record before that). `[gfxhub] page fault`, permission fault, `sq_intr` errors: those while serving came with a
   card within tens of MiB of full (section 21; the torch allocator is now capped 512 MiB short of that). One at start on
   2026-10-07, ~3 s after the CUDA graphs were captured, with 3.9 GiB free on the XTX (EXL3 3.05 bpw; 1 start in ~32 that
   night, the 16 starts of a series after it were clean); one more at the first request of a start on 2026-10-19 (on the

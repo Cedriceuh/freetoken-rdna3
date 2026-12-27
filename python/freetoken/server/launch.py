@@ -8,7 +8,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from freetoken.distributed import DistributedInfo
-from freetoken.utils import init_logger
+from freetoken.utils import init_logger, prime_streams
 
 if TYPE_CHECKING:
     from .args import ServerArgs
@@ -83,6 +83,8 @@ def _run_scheduler(args: ServerArgs, ack_queue: mp.Queue[str]) -> None:
     with torch.inference_mode():
         try:
             scheduler = Scheduler(args)
+            scheduler.map_prompt_memory()
+            prime_streams()
             scheduler.sync_all_ranks()
             # every rank has its subscriber now: rank 0 waits for their subscriptions, so ready means the fan-out works
             scheduler.wait_for_ranks()

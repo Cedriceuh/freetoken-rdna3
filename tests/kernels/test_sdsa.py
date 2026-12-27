@@ -445,6 +445,47 @@ def test_sdsa_host_kv_staged_selected_rows_bit_exact(monkeypatch):
             assert torch.equal(v_st[pg, off], pool.v_cache(0)[pg, off])
 
 
+def test_sdsa_fp8_host_kv_staged_rows_and_decode_reads_match_vram(monkeypatch):
+    """fp8 K/V codes in host memory: the store, a decode's direct reads and a prompt's staged rows give the VRAM pool's bits."""
+    import freetoken.kvcache.sdsa_pool as sp
+    from freetoken.distributed.info import DistributedInfo
+    from freetoken.kernel.triton.qsa import qsa_sparse_paged_attention
+    from freetoken.kvcache.format import FP8_DS_MLA
+
+    monkeypatch.setattr("freetoken.kvcache.mha_pool.get_tp_info", lambda: DistributedInfo(rank=0, size=1))
+    monkeypatch.setattr(sp, "_SDSA_STAGE_SELECTED", True)
+    pages, tokens, topk = 6, 300, 128
+    g = torch.Generator(device="cuda").manual_seed(9)
+    k, v = ((torch.randn(tokens, 256, device="cuda", generator=g) * 0.3).to(torch.bfloat16) for _ in range(2))
+    table = torch.tensor([[3, 0, 5, 2, 1]], device="cuda", dtype=torch.int32)
+    pos = torch.arange(tokens, device="cuda")
+    loc = (table[0, pos // 64] * 64 + pos % 64).to(torch.int32)
+    pools = []
+    for host in ("0", "1"):
+        monkeypatch.setenv("FREETOKEN_SDSA_KV_HOST", host)
+        pools.append(sp.SDSAKVCache(
+            num_kv_heads=1, num_layers=1, head_dim=256, num_pages=pages, page_size=64, dtype=torch.bfloat16, device="cuda",
+            index_head_dim=128, num_index_layers=1, layer_ids=(0,), kv_format=FP8_DS_MLA,
+        ))
+        pools[-1].store_kv(k, v, loc, 0)
+    vram, on_host = pools
+    assert on_host.has_staging and not vram.has_staging
+    assert torch.equal(vram.k_cache(0), on_host.k_cache(0)) and torch.equal(vram.v_scale(0), on_host.v_scale(0))
+    q = (torch.randn(4, 9, 256, device="cuda", generator=g) * 0.2).to(torch.bfloat16)
+    indices = torch.stack([torch.randperm(tokens, device="cuda", generator=g)[:topk] for _ in range(4)]).to(torch.int32)
+    indices[1, 50:] = -1
+    t2r = torch.zeros(4, device="cuda", dtype=torch.int32)
+
+    def attend(pool, kc, vc, decode):
+        return qsa_sparse_paged_attention(q, kc, vc, indices, table, t2r, decode=decode, kv_format=FP8_DS_MLA,
+                                          k_scale=pool.k_scale(0), v_scale=pool.v_scale(0))
+
+    want = attend(vram, vram.k_cache(0), vram.v_cache(0), True)
+    assert torch.equal(attend(on_host, on_host.k_cache(0), on_host.v_cache(0), True), want)
+    staged = on_host.staged_kv(0, table[0], indices, t2r, table)
+    assert torch.equal(attend(on_host, *staged, True), want)
+
+
 def test_sdsa_fp8_ds_mla_store_attention_equals_dequantized_bf16(monkeypatch):
     """FREETOKEN kv fp8_ds_mla: store quantizes K/V like the reference rows (528 B/token, 2 scales a slab)
     and sparse attention on the fp8 cache equals attention on the dequantized BF16 cache."""

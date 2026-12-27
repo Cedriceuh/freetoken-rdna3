@@ -212,21 +212,28 @@ def test_mistral_consolidated_checkpoint_is_recognized(machine, tmp_path):
         '{"weight_map": {"tok_embeddings.weight": "consolidated-00001-of-00001.safetensors"}}')
     (model / "consolidated-00001-of-00001.safetensors").write_bytes(b"")
     lst = machine(["--list"])
-    assert re.search(r"^mistral5-nano-xtx-xt\s+2\s+262144\s+262144\s+untested ", lst, re.M), lst
-    assert re.search(r"^mistral5-nano-xtx-xt-1m\s+2\s+1048576\s+1048576\s+untested ", lst, re.M), lst
-    assert re.search(r"^mistral5-nano-xtx-xt-4x262k\s+2\s+262144\s+1050000\s+untested ", lst, re.M), lst
+    assert re.search(r"^mistral5-nano-xtx-xt\s+2\s+262144\s+262144\s+measured ", lst, re.M), lst
+    assert re.search(r"^mistral5-nano-xtx\s+1\s+131072\s+131072\s+measured ", lst, re.M), lst
+    assert re.search(r"^mistral5-nano-xt\s+1\s+131072\s+131072\s+measured ", lst, re.M), lst
+    assert re.search(r"^mistral5-nano-xtx-xt-1m\s+2\s+1048576\s+1048576\s+measured ", lst, re.M), lst
+    assert re.search(r"^mistral5-nano-xtx-xt-4x262k\s+2\s+262144\s+1050000\s+measured ", lst, re.M), lst
     out = machine(["--check", "--model", str(model), "mistral5-nano-xtx-xt"], image_id=IMG)
     assert "Mistral 5 Nano checkpoint (consolidated params.json)" in out, out
     assert "RAM use is not known" not in out, out
-    assert "Mistral 5 Nano, mistral5-nano-xtx-xt (K/V in VRAM): locks ~51 GiB" in out, out
-    assert "K/V in RAM: one conversation of 1,048,576 tokens, ~70 GiB: mistral5-nano-xtx-xt-1m" in out, out
-    assert "K/V in RAM: 4 conversations of 262k at once, ~71 GiB: mistral5-nano-xtx-xt-4x262k" in out, out
+    assert "Mistral 5 Nano, mistral5-nano-xtx-xt (K/V in VRAM): locks ~54 GiB" in out, out
+    assert re.search(r"one conversation of 1,048,576 tokens, ~63 GiB: mistral5-nano-xtx-xt-1m", out), out
+    assert re.search(r"4 conversations of 262k at once, ~63 GiB: mistral5-nano-xtx-xt-4x262k", out), out
     assert "Next: rdna3/serve.sh mistral5-nano-xtx-xt --model" in out, out
     out = machine(["--check", "--model", str(model)], image_id=IMG)
     assert "Next: rdna3/serve.sh mistral5-nano-xtx-xt --model" in out, out
     out = machine(["--check", "--model", str(model), "mistral5-nano-xtx-xt-1m"], image_id=IMG)
     assert "mistral5-nano-xtx-xt-1m with Mistral 5 Nano" not in out, out
     assert "Next: rdna3/serve.sh mistral5-nano-xtx-xt-1m --model" in out, out
+    # one card: its own profile, the K/V in VRAM
+    for card in ("xtx", "xt"):
+        out = machine(["--check", "--model", str(model)], cards=(card,), image_id=IMG)
+        assert f"Mistral 5 Nano, mistral5-nano-{card} (K/V in VRAM): locks ~52 GiB" in out, out
+        assert f"Next: rdna3/serve.sh mistral5-nano-{card} --model" in out, out
     # Mistral reads its native 1M positions: --agents allows contexts past 262k with its host-K/V profile
     out = machine(["--check", "--model", str(model), "mistral5-nano-xtx-xt-1m", "--agents", "2", "--ctx", "524288"],
                   image_id=IMG)
@@ -239,6 +246,14 @@ def test_mistral_consolidated_checkpoint_is_recognized(machine, tmp_path):
     assert "--served-model-name mistral5-nano " in out and "--cuda-graph-max-bs 4 " in out, out
     assert "FREETOKEN_TP_SPLIT=0.55" in out and "FREETOKEN_HOST_ALLREDUCE=1" in out, out
     assert "FREETOKEN_HOST_KV=0" in out and "--expert-load serial" in out, out
+    assert "--speculative-algorithm mtp --speculative-num-steps 2 " in out, out
+    out = machine(["mistral5-nano-xtx-xt", "--model", str(model), "--no-mtp", "--dry-run"], image_id=IMG)
+    assert "--speculative" not in out and "--memory-ratio 0.81" in out, out
+    # text only: --vision is refused, and --check without a checkpoint names the family's profile beside Qwen's
+    out = machine(["mistral5-nano-xtx-xt", "--model", str(model), "--vision", "--dry-run"], image_id=IMG)
+    assert "serves the text of Mistral 5 Nano only" in out and "ft serve" not in out, out
+    out = machine(["--check"], image_id=IMG)
+    assert "suggested: xtx-xt\n" in out and "for Mistral 5 Nano: mistral5-nano-xtx-xt\n" in out, out
     out = machine(["mistral5-nano-xtx-xt-1m", "--model", str(model), "--dry-run"], image_id=IMG)
     assert "--max-seq-len-override 1048576 --kv-reserve-tokens 1048576" in out, out
     assert "FREETOKEN_SDSA_KV_HOST=1" in out and "--served-model-name mistral5-nano " in out, out

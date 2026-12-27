@@ -329,3 +329,36 @@ def test_mtp_block_residual_and_shortcut_wiring(tmp_path):
     assert torch.equal(calls["routed"], ops.rms_norm(x, block.mlp.shortcut_norm.weight, block.mlp.eps))
     assert torch.equal(calls["ffn"], block.post_attention_layernorm.forward(residual))
     assert torch.equal(out, residual)
+
+
+def test_moe_short_chunk_hands_the_experts_a_bf16_latent(tmp_path):
+    """Up to 16 rows the merged GEMV gives an fp32 latent; the prefill expert kernel only takes BF16."""
+    path, _ = _write_tiny_mtp_checkpoint(tmp_path)
+    cfg = _tiny_config()
+    target = SimpleNamespace(model=SimpleNamespace(embed_tokens=None))
+    mlp = Mistral5MTPDraft.load(cfg, target, path, torch.device("cpu"), torch.bfloat16).layers.op_list[0].mlp
+    x = (torch.randn(2, cfg.hidden_size) * 0.2).to(torch.bfloat16)
+    logits, weights, ids, latent = mlp.route_latent(x)
+    mlp.route_latent = lambda _: (logits, weights, ids, latent.float())
+    seen = []
+    mlp.forward(x, x, experts_fn=lambda lat, i, w: seen.append(lat.dtype) or lat)
+    assert seen == [torch.bfloat16]
+
+
+def test_mtp_proposer_verify_concurrency_cap(monkeypatch):
+    from freetoken.spec.mtp.proposer import MTPProposer
+    import freetoken.spec_decode as spec_decode
+
+    assert Mistral5MTPDraft.verify_concurrency_cap is True
+    p = object.__new__(MTPProposer)
+    # a draft without the cap always verifies and needs no decode graph family
+    p.draft = SimpleNamespace()
+    assert p.use_verify([object(), object()]) and not p.decode_graphs_needed(4)
+    p.draft.verify_concurrency_cap = True
+    monkeypatch.setattr(spec_decode, "SPEC_BS_MAX", 1)
+    assert p.use_verify([object()])
+    assert not p.use_verify([object(), object()])
+    assert p.decode_graphs_needed(4) and not p.decode_graphs_needed(1)
+    monkeypatch.setattr(spec_decode, "SPEC_BS_MAX", 3)
+    assert p.use_verify([object()] * 3) and not p.use_verify([object()] * 4)
+    assert p.decode_graphs_needed(4) and not p.decode_graphs_needed(3)

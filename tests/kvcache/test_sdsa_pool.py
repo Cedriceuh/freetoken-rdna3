@@ -229,9 +229,10 @@ def test_sdsa_staged_kv_wires_selected_and_whole_page_staging(monkeypatch):
     assert len(whole) == 2 and k3.data_ptr() == pool._staging[0].data_ptr() and v3.data_ptr() == pool._staging[1].data_ptr()
 
 
-def test_sdsa_fp8_ds_mla_pool_layout_cost_and_host_rejection(monkeypatch):
+def test_sdsa_fp8_ds_mla_pool_layout_and_cost_in_vram_and_on_the_host(monkeypatch):
     import freetoken.kvcache.sdsa_pool as sp
     from freetoken.distributed.info import DistributedInfo
+    from freetoken.kernel import host_mapped
     from freetoken.kvcache.format import FP8_DS_MLA
 
     monkeypatch.setattr("freetoken.kvcache.mha_pool.get_tp_info", lambda: DistributedInfo(rank=0, size=1))
@@ -246,9 +247,27 @@ def test_sdsa_fp8_ds_mla_pool_layout_cost_and_host_rejection(monkeypatch):
     # 528 B per token a layer (two 264 B slabs) + 132 B index row a layer
     assert pool.unit_bytes()[0] == 528 + 132
     monkeypatch.setenv("FREETOKEN_SDSA_KV_HOST", "1")
-    with pytest.raises(ValueError, match="quantized SDSA KV"):
-        SDSAKVCache(
-            num_kv_heads=1, num_layers=40, head_dim=256, num_pages=2, page_size=64,
-            dtype=torch.bfloat16, device=torch.device("cpu"), index_head_dim=128, num_index_layers=1,
-            layer_ids=(3,), kv_format=FP8_DS_MLA,
-        )
+    monkeypatch.setattr(sp, "_SDSA_STAGE_SELECTED", True)
+    asked = []
+    monkeypatch.setattr(host_mapped, "host_mapped_empty",
+                        lambda shape, dtype, device: asked.append((shape, dtype)) or torch.ones(shape, dtype=dtype))
+    pool = SDSAKVCache(
+        num_kv_heads=1, num_layers=40, head_dim=256, num_pages=2, page_size=64,
+        dtype=torch.bfloat16, device=torch.device("cpu"), index_head_dim=128, num_index_layers=1,
+        layer_ids=(3,), kv_format=FP8_DS_MLA,
+    )
+    # the codes only are on the host, zeroed; the staging buffer holds one layer's codes
+    assert asked == [((2, 1, 2, 64, 1, 256), torch.uint8)] and not pool.k_cache(3).any()
+    assert pool._staging.dtype is torch.uint8 and pool._staging.shape == (2, 2, 64, 1, 256)
+    from freetoken.models.config import KVCacheGroupSpec
+
+    spec = KVCacheGroupSpec(
+        name="full", layer_ids=(3, 7), num_kv_heads=1, head_dim=256, sliding_window=None,
+        index_head_dim=128, num_index_layers=2, index_ratio=1, index_row_bytes=132, attn_type=AttnType.SDSA,
+    )
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(kv_cache_group_specs=lambda: (spec,)), kv_format=FP8_DS_MLA,
+        page_size=64, dtype=torch.bfloat16, tp_info=SimpleNamespace(size=1, rank=0),
+    )
+    # VRAM per token: two layers of index rows and of scales (2 x 2 fp32), one staged layer of codes
+    assert SDSAKVCache.kv_cost(config)[0] == (2 * (132 + 16) + 2 * 256) * 64

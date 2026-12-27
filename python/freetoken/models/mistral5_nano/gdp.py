@@ -9,9 +9,12 @@ all-reduces at TP > 1.
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING
 
 import torch
+import torch.nn.functional as F
+from freetoken.distributed import get_tp_info
 from freetoken.distributed.split import gdn_head_partition
 from freetoken.kernel.causal_conv1d import causal_conv1d_decode, causal_conv1d_varlen, causal_conv1d_verify
 from freetoken.kernel.triton.gdp import gdp_chunk_prefill, gdp_recurrent, gdp_verify
@@ -19,6 +22,12 @@ from freetoken.layers import BaseOP, GatedRMSNorm, LinearColParallelMerged, Line
 
 if TYPE_CHECKING:
     from freetoken.models.config import ModelConfig
+
+# FREETOKEN_GDP_GATHER (default 1; two ranks, FREETOKEN_MISTRAL_FUSED=1): a prompt chunk's ranks swap their heads' outputs,
+# a quarter of the bytes of the two partial sums, and each runs the whole output projection: 75 MiB of weights more a card
+_GATHER = os.environ.get("FREETOKEN_GDP_GATHER", "1") != "0"
+_GATHER_MIN_ROWS = 1024
+
 
 class _ConvWeight2d(BaseOP):
     """Depthwise conv weight stored 2-D ``[channels, kernel]`` (consolidated checkpoint layout)."""
@@ -97,6 +106,60 @@ class Mistral5GDP(BaseOP):
         )
         self._conv_cache: torch.Tensor | None = None
         self._conv_cache_key: tuple | None = None
+        self._merged: torch.Tensor | None = None
+        self._merged_cuts: list[int] = []
+
+    _peer_o = None  # the other rank's columns of o_proj, see _GATHER
+
+    _MERGED = ("wq", "wk", "wv", "wo_gate", "w_decay", "w_beta")
+
+    def prepare_fused(self) -> None:
+        """One [q | k | v | gate | decay | beta, hidden] weight for the decode GEMV; the six layers become views of it."""
+        layers = [getattr(self, n) for n in self._MERGED]
+        from freetoken.kernel.triton.mistral5_fused import merge_rows
+
+        sizes = [l.weight.shape[0] for l in layers]
+        self._merged = merge_rows(layers)
+        self._merged_cuts = [sum(sizes[:3]), *sizes[3:]]
+        if _GATHER and get_tp_info().size == 2:
+            self._peer_o = self._peer_columns()  # in host memory until place_peer
+        self.A_log = self.A_log.float()
+        self.dt_bias = self.dt_bias.float()
+        self._conv_weight()
+
+    def _peer_columns(self):
+        """The other rank's o_proj weight, as this rank's is held, in host memory. Collective."""
+        from freetoken.kernel.triton.mistral5_fused import Int8Rows
+
+        w, rank, comm = self.o_proj.weight, get_tp_info().rank, self.o_proj._comm
+        cut = self.local_gate_dim if rank == 0 else self.gate_dim - self.local_gate_dim  # rank 0's columns come first
+        whole = torch.zeros(w.shape[0], self.gate_dim, dtype=torch.bfloat16, device=w.device)  # holds int8 values exactly
+        whole[:, :cut].copy_(w) if rank == 0 else whole[:, cut:].copy_(w)
+        whole = comm.all_reduce(whole)
+        peer = (whole[:, cut:] if rank == 0 else whole[:, :cut]).to(w.dtype).contiguous().cpu()
+        if w.dtype is not torch.int8:
+            return peer
+        scales = torch.zeros(2, w.shape[0], dtype=torch.float32, device=w.device)
+        scales[rank].copy_(self.o_proj.weight_scale.view(-1))
+        return Int8Rows(peer, comm.all_reduce(scales)[1 - rank].cpu())
+
+    def place_peer(self) -> None:
+        """The other rank's columns to VRAM, once every layer has its own and the temporaries are freed: placed one by one
+        among them, 80 MiB of weights kept 600 MiB of the allocator's segments."""
+        from freetoken.kernel.triton.mistral5_fused import Int8Rows
+
+        peer, device = self._peer_o, self.o_proj.weight.device
+        if isinstance(peer, Int8Rows):
+            self._peer_o = Int8Rows(peer.q.to(device), peer.scale.to(device))
+        elif peer is not None:
+            self._peer_o = peer.to(device)
+
+    def finish(self, mine: torch.Tensor, theirs: torch.Tensor) -> torch.Tensor:
+        """The mixer's output from both ranks' heads: the same bits on both."""
+        from freetoken.kernel.triton.mistral5_fused import as_bf16, weight_of
+
+        halves = [(mine, weight_of(self.o_proj)), (theirs, self._peer_o)][:: 1 if get_tp_info().rank == 0 else -1]
+        return F.linear(torch.cat([x for x, _ in halves], 1), torch.cat([as_bf16(w) for _, w in halves], 1))
 
     def _conv_weight(self) -> torch.Tensor:
         key = (
@@ -138,18 +201,41 @@ class Mistral5GDP(BaseOP):
         track_conv: torch.Tensor | None = None,
         track_conv_dst: torch.Tensor | None = None,
         track_conv_src: torch.Tensor | None = None,
+        seq_bounds: list | None = None,
+        snap_tokens: list | None = None,
+        copy=None,
     ) -> torch.Tensor:
         total = hidden_states.shape[0]
-        q_raw = self.wq.forward(hidden_states)
-        k_raw = self.wk.forward(hidden_states)
-        v_raw = self.wv.forward(hidden_states)
-        gate = self.wo_gate.forward(hidden_states)
-        decay_logits = self.w_decay.forward(hidden_states)
-        beta_logits = self.w_beta.forward(hidden_states)
-
-        raw = torch.cat([q_raw, k_raw, v_raw], dim=-1)
         if is_prefill is None:
             is_prefill = total > int(indices.numel())
+        fused = False
+        if self._merged is not None and is_prefill and seq_bounds is not None:
+            return self._prefill_fused(
+                hidden_states, state_source, conv_state_source, indices.to(torch.int32), cu_seqlens, has_initial_state,
+                seq_bounds, snap_tokens or [], snap_state, track_conv, track_conv_dst, track_conv_src)
+        if self._merged is not None and not is_prefill:
+            from freetoken.kernel.triton.mistral5_fused import gdp_step, gemv_rows, gemv_rows_ok
+
+            fused = gemv_rows_ok(hidden_states, self._merged)
+        if fused:
+            raw, gate, decay_logits, beta_logits = torch.split(
+                gemv_rows(hidden_states, self._merged, copy=copy), self._merged_cuts, dim=-1)
+            if not is_verify:
+                idx = indices.to(torch.int32)
+                mixed = causal_conv1d_decode(raw.contiguous(), conv_state_source, self._conv_weight(), idx)
+                y = gdp_step(
+                    mixed, gate, decay_logits, beta_logits, state_source, idx, self.A_log, self.dt_bias,
+                    self.o_norm.weight, num_householder=self.num_householder, scale=self.scale, eps=self.o_norm.eps,
+                )
+                return self._project_out(y)
+        else:
+            q_raw = self.wq.forward(hidden_states)
+            k_raw = self.wk.forward(hidden_states)
+            v_raw = self.wv.forward(hidden_states)
+            gate = self.wo_gate.forward(hidden_states)
+            decay_logits = self.w_decay.forward(hidden_states)
+            beta_logits = self.w_beta.forward(hidden_states)
+            raw = torch.cat([q_raw, k_raw, v_raw], dim=-1)
         if is_prefill:
             assert cu_seqlens is not None
             x = raw.transpose(0, 1).contiguous()
@@ -178,6 +264,15 @@ class Mistral5GDP(BaseOP):
                 verify_scratch.conv_window[verify_li],
             )
             mixed = out.transpose(1, 2).reshape(total, -1)
+            if fused:
+                from freetoken.kernel.triton.mistral5_fused import gdp_verify_step
+
+                return self._project_out(gdp_verify_step(
+                    mixed, gate, decay_logits, beta_logits, state_source, indices.to(torch.int32).contiguous(),
+                    verify_scratch.input_stash(verify_li), self.A_log, self.dt_bias, self.o_norm.weight,
+                    num_householder=self.num_householder, scale=self.scale, eps=self.o_norm.eps,
+                    rows_per_req=rows_per_req,
+                ))
         else:
             mixed = causal_conv1d_decode(
                 raw, conv_state_source, self._conv_weight(), indices.to(torch.int32)
@@ -209,8 +304,49 @@ class Mistral5GDP(BaseOP):
                 q, k, v, g, beta, state_source, indices, scale=self.scale
             )
         core = core.reshape(total, self.local_gate_dim)
-        normed = self.o_norm.forward(core, gate)
-        return self.o_proj.forward(normed)
+        normed = self.o_norm.forward(core, gate.contiguous() if fused else gate)
+        return self._project_out(normed) if fused else self.o_proj.forward(normed)
+
+    def _prefill_fused(self, x, state, conv_state, indices, cu_seqlens, has_initial_state, bounds, snap_tokens,
+                       snap_state, track_conv, track_dst, track_conv_src) -> torch.Tensor:
+        """FREETOKEN_MISTRAL_FUSED prefill: one projection, the token-major conv, the recurrence with read-ahead. The
+        sequence bounds and the snapshot positions come from the host. With ``o_proj.defer_all_reduce``: the partial sum,
+        or this rank's heads [total, local_gate_dim] (_GATHER)."""
+        from freetoken.kernel.triton.causal_conv1d_triton import causal_conv1d_varlen_rows
+        from freetoken.kernel.triton.mistral5_fused import as_bf16
+        from freetoken.kernel.triton.mistral5_prefill import gdp_prefill
+
+        total = x.shape[0]
+        raw, gate, decay_logits, beta_logits = torch.split(
+            F.linear(x, as_bf16(self._merged)), self._merged_cuts, dim=-1)
+        if has_initial_state is None:
+            has_initial_state = torch.zeros(indices.numel(), dtype=torch.bool, device=x.device)
+        if track_conv is not None:
+            window = raw[track_conv_src.to(torch.long)].transpose(-1, -2).contiguous()
+            track_conv.index_copy_(0, track_dst.to(device=track_conv.device, dtype=torch.long),
+                                   window.to(track_conv.dtype))
+        mixed = causal_conv1d_varlen_rows(
+            raw, self._conv_weight(), conv_state, cu_seqlens.to(torch.int32), indices, has_initial_state.to(torch.bool),
+            torch.empty(raw.shape, dtype=raw.dtype, device=raw.device),
+            max_seq_len=max(hi - lo for lo, hi in bounds), batch=len(bounds))
+        core = gdp_prefill(
+            mixed, self._log_decay(decay_logits).contiguous(), torch.sigmoid(beta_logits.float()).contiguous(), state,
+            indices, bounds, scale=self.scale, snaps=snap_tokens, snap_state=snap_state, snap_dst=track_dst)
+        heads = self.o_norm.forward(core.reshape(total, self.local_gate_dim), gate.contiguous())
+        comm = self.o_proj._comm
+        if self._peer_o is None or total < _GATHER_MIN_ROWS or not comm.can_exchange():
+            return self.o_proj.forward(heads)
+        if self.o_proj.defer_all_reduce:  # the caller swaps the heads and calls ``finish``
+            return heads
+        theirs = torch.empty((total, self._peer_o.shape[1]), dtype=heads.dtype, device=heads.device)
+        comm.exchange(heads, theirs)
+        return self.finish(heads, theirs)
+
+    def _project_out(self, y: torch.Tensor) -> torch.Tensor:
+        from freetoken.kernel.triton.mistral5_fused import gemv_rows, weight_of
+
+        out = gemv_rows(y, weight_of(self.o_proj))
+        return self.o_proj._comm.all_reduce(out) if self.o_proj._tp_size > 1 else out
 
 
 __all__ = ["Mistral5GDP"]

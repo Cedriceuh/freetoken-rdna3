@@ -16,6 +16,7 @@ from freetoken.kvcache.format import NONE
 from freetoken.models.blocks import embed_input_ids
 from freetoken.spec.proposer import DraftContext, Proposer, SpecProposal, check_draft_path
 from freetoken.spec.mtp.relay import HiddenRelay
+from freetoken.spec_decode import rows_of
 from freetoken.utils import init_logger
 
 if TYPE_CHECKING:
@@ -247,6 +248,20 @@ class MTPProposer(Proposer):
     def release(self, req: Req) -> None:
         self._prefill_state.pop(req.table_idx, None)
 
+    def use_verify(self, reqs: List[Req]) -> bool:
+        if not getattr(self.draft, "verify_concurrency_cap", False):
+            return True
+        from freetoken.spec_decode import SPEC_BS_MAX
+
+        return len(reqs) <= SPEC_BS_MAX
+
+    def decode_graphs_needed(self, max_running_req: int) -> bool:
+        if not getattr(self.draft, "verify_concurrency_cap", False):
+            return False
+        from freetoken.spec_decode import SPEC_BS_MAX
+
+        return max_running_req > SPEC_BS_MAX
+
     # ------------------------------------------------------------------ draft forwards
 
     def _draft_batch(self, reqs: List[_DraftReq], phase: str, rows_per_req: int | None, backend) -> Batch:
@@ -276,11 +291,15 @@ class MTPProposer(Proposer):
             cols.append(col)
         return torch.cat(cols, dim=1)
 
-    def _forward(self, batch: Batch, backend, embeds: torch.Tensor, prev_hidden: torch.Tensor) -> torch.Tensor:
+    def _forward(self, batch: Batch, backend, embeds: torch.Tensor, prev_hidden: torch.Tensor,
+                 kv_only: bool = False) -> torch.Tensor | None:
         with get_global_ctx().forward_batch(batch, kv_cache=self.kv, attn_backend=backend, hide_target_state=True):
-            return self.draft.forward_hidden(embeds, prev_hidden)
+            return (self.draft.forward_kv if kv_only else self.draft.forward_hidden)(embeds, prev_hidden)
 
     def _draft_token(self, hidden: torch.Tensor) -> torch.Tensor:
+        own = getattr(self.draft, "draft_token", None)
+        if own is not None and self.hot_ids is None and (token := own(self.draft.head_input(hidden))) is not None:
+            return token
         token = self.lm_head.logits(self.draft.head_input(hidden)).argmax(dim=-1)
         return token if self.hot_ids is None else self.hot_ids[token]
 
@@ -374,7 +393,7 @@ class MTPProposer(Proposer):
         self.picked_rows[:bs] = torch.arange(bs, device=self.device) * k1 + emitted
         self.extend_backend.prepare_metadata(draft)
         graphs = self.extend_graphs
-        if graphs is not None and graphs.can_use_cuda_graph(draft) and padded in graphs.graph_map:
+        if graphs is not None and graphs.can_use_cuda_graph(draft) and (padded, rows_of(draft)) in graphs.graph_map:
             picked, d1 = graphs.replay(draft)
         else:
             with get_global_ctx().forward_batch(draft, kv_cache=self.kv, attn_backend=self.extend_backend, hide_target_state=True):
@@ -390,7 +409,7 @@ class MTPProposer(Proposer):
         hidden = sink.hidden
         # image rows take the embeddings the target used
         embeds = embed_input_ids(self.draft.embed_tokens, batch.input_ids, batch)
-        views, emb, prev, finals = [], [], [], []
+        views, emb, prev, finals, last = [], [], [], [], []
         offset = drafted = 0
         for i, (req, (s, e)) in enumerate(zip(batch.reqs, sink.spans)):
             rows = hidden[offset : offset + e - s]
@@ -416,12 +435,22 @@ class MTPProposer(Proposer):
                 drafted += end - frontier
                 if final:
                     finals.append((drafted - 1, row))
+                    last.append(self._view(req, end - 1, end))
             self.relay.carry[row] = rows[-1]
             self._prefill_state[row] = (req.uid, max(frontier, end))
         if not views:
             return
         draft = self._draft_batch(views, "prefill", None, self.extend_backend)
-        out = self._forward(draft, self.extend_backend, torch.cat(emb), torch.cat(prev))
+        embeds, hidden = torch.cat(emb), torch.cat(prev)
+        if getattr(self.draft, "prefill_kv_only", False) and drafted > len(finals):
+            self._forward(draft, self.extend_backend, embeds, hidden, kv_only=True)
+            if not finals:
+                return
+            # the drafts read the prompts' last rows only
+            idx = make_device_tensor([i for i, _ in finals], torch.int64, self.device)
+            draft, embeds, hidden = self._draft_batch(last, "prefill", None, self.extend_backend), embeds[idx], hidden[idx]
+            finals = [(i, row) for i, (_, row) in enumerate(finals)]
+        out = self._forward(draft, self.extend_backend, embeds, hidden)
         if finals:
             idx = make_device_tensor([i for i, _ in finals], torch.int64, self.device)
             table = make_device_tensor([r for _, r in finals], torch.int64, self.device)

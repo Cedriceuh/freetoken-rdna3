@@ -401,7 +401,7 @@ def test_moe_bank_slot_mapping_covers_28_interleaved_blocks_and_mtp():
             assert mc.moe_bank_index(b) is None and bank_layer_of(mc, b) is None
     assert mc.moe_bank_index(40) == 28 and bank_layer_of(mc, 40) == 28
     assert mc.moe_bank_index(41) is None and bank_layer_of(mc, 41) is None
-    assert mc.moe_bank_order() == ()
+    assert mc.moe_bank_order() == tuple(range(28))  # a prompt never stages the MTP bank: nothing would wait for its copy
 
     tiny = replace(mc, num_layers=5, moe_layer_ids=(1, 3), mtp_layers=1, moe_layer_order=(3, 1))
     assert tiny.num_moe_layers == 3 and num_moe_layers(tiny) == 3

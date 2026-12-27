@@ -88,7 +88,7 @@ def convert_model(root: Any) -> tuple[int, int]:
     from freetoken.layers.base import BaseOP
     from freetoken.layers.quantization.linear.unquantized import UnquantizedLinearMethod
 
-    skip = _skip_list()
+    skip = _skip_list() + tuple(getattr(root, "int8_dense_skip", ()))
     seen: set[int] = set()
     converted = freed = 0
 

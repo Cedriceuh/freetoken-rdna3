@@ -10,7 +10,7 @@ those, not this one.
 
 # freetoken-rdna3
 
-![freetoken-rdna3: Qwen3.8-Flash-Next (NVFP4, EXL3 3.05 bpw) and Qwen4-35B-A3B (NVFP4) on RX 7900 XTX / XT](docs/rdna3/assets/social-preview.png)
+![freetoken-rdna3: Qwen4-35B-A3B, Mistral 5 Nano and Qwen3.8-Flash-Next on RX 7900 XTX / XT](docs/rdna3/assets/social-preview.png)
 
 **Run big Mixture-of-Experts models on your own PC with one or two AMD Radeon RX 7900 XTX / XT cards.** You get a local server with an OpenAI- and Anthropic-compatible API: chat apps, coding agents
 (OpenCode, Claude Code) and your own scripts use it like a cloud API, with 262k tokens of context per conversation (up
@@ -28,12 +28,13 @@ unequal cards share the work.
 | Qwen4-35B-A3B | 35B parameters, ~3B used per token | [NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | 47 GB | the lightest and the fastest; its speed and memory are measured, the quality of its answers is not |
 | Qwen3.8-Flash-Next | 125B parameters, ~6B used per token | [NVFP4](https://huggingface.co/RadixArk/Qwen3.8-Flash-Next-NVFP4) | 135 GB | the model this build is tuned for |
 | | | [EXL3 3.05 bpw](https://huggingface.co/turboderp/Qwen3.8-Flash-Next-exl3) | 85 GB | the same model in less RAM, and faster |
-| Mistral 5 Nano | 95B parameters, ~7B used per token | [NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | 59 GiB | the 95B MoE from Mistral; two cards, 262k with CUDA-graph decode; speed and memory measured |
+| Mistral 5 Nano | 95B parameters, ~7B used per token | [NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | 63 GB | a 95B model on two cards or on one, up to 1M tokens of context; text only here |
 
 A checkpoint is one compressed version of a model's weights; "bpw" is bits per weight
 ([glossary](docs/rdna3/README.md#terms-used-in-these-pages)). On the maintainers' agentic benchmark (29 planted bugs to
 fix in long agent sessions, an earlier build), Qwen3.8-Flash-Next fixed 12 and 18 with NVFP4 (two runs) and 13 with
-EXL3 3.05 bpw (one run): too few runs to rank the two. The other models were not run on it.
+EXL3 3.05 bpw (one run), and Mistral 5 Nano fixed 18 (one run): too few runs to rank them. Qwen4-35B-A3B was not run
+on it.
 
 ## What you get on your cards
 
@@ -51,20 +52,19 @@ running together share the cards, and each one is slower.
 | Model | RAM locked | Writing | Reading | Agent turn |
 |---|---:|---:|---:|---:|
 | Qwen4-35B-A3B, NVFP4 | 32 GiB | 181-281 tok/s | 6000-7000 tok/s | 0.20-0.24 s |
+| Mistral 5 Nano, MXFP4 experts | 54 GiB | 138-150 tok/s | 5870-8220 tok/s | 0.31-1.26 s |
 | Qwen3.8-Flash-Next, EXL3 3.05 bpw | 63 GiB | 135-172 tok/s | 3490-3770 tok/s | 0.45-0.46 s |
 | Qwen3.8-Flash-Next, NVFP4 | 85 GiB | 115-142 tok/s | 3160-4030 tok/s | 0.55-0.65 s |
-| Mistral 5 Nano, MXFP4 experts | 51 GiB | 18.0-18.3 tok/s | 1300-1400 tok/s | 1.2-3.0 s |
 
-The Mistral 5 Nano row is its own two-card profile `mistral5-nano-xtx-xt` (4 requests sharing one 262k-token pool):
-the decode figure is a 512-token answer (greedy 128-token prompts 18.45 tok/s), the read is a cold 8.3k-token prompt
-with the slot cache (5.9-6.3 s), and the full 9k-to-context sweep is not measured for this model yet; details in
-[mistral5-nano](docs/rdna3/mistral5-nano.md).
+Mistral 5 Nano has profiles of its own, `mistral5-nano-xtx-xt`, `mistral5-nano-xtx` and `mistral5-nano-xt`, with the same
+contexts and requests at once.
 
 **One RX 7900 XTX** (profile `xtx`: 1 request, 131k tokens of context; 262k with `--ctx 262144`, at a lower decode speed)
 
 | Model | RAM locked | Writing | Reading | Agent turn |
 |---|---:|---:|---:|---:|
 | Qwen4-35B-A3B, NVFP4 | 26 GiB | 156-179 tok/s | 4800-5200 tok/s | 0.26-0.28 s |
+| Mistral 5 Nano, MXFP4 experts | 52 GiB | 86-92 tok/s | 3640-4160 tok/s | 0.76-1.17 s |
 | Qwen3.8-Flash-Next, EXL3 3.05 bpw | 53 GiB | 68-75 tok/s | 2380-2680 tok/s | 0.79-0.91 s |
 | Qwen3.8-Flash-Next, NVFP4 | 74 GiB | 46-55 tok/s | 2350-2900 tok/s | 1.18-1.28 s |
 
@@ -73,6 +73,7 @@ with the slot cache (5.9-6.3 s), and the full 9k-to-context sweep is not measure
 | Model | RAM locked | Writing | Reading | Agent turn |
 |---|---:|---:|---:|---:|
 | Qwen4-35B-A3B, NVFP4 | 26 GiB | 138-157 tok/s | 4400-4700 tok/s | 0.31-0.34 s |
+| Mistral 5 Nano, MXFP4 experts | 52 GiB | 73-81 tok/s | 3380-3830 tok/s | 0.84-1.28 s |
 | Qwen3.8-Flash-Next, EXL3 3.05 bpw | 53 GiB | 54-60 tok/s | 2160-2420 tok/s | 0.90-1.03 s |
 | Qwen3.8-Flash-Next, NVFP4 | 74 GiB | 37-43 tok/s | 2180-2630 tok/s | 1.30-1.39 s |
 
@@ -89,7 +90,7 @@ tokens each: [by model](#contexts-and-conversations-at-once)):
 | Qwen4-35B-A3B, NVFP4 | yes on one card (26 GiB); on two cards with little else running (32 GiB) | yes |
 | Qwen3.8-Flash-Next, EXL3 3.05 bpw | with `--low-ram`, on a machine kept for the server: 52 GiB locked on two cards, 47 on one | yes (63 GiB on two cards, 53 on one) |
 | Qwen3.8-Flash-Next, NVFP4 | no | yes (85 GiB on two cards, 74 on one) |
-| Mistral 5 Nano, MXFP4 experts | no | yes (51 GiB on two cards) |
+| Mistral 5 Nano, MXFP4 experts | no | yes (54 GiB on two cards, 52 on one) |
 
 The 64 GB column is what `rdna3/serve.sh --check` counts for such a machine; `--low-ram` was measured under a 56 GiB
 limit on the 128 GB reference machine. No 64 GB machine was tried
@@ -118,8 +119,9 @@ rdna3/serve.sh xtx-xt --model ~/models/Qwen4-35B-A3B-NVFP4      # use the profil
 
 For Qwen3.8-Flash-Next: `rdna3/download.sh nvfp4` or `rdna3/download.sh exl3-3.05`, then `--model` with the directory
 the download prints (its NVFP4 checkpoint loads in ~1.5 minutes on the reference machine). For Mistral 5 Nano:
-`rdna3/download.sh mistral5-nano` (59 GiB into `~/models/NemoChonk-Nano-95B-A7B-Preview`), then
-`rdna3/serve.sh mistral5-nano-xtx-xt --model ~/models/NemoChonk-Nano-95B-A7B-Preview` (two cards, 262k, 51 GiB RAM).
+`rdna3/download.sh mistral5-nano` (63 GB into `~/models/NemoChonk-Nano-95B-A7B-Preview`), then
+`rdna3/serve.sh mistral5-nano-xtx-xt --model ~/models/NemoChonk-Nano-95B-A7B-Preview` (or `mistral5-nano-xtx`,
+`mistral5-nano-xt` on one card).
 The first start of a new image also compiles GPU kernels for a few minutes. The server is ready when `curl -s http://127.0.0.1:1919/health` answers `"ok"`. Then, from another terminal:
 
 ```bash
@@ -147,7 +149,7 @@ Every step explained, with client set-ups and running it as a service:
   ([by model](#contexts-and-conversations-at-once)).
 - **Switch between conversations**: one pushed off the GPUs is kept in system RAM and resumes in ~2 s instead of being
   read again.
-- **Send images** with `rdna3/serve.sh ... --vision` ([images](docs/rdna3/limits.md#images-vision)).
+- **Send images** with `rdna3/serve.sh ... --vision`, the two Qwen models only ([images](docs/rdna3/limits.md#images-vision)).
 - **Script it** with any OpenAI or Anthropic SDK, or serve your network (`--host 0.0.0.0`, add an API key:
   [security](docs/rdna3/limits.md#anything-else-to-know)).
 
@@ -165,10 +167,9 @@ A profile holds every setting for one set of cards; `rdna3/serve.sh <profile>` p
 | two RX 7900 XT | `xt-xt` | 262k | 4 | untested |
 | one RX 7900 GRE | `gre` | 65k | 1 | untested |
 
-Mistral 5 Nano has its own two-card profiles: `mistral5-nano-xtx-xt` (262k, decode graphs, 51 GiB locked),
-`mistral5-nano-xtx-xt-4x262k` (four 262k conversations in RAM, 67 GiB after `/health`) and
-`mistral5-nano-xtx-xt-1m` (native 1,048,576-token context in RAM, 70 GiB after `/health`; details in
-[mistral5-nano.md](docs/rdna3/mistral5-nano.md)).
+Mistral 5 Nano has profiles of its own with the same contexts, `mistral5-nano-xtx-xt`, `mistral5-nano-xtx` and
+`mistral5-nano-xt`, and two with the conversations in RAM, `mistral5-nano-xtx-xt-4x262k` and `mistral5-nano-xtx-xt-1m`
+([its page](docs/rdna3/mistral5-nano.md)).
 
 An untested profile is derived from the measured ones, and the script says so when you start one. If you measure one,
 please open an issue with your numbers. Details and other cards: [profiles](docs/rdna3/profiles.md).
@@ -185,7 +186,7 @@ RAM: `--agents N` says how many conversations, `--ctx C` how long each can be, a
 | [Qwen4-35B-A3B](docs/rdna3/qwen4-35b.md#contexts-and-conversations-at-once), NVFP4 | 1 of 131k, or of 262k with `--ctx 262144` | 4 sharing 262k | 4 of 262k in 47 GiB, 6 of 262k in 58 GiB, 6 of 500k or 3 of 1M in 88 GiB | 1M, as trained |
 | [Qwen3.8-Flash-Next](docs/rdna3/qwen3.8-flash-next.md#contexts-and-conversations-at-once), EXL3 3.05 bpw | 1 of 131k, or of 262k with `--ctx 262144` | 4 sharing 262k | 4 of 262k in 82 GiB | 1M with `xtx-xt-1m` (~80 GiB), past the 262k it was trained to |
 | [Qwen3.8-Flash-Next](docs/rdna3/qwen3.8-flash-next.md#contexts-and-conversations-at-once), NVFP4 | 1 of 131k, or of 262k with `--ctx 262144` | 4 sharing 262k | 3 of 262k in 97 GiB (four do not fit 128 GB) | 262k |
-| [Mistral 5 Nano](docs/rdna3/mistral5-nano.md#contexts-prefix-cache-and-memory), MXFP4 experts | no | 4 sharing 262k | 4 of 262k in 67 GiB (`mistral5-nano-xtx-xt-4x262k`) | 1M native, with `mistral5-nano-xtx-xt-1m` (~70 GiB) |
+| [Mistral 5 Nano](docs/rdna3/mistral5-nano.md#contexts-prefix-cache-and-memory), MXFP4 experts | 1 of 131k, or of 262k with `--ctx 262144` | 4 sharing 262k | 4 of 262k in 63 GiB | 1M, as trained (63 GiB) |
 
 With four agents at 257-260k tokens each, Qwen3.8-Flash-Next EXL3 3.05 bpw writes 29.6-31.6 tok/s for each of them
 (an earlier build); with four conversations of 223-240k tokens, Qwen4-35B-A3B writes 88-98 tok/s for each. How the
@@ -317,8 +318,8 @@ how to check that it worked. The two downloads (a 25 GB base image, a 47-135 GB 
 
 The steps below use Qwen3.8-Flash-Next. Qwen4-35B-A3B, the 35B model of the same family, follows the same steps with
 `rdna3/download.sh qwen4-35b` and `--model ~/models/Qwen4-35B-A3B-NVFP4`: a 47 GB download and 32 GiB of RAM locked on
-two cards, 26 on one ([qwen4-35b.md](qwen4-35b.md)). Mistral 5 Nano has its own two-card profiles and steps
-([mistral5-nano.md](mistral5-nano.md)).
+two cards, 26 on one ([qwen4-35b.md](qwen4-35b.md)). Mistral 5 Nano, the 95B model from Mistral, runs on two cards or on
+one with profiles of its own, named `mistral5-nano-...`; its steps are in [mistral5-nano.md](mistral5-nano.md).
 
 ## 1. Check your machine
 
@@ -456,11 +457,11 @@ loading: that once left GPU memory held until a reboot
 | `--port N`, `--host ADDR` | where the API listens (default `127.0.0.1:1919`). `--host 0.0.0.0` serves your network: the API has no authentication unless started with `-- --api-key KEY` ([security](limits.md#anything-else-to-know)) |
 | `--ctx N` | another context than the profile's. Where the K/V lives in VRAM, a shorter one leaves its room to the expert cache and a longer one takes it (`--ctx 262144` on one card: [benchmarks.md](benchmarks.md#one-card-with-the-full-262144-tokens---ctx-262144)); with `xtx-xt-1m` it shrinks the K/V kept in RAM; with `xtx-xt-4x262k` it only caps each conversation (the RAM pool is `--agents`) |
 | `--agents N` | with `xtx-xt-4x262k`: N conversations of `--ctx` tokens held at once, in RAM; `rdna3/serve.sh --check --model DIR` lists how many fit your machine ([long contexts](long-context.md#how-many-conversations-at-which-context)) |
-| `--vision` | accept images ([limits](limits.md#images-vision)); off by default, no measurable speed cost on two cards, ~1.5-2 % of decode on one |
+| `--vision` | accept images ([limits](limits.md#images-vision)); off by default, no measurable speed cost on two cards, ~1.5-2 % of decode on one. Not for Mistral 5 Nano: its text only is served |
 | `--no-mtp` | turn off the MTP draft head: the head speeds up a request decoding alone (+55 % on `xtx-xt`) and up to four at once on `xtx-xt` and its K/V-in-RAM variants; it costs 3-4 % where more requests decode than it verifies (the other profiles, an earlier build; [limits](limits.md#speculative-decoding-mtp)) |
 | `--hybrid` | the CPU computes part of the experts missing from VRAM; off by default, not agent-validated. Measured on an earlier build: NVFP4 +46 % decode on `xtx`, +51 % on `xt`, on `xtx-xt` +2 % for one request and +15 % each with four; EXL3 3.05 bpw +5 % on `xtx`, even on `xtx-xt` ([cpu-experts](cpu-experts.md)) |
 | `--low-ram` | for a machine with ~64 GB of RAM and an EXL3 3.05 bpw checkpoint, on `xtx-xt`, `xtx` or `xt`: no RAM tier, the experts loaded one file at a time, the container limited to the machine's RAM minus 6 GiB ([limits](limits.md#can-it-run-with-64-gb-of-ram)) |
-| `--served-name ID` | the model id `/v1/models` reports (default `qwen3.8-flash-next`; `qwen4-35b-a3b` for a Qwen4-35B-A3B checkpoint) |
+| `--served-name ID` | the model id `/v1/models` reports (default `qwen3.8-flash-next`; `qwen4-35b-a3b` for a Qwen4-35B-A3B checkpoint, `mistral5-nano` for Mistral 5 Nano) |
 | `--name NAME`, `--image REF`, `--memory SIZE` | container name, image, container RAM limit |
 | `-- <flags>` | anything after `--` goes to `ft serve` (upstream's [CLI reference](../cli.md)) |
 
@@ -603,7 +604,7 @@ them, and the volume of an image you deleted can go (`docker volume rm <name>`).
 ## Next
 
 - Something goes wrong: [troubleshooting.md](troubleshooting.md).
-- Several long conversations at once, or one of 1M: what each model holds ([Qwen4-35B-A3B](qwen4-35b.md#contexts-and-conversations-at-once), [Qwen3.8-Flash-Next](qwen3.8-flash-next.md#contexts-and-conversations-at-once)) and how it works ([long-context.md](long-context.md)).
+- Several long conversations at once, or one of 1M: what each model holds ([Qwen4-35B-A3B](qwen4-35b.md#contexts-and-conversations-at-once), [Qwen3.8-Flash-Next](qwen3.8-flash-next.md#contexts-and-conversations-at-once), [Mistral 5 Nano](mistral5-nano.md#contexts-prefix-cache-and-memory)) and how it works ([long-context.md](long-context.md)).
 - What each profile sets and how to adapt one: [profiles.md](profiles.md).
 - RAM, other GPUs, other models: [limits.md](limits.md).
 
@@ -642,11 +643,16 @@ profiles except `gre` turn the MTP head on; `rdna3/serve.sh <profile> --no-mtp` 
 The same profiles serve Qwen4-35B-A3B NVFP4, the 35B model of the same family (measured on `xtx-xt`,
 `xtx-xt-4x262k`, `xtx` and `xt`: [qwen4-35b.md](qwen4-35b.md)).
 
-Mistral 5 Nano has three two-card profiles of its own: `mistral5-nano-xtx-xt` (262k, decode graphs, 50.5 GiB locked;
-18.0-18.3 tok/s on 512 tokens, cold 8.3k read 5.9-6.3 s), `mistral5-nano-xtx-xt-4x262k` (four 262k conversations in
-host K/V RAM, 66.5 GiB after `/health`; 4x4 soak 49.5 s, 35.8 tok/s aggregate) and `mistral5-nano-xtx-xt-1m` (native
-1,048,576-token context in host K/V RAM, 70.1 GiB after `/health`; staged 1M prefill 2,536.3 s). The shared profiles
-above do not serve Mistral 5 Nano; details in [mistral5-nano.md](mistral5-nano.md).
+Mistral 5 Nano has five profiles of its own; the shared ones above do not serve it. Speeds and settings are in
+[mistral5-nano.md](mistral5-nano.md).
+
+| Profile | Cards | Context | Requests at once | RAM locked |
+|---|---|---:|---:|---:|
+| `mistral5-nano-xtx-xt` | RX 7900 XTX + XT | 262,144, shared | 4 | 54 GiB |
+| `mistral5-nano-xtx-xt-4x262k` | RX 7900 XTX + XT | 262,144 each | 4 | 63 GiB |
+| `mistral5-nano-xtx-xt-1m` | RX 7900 XTX + XT | 1,048,576, shared | 4 | 63 GiB |
+| `mistral5-nano-xtx` | RX 7900 XTX | 131,072 | 1 | 52 GiB |
+| `mistral5-nano-xt` | RX 7900 XT | 131,072 | 1 | 52 GiB |
 
 `xtx-4req` and `xt-4req` are the single-card `xtx`/`xt` profiles with `--max-running-requests 4
 --cuda-graph-max-bs 4` and `FREETOKEN_SPEC_BS_MAX=4 FREETOKEN_SPEC_BS_DEEP=4` (MTP drafts for all four
@@ -687,8 +693,8 @@ A comment may follow a value on the same line. Copy a file to make your own prof
 | `FREETOKEN_INT8_DENSE` | `1` | dense layers in int8 (weights only, routers stay bf16): +28 % decode, frees ~2.4 GiB per card for the expert cache; lossy, agent-validated |
 | `FREETOKEN_HOST_ALLREDUCE` | `1` | small all-reduces through shared host memory instead of RCCL's proxies (no GPU peer-to-peer here): +2.5-4.8 % decode, bit-exact |
 | `FREETOKEN_DMA_ALLREDUCE` | `1` | a prefill's all-reduces of 20 MiB or more through shared host memory too, moved by the copy engines instead of RCCL's kernels: ~1.5x faster alone, no CU held meanwhile, bit-exact ([options.md](options.md#two-or-more-gpus)) |
-| `FREETOKEN_NVFP4_PREFILL_TUNED` / `_DECODE_TUNED` | `1` | expert GEMM tiles swept on these cards for this model (the decode ones for this split's shapes): one prefill MoE block of 1600-2560 tokens 2.8-3.0x faster than the tiles before, long prompts -11 % on an earlier build, the down decode GEMV x1.06-1.19 in the kernel sweep, bit-exact against the default tiles |
-| `FREETOKEN_NVFP4_PREFILL_BLOCK` | `8192` | the NVFP4 prefill MoE 8192 tokens at a time instead of 4096: cold reads +7.9 % (arms alternated, an earlier build), the same bits; 16384 left the XT 0.65 GiB of VRAM at the peak of a 255k-token read ([options.md](options.md)) |
+| `FREETOKEN_NVFP4_PREFILL_TUNED` / `_DECODE_TUNED` | `1` | expert GEMM tiles swept on these cards for this model (the decode ones for this split's shapes), bit-exact against the default tiles |
+| `FREETOKEN_NVFP4_PREFILL_BLOCK` | `8192` | the NVFP4 prefill MoE 8192 tokens at a time instead of 4096: cold reads +7.9 %, the same bits; 16384 left the XT 0.65 GiB of VRAM at the peak of a 255k-token read ([options.md](options.md)) |
 | `FREETOKEN_HOST_KV` | `1` | conversations evicted from the GPUs go to RAM (9.5 GiB locked) and come back in ~2 s; exact |
 | `FREETOKEN_MTP` / `FREETOKEN_SPEC_VERIFY_M` | `1` / `4` | the checkpoint's MTP head drafts up to 3 tokens a step for a request decoding alone (up to four at once, 2 rows each past two: `FREETOKEN_SPEC_BS_MAX=4`, `FREETOKEN_SPEC_BS_DEEP=2`): +55 % decode at `rdna3/serve.sh`'s sampling (+14-19 % on one card), greedy answers unchanged; `rdna3/serve.sh --no-mtp` turns it off ([limits.md](limits.md#speculative-decoding-mtp)) |
 | `FREETOKEN_SPARSE_LOGITS` / `FREETOKEN_LMHEAD_SPLIT` | `1` / `1` | a decode step's sampling needs each row's top-k only: the cards exchange their k largest logits instead of the whole vocabulary's, the draw runs in one kernel, and the LM head's rows follow the 0.55 split; the same greedy and sampled answers. One request: EXL3 3.05 bpw greedy +1.6 %, at T 0.6 +4.9 %; NVFP4 +2.6 % and +3.2 % (one run each, with the same build's flat graph positions and skipped PLE hashing; `xtx-xt-4x262k`: [options.md](options.md)) |
@@ -739,16 +745,12 @@ share is no longer bounded by VRAM. What differs:
 | `--memory-ratio` | 0.81 | 0.80 | `xtx-xt-4x262k` gives the expert cache the VRAM a verify step's rollback states no longer take (NVFP4, 3 contexts: 9,246 slots instead of 9,077, +1.2 % for one request, +2.8 % for three, lower VRAM peaks than at 0.80 before; [journey.md](journey.md#50-pytorch-215-tried-a-decode-step-at-three-requests-the-vram-beside-the-expert-cache-2026-11-11)) |
 | `EXL3_RATIO` | 0.78 | unset (0.77) | the same for an EXL3 checkpoint, whose ratio `serve.sh` sets (3.05 bpw, 4 contexts: 11,647 slots instead of 11,437, +1.3 % for one request, +1.9 % for four, lower VRAM peaks) |
 
-Measured with EXL3 3.05 bpw (~82 GiB of RAM locked by `xtx-xt-4x262k`, 81.7 measured, and ~80 GiB by `xtx-xt-1m` by
-`rdna3/serve.sh --check`'s count; 77 and 75 GiB measured on earlier builds), and NVFP4 on
-`xtx-xt-4x262k` with three contexts: four do not fit with NVFP4 on 128 GB, so start it with `rdna3/serve.sh
+Measured with EXL3 3.05 bpw (82 GiB of RAM locked by `xtx-xt-4x262k`; ~80 GiB by `xtx-xt-1m` by
+`rdna3/serve.sh --check`'s count), and NVFP4 on `xtx-xt-4x262k` with three contexts: four do not fit with NVFP4 on 128 GB, so start it with `rdna3/serve.sh
 xtx-xt-4x262k --model DIR -- --kv-reserve-tokens 787500` (three conversations, 97 GiB locked after the start), or
 `525000` (two) to keep room. Adding `--max-running-requests 3 --cuda-graph-max-bs 3` sizes the graphs and the states a
-verify step keeps for three requests too (on an earlier build, where it also saved state slots, one request +0.9 %,
-three together +2.4 to +2.9 %, the same answers; not measured since those slots moved to RAM); a fourth request at once
-then waits for a place. A request alone decoded a few percent slower than on `xtx-xt` on an earlier build, before
-the decode cache (the kernels read the K/V across PCIe), and reads prompts a little faster (more expert slots). How
-they work and what they cost: [long-context.md](long-context.md); what each model holds with them and their
+verify step keeps for three requests too; a fourth request at once then waits for a place. Prompts are read a little
+faster than on `xtx-xt` (more expert slots). How they work and what they cost: [long-context.md](long-context.md); what each model holds with them and their
 measurements: [Qwen4-35B-A3B](qwen4-35b.md#contexts-and-conversations-at-once),
 [Qwen3.8-Flash-Next](qwen3.8-flash-next.md#contexts-and-conversations-at-once); how to count your RAM:
 [limits.md](limits.md#how-much-ram-do-i-need).
@@ -769,7 +771,7 @@ verify steps mostly stay at 2 rows, the extra rows' missing experts crossing PCI
 | `FREETOKEN_GDN_SNAP_HOST` | `1` | as on two cards: the saved GatedDeltaNet states in mapped RAM (7 of 110 MiB, 0.8 GiB), their VRAM as expert slots (NVFP4: `xtx` 4,228 instead of 3,937, +4.1 % greedy and +5.0 % at T 0.6; `xt` 2,992 instead of 2,701, +6.3 % and +7.1 %) |
 | context | 131,072 | the faster setting, not a limit: `--ctx 262144` serves the full context on either card, its K/V taking VRAM from the expert cache (decode 18-28 % slower with Qwen3.8-Flash-Next, 5-9 % with Qwen4-35B-A3B: [benchmarks.md](benchmarks.md#one-card-with-the-full-262144-tokens---ctx-262144)) |
 
-RAM: ~74 GiB while serving, locked (73 measured on each card with an earlier build, plus 1.2 GiB, and 0.8 for the GatedDeltaNet states; EXL3 3.05 bpw: ~53 GiB).
+RAM: ~74 GiB while serving, locked (EXL3 3.05 bpw: ~53 GiB).
 
 The cards are picked by VRAM: `xt` takes the smallest card with at least 20 GiB, `xtx` the smallest with 24 GiB, so a
 machine with both keeps the other card free. The one-card profiles were measured for speed, not run on the agentic
@@ -980,7 +982,7 @@ by default: [options-internals.md](options-internals.md#experts-moe).
 
 | Variable | Default | Effect |
 |---|---|---|
-| `FREETOKEN_NVFP4_PREFILL_TUNED` | unset | `1`: NVFP4 expert GEMM tiles for prefill swept on RX 7900 XTX / XT for this model, chosen by token count (any split, one or two cards). Only the M / N tiles, warps and stages change (a different K tile would reorder the sums): **bit-exact**, the bits of upstream's default tiles (16 to 8192 tokens, checked on one card). One prefill MoE block of 1600-2560 tokens 2.8-3.0x faster than the tiles it replaced, 1280 tokens 1.4-1.5x; prefills of up to 1536 tokens (agent turns, a few rows an expert) take 4-warp tiles (NVFP4 one-word turns at 26k 0.350 -> 0.227 s on `xtx-xt-4x262k`, an earlier build); long prompts -11 % on the prefill GEMM before upstream's rewrite. |
+| `FREETOKEN_NVFP4_PREFILL_TUNED` | unset | `1`: NVFP4 expert GEMM tiles for prefill swept on RX 7900 XTX / XT for this model, chosen by token count (any split, one or two cards). Only the M / N tiles, warps and stages change (a different K tile would reorder the sums): **bit-exact**, the bits of upstream's default tiles (16 to 8192 tokens, checked on one card). One prefill MoE block of 1600-2560 tokens 2.8-3.0x faster than the tiles it replaced, 1280 tokens 1.4-1.5x; prefills of up to 1536 tokens (agent turns, a few rows an expert) take 4-warp tiles (NVFP4 one-word turns at 26k 0.350 -> 0.227 s on `xtx-xt-4x262k`); long prompts -11 % on the prefill GEMM before upstream's rewrite. |
 | `FREETOKEN_NVFP4_DECODE_TUNED` | unset | `1`: the same for decode (upstream's marlin decode kernel), per (N, K) and batch size, for the two-card shapes at a 0.55 split; other shapes (one card, other splits) keep the default tiles, logged once per shape. The down GEMV x1.06-1.19 in the kernel sweep (gate_up keeps the default tiles, the best of the sweep). **Bit-exact** against the default tiles. |
 | `FREETOKEN_NVFP4_PREFILL_BLOCK` | `4096`; `8192` in the `xtx-xt` and `xtx-xt-4x262k` profiles | The prefill MoE runs the chunk this many tokens at a time on the same expert banks (`0` = the whole chunk). The block size changes no bit (`rdna3/tests/moe_block_check.py`, both cards; greedy answers and an agent conversation identical at 8192 and 16384). Its temporaries grow with it, ~75 KiB a token on the 7900 XTX's slice (~600 MiB at 8192), and the cache planner does not set them aside. 8192 instead of 4096: cold reads +7.9 % (arms alternated, an earlier build); 16384 read faster again but left the XT 0.65 GiB of VRAM at the peak of a 255k-token read, hence 8192. One card keeps 4096 (8k chunks, less working memory). |
 | `FREETOKEN_HYBRID_FETCH_FRACTION` | unset | With `--moe-strategy hybrid` ([cpu-experts.md](cpu-experts.md)): the share of each decode step's expert misses fetched over PCIe (strictly between 0 and 1), the rest computed on the CPU, the same share on every MoE layer (`rdna3/serve.sh --hybrid` sets `0.25` on one card and `0.4` on two with NVFP4, `0.6` with EXL3). Unset: the split `ft bench bw --model <checkpoint>` measured for each layer's kind, or a fixed cap of one fetch per layer without one (EXL3 is not benched). |
@@ -1009,27 +1011,38 @@ The settings below are the ones its profiles set or that are off by default.
 
 | Variable | Default | Effect |
 |---|---|---|
-| `FREETOKEN_SDSA_KV_HOST` | unset | `1` in `mistral5-nano-xtx-xt-1m` and `-4x262k`: the SDSA attention K/V slab (BF16, 8,192 bytes per token and card) lives in pinned, device-mapped host memory instead of VRAM; the 132-byte FP8 indexer rows stay in VRAM (1,056 bytes per token and card, 1.03 GiB at 1M). At 1,048,576 tokens the host slab is 8 GiB per card and `ram-locked.sh` reads 70.1 GiB after `/health` (77.9-78.0 GiB after a full 1M read); `--moe-cache-auto` clamps the pool to the reserve (1,048,576 tokens) and `serve.sh` counts the host K/V (and ~3.5 GiB of host-mapped lock charge, predicted ~70 GiB). On `mistral5-nano-xtx-xt-1m` with `FREETOKEN_SDSA_PREFILL_TRITON=1` and selected-row staging, a cold 1,038,512-token prompt prefilled in 2,536.3 s (410 tok/s; peak VRAM XTX 21.04/23.98 GiB with 2.95 free, XT 18.22/19.98 GiB with 1.76 free) and returned the planted code in content (`9042-GAMMA`, 89 completion tokens, stop); without staging and with a 160-token first-answer budget, the earlier 1,038,499-token read prefilled in 3,088.9 s (336 tok/s) and needed a cached-prefix retry for the code. Decode at 1M without graphs ran 1.69-1.78 tok/s on the old eager decode scoring; the decode path now uses the paged Triton scorer without graph buffers (64k-context decode measured 9.61 tok/s; 1M decode speed after the change untested). A cold 8,332-token read took 7.77-8.31 s TTFT (1,003-1,072 tok/s) across builds against 6.25-6.31 s with the K/V in VRAM; `FREETOKEN_SDSA_STAGE_SELECTED=1` brings it to 6.17-6.22 s. `FREETOKEN_HOST_KV=1` is ignored for SDSA.  Host-K/V decode graphs (buckets 1-4) are on in the 1M and 4x262k profiles: on 4x262k a single greedy 128-token prompt went 10.40 -> 18.01 tok/s (eager -> graphs) and a 4x4 soak 87.2 -> 49.5 s (VRAM min free XT 1.66 / XTX 2.63 GiB); on 1M a short decode measured 17.97 tok/s, cold 8.3k 5.70 s, deep-context decode untested. |
-| `FREETOKEN_SDSA_STAGE_SELECTED` | unset | `1` in `mistral5-nano-xtx-xt-1m` and `-4x262k` (with `FREETOKEN_SDSA_KV_HOST=1`): a prefill's SDSA attention copies the K/V rows its selected indices read (deduplicated by mark/stamp in `kernel/triton/qsa/stage.py::stage_selected_pages`) into a one-layer VRAM staging buffer at the same physical page ids, then reads them locally instead of across PCIe; copies only, the same bits (`tests/kernels/test_sdsa.py::test_sdsa_host_kv_staged_selected_rows_bit_exact` passes on both cards, `rdna3/tests/sdsa_stage_check.py` PASS). The staging slab is 1 GiB a card at the 1M pool (1,024 bytes a token) and `SDSAKVCache.kv_cost` prices it so `--moe-cache-auto` shrank the 1M profile from 6,389 to 5,679 expert slots in the final run (6,389 -> 5,098 on the earlier arm). On `mistral5-nano-xtx-xt-1m` (TP=2, `FREETOKEN_SDSA_PREFILL_TRITON=1` both arms), cold 8,331/8,330-token reads took 6.217 / 6.165 s TTFT (1,340-1,351 tok/s) against 8.308 / 8.237 s (1,003-1,011 tok/s) without staging on the same build, matching the K/V-in-VRAM 262k profile (6.25-6.31 s); the unique-prompt check took 7.136 s against 8.312 s. A cold 64,053-token read took **57.856 s** (1,107.1 tok/s) against **126.383 s** (506.8 tok/s) without staging (2.18x faster). The full 1,038,512-token staged prompt prefilled in **2,536.3 s** (409.5 tok/s, 89 completion tokens, planted code in content) against 3,088.9 s (336.2 tok/s) for the unstaged run (1.22x faster). Peak VRAM with staging: XT 17.37/19.98 GiB used (2.61 GiB free) at 8.3k and XT 18.22/19.98 GiB (1.76 free) / XTX 21.04/23.98 GiB (2.95 free) during the full 1M read; without staging: XT 18.45/19.98 (1.54 free), XTX 21.89/23.98 (2.09 free). Deep-context decode staging/cache times are untested. |
-| `FREETOKEN_SDSA_PREFILL_TRITON` | unset | `1`: prefill SDSA indexer scoring reads the paged 132-byte slab in `kernel/triton/sdsa_indexer.py::sdsa_indexer_scores_paged_prefill` (16 query rows x 4 heads a program, 64-key page tiles, bf16 tensor-core dots whose operands are exact E4M3 values, fp32 accumulate, only columns below `visible`) instead of gathering fp32 K rows and running fp32 multiplies per chunk. On a 7900 XTX at 475,000 tokens and 64 query rows: 22.6 -> 2.0 ms per chunk-rowblock, 24.6 -> 3.5 s per 8192-token chunk across the 8 SDSA layers; the real block-3 2,600-token check (`rdna3/tests/sdsa_indexer_prefill_check.py`) gave max logits difference 5.96e-8 on 15 sampled rows and 0/2,600 selection mismatches across all rows, and `tests/kernels/test_sdsa.py` passes the paged prefill kernel test on both cards. Served 8.3k cold reads measured 6.11 / 7.01 s against 6.31 / 6.25 s off (within run variance), and of three controlled greedy long prompts two matched the off-path reasoning and one (8,346 tokens) diverged in wording. On the 1M profile it cut the 1M cold prefill to 2,536.3 s and a 64k cold read to 57.9 s (both with staging; the unstaged 1M read with it took 3,088.9 s). The tensor-core dot changes logits at about 1e-8 (not bit-identical to the eager fp32 path), and it is not agent-validated: off by default and not set in the shipped profiles (the 1M measurements used it explicitly). |
-| `--kv-cache-dtype fp8_ds_mla` | `auto` (BF16) | Stores SDSA K/V as Mistral's 528-byte fp8 rows (E4M3 codes with two 128-group pow2 fp32 scales per K/V slab; 2.64 GiB -> 1.29 GiB a card at 262,208 tokens) in VRAM, on one rank or TP=2; the store quantizes like the reference rows (bit-exact to `write_fp8_ds_mla_rows`, including -0.0) and sparse attention dequantizes in the kernel. On `mistral5-nano-xtx-xt` (same graph build): KV 2.26 -> 1.29 GiB/card, expert cache 5,588 -> 6,233 slots, greedy 128-token decode 17.95 -> 17.96 tok/s (no change), cold 8.3k read 6.275/6.228 s -> 6.305/7.217 s (one outlier), smoke 12/12 both arms, VRAM min free XT/XTX 1.34/2.32 -> 1.47/2.28 GiB. Not bit-exact to BF16 KV: the real-weight CPU report gives continuation NLL 1.04994 (BF16) vs 1.03758 (fp8), logits rms_rel 0.0356, top-1 identical on every position; not agent-validated, so off by default and not set in the profiles. Rejected with `FREETOKEN_SDSA_KV_HOST=1`. |
-| `FREETOKEN_PREFILL_CACHED_MAX` | unset (shared default; Mistral profiles set `8192`) | A prefill chunk of at most this many tokens reads its routed MXFP4 experts from the offload cache's slot cache instead of streaming every missing expert of every layer; the same GEMMs on the same expert bytes (bit-exact, `tests/kernels/test_mistral_prefill_slots.py` 8 cases on both cards). On `mistral5-nano-xtx-xt`: a 1,432-token short prompt TTFT 1.78 -> 1.19-1.33 s (first cold 3.35 -> 1.33 s), a cold 8,331-token read 6.32/6.26/6.33 -> 5.95/5.92/5.90 s (twice, ~6 %), decode 17.86 -> 18.11 tok/s (unchanged within variance), smoke 12/12. On `mistral5-nano-xtx-xt-4x262k`, the 4x4 multi-turn soak ran 87.2 s against 94.8 s (16/16, 0 errors), RAM 70.1 -> 71.9 GiB, VRAM min free XT 2.52 / XTX 3.49 GiB. |
-| `FREETOKEN_MISTRAL_FAST_DENSE` | unset | `1`: Mistral's dense/shared MLP, router, latent expert projections and fp32 LM head read the BF16 weights once in a Triton GEMV/GEMM with fp32 accumulation instead of materializing an fp32 copy of each weight per call (`kernel/triton/dense_gemv.py` `out_dtype` and `models/mistral5_nano/ops.py`); the prefill path also uses BF16 GEMM. On the graph profile (`mistral5-nano-xtx-xt`), three unique-tag greedy 128-token prompts at temperature 0 (same prompts, tag `ab01`) measured **17.93 tok/s** without it and **23.57 tok/s** with it (+31 %, runs 23.25 / 23.72 / 23.74; smoke 12/12); on the earlier eager build the gain was +9 % (mean 8.95 -> 9.76 tok/s). **Not bit-exact**: the Triton dot's fp32 accumulation order differs from the fp32 `F.linear` cast path, greedy outputs diverged at rounding level on fixed prompts, and it is not agent-validated: off by default and not set in the profiles. |
+| `FREETOKEN_SDSA_KV_HOST` | unset | `1` in `mistral5-nano-xtx-xt-1m` and `-4x262k`: the attention's K/V (4,096 bytes a token and card with the profiles' `--kv-cache-dtype fp8_ds_mla`, 8,192 in BF16) lives in pinned host memory that the GPU reads, instead of VRAM. The indexer's rows (1,056 bytes a token and card, 1.03 GiB at 1M) and the fp8 scales (128 MiB) stay in VRAM. `--moe-cache-auto` keeps the pool at the reserve, and `serve.sh` counts the host K/V in its RAM check. `FREETOKEN_HOST_KV=1` is ignored for this model's attention. |
+| `FREETOKEN_SDSA_STAGE_SELECTED` | unset | `1` in `mistral5-nano-xtx-xt-1m` and `-4x262k`, with `FREETOKEN_SDSA_KV_HOST=1`: a prompt's attention first copies the K/V rows it selected, once each, into a staging buffer in VRAM, then reads them there instead of across PCIe. Copies only: **bit-exact** (`tests/kernels/test_sdsa.py`). Before the fused kernels a cold 64k-token read took 57.9 s with it, 126.4 without. The buffer is priced into the expert cache. |
+| `FREETOKEN_SDSA_PREFILL_TRITON` | unset | Leave it unset with `FREETOKEN_MISTRAL_FUSED=1`: set, it turns off that mode's faster selection and prompt attention. `1`: without the fused kernels, a prompt's indexer scores in a Triton kernel that reads the paged rows directly, 2.0 ms instead of 22.6 for 64 rows over 475,000 tokens; logits differ at about 1e-8. |
+| `--kv-cache-dtype fp8_ds_mla` | `auto` (BF16); set by the Mistral profiles | The attention's K/V in the reference's own 528-byte fp8 rows (E4M3 codes, two 128-group power-of-two scales for K and for V), quantized bit for bit like `write_fp8_ds_mla_rows` and read as such by the attention kernel: 2.64 -> 1.29 GiB a card at 262,208 tokens, 7,251 -> 8,024 expert slots with the fused kernels. With `FREETOKEN_SDSA_KV_HOST=1` it halves the RAM, the PCIe traffic and the staging buffer: on `-4x262k`, four conversations of 15,600 tokens 47.9 -> 54.5 tok/s each. **Lossy**: on real weights the continuation's NLL is 1.038 with it and 1.050 in BF16, the first choice the same at every position. |
+| `FREETOKEN_PREFILL_CACHED_MAX` | unset (shared default); `2048` in the Mistral profiles | A prefill chunk of at most this many tokens reads its experts through the expert cache, where only the missing ones are copied, instead of streaming every layer's. The same bits (`tests/kernels/test_mistral_prefill_slots.py`). A longer chunk streams faster than it reads the cache. `2048` instead of `1024` shortens an agent turn of ~1k tokens by 30 % on one card, by more than half on two. |
+| `FREETOKEN_MISTRAL_FUSED` | unset; `1` in the Mistral profiles | `1`: Mistral 5 Nano in fused kernels, decode and prefill (`kernel/triton/mistral5_fused.py`, `mistral5_prefill.py`, `kernel/sdsa_score.py`): the residual streams' write and next reads in one launch, one GEMV for a block's projections, the GDP step with its norm, the experts' projections in one launch, the router run before the mixer so that the missing experts are copied during it, the drafts' head read from an MXFP4 copy then rescored on the real weight, the indexer's scores in HIP; for a prompt, the experts (`kernel/mistral5_experts.py`), the GDP recurrence (`kernel/gdp_blocks.py`) and the sparse attention over fp8 K/V (`kernel/sdsa_attend.py`) in HIP, and the exchanges between the cards under the experts' projections. On `mistral5-nano-xtx-xt`: `quick_bench` decode **18.6 -> 66.5 tok/s** for the decode kernels alone; with the rows below and the MTP head see [mistral5-nano.md](mistral5-nano.md#speeds). **Not bit-exact** (the order of the fp32 sums). Replaces `FREETOKEN_MISTRAL_FAST_DENSE` where both are set. |
+| `FREETOKEN_INT8_DENSE` (this model) | unset; `1` in the Mistral profiles | `1`, with `FREETOKEN_MISTRAL_FUSED=1`: the dense layers as int8 rows with one fp32 scale each, read by a HIP GEMV (`kernel/mistral5_int8.py`); the router and the experts' latent down projection stay BF16. Frees 2.06 GiB a card (expert cache 5,129 -> 6,832 slots); a GDP block's projection of 3 rows 99 -> 40 us. Eight unrelated 256-token prompts, temperature 0: 76 -> 102.5 tok/s, with the MTP head 90 -> 113. **Lossy**: rms error of a weight row 0.9 % (1.55 % for the four dense FFNs' output layer). |
+| `FREETOKEN_MOE_DMA_MISSES` | unset; `1` in the Mistral profiles | `1`, with `FREETOKEN_MISTRAL_FUSED=1`: a decode step's missing experts cross PCIe on the card's two copy engines while the mixer and the shared expert run (`kernel/expert_dma.py`: the GPU rings a host thread through a mailbox in pinned memory, and a later launch waits for the bytes). The same bytes: **bit-exact**. 126.5 -> 136.6 tok/s with the MTP head. One polling host thread a card. |
+| `FREETOKEN_MISTRAL_EXPERT_STEP` | `1` | With `FREETOKEN_MOE_DMA_MISSES=1`: a decode step's experts in one launch instead of four (`kernel/mistral5_expert_step.py`), where only the route whose expert is still crossing PCIe waits. The same result to 1e-4. On `-4x262k` with the MTP head, one run each: four conversations 56.9 -> 60.8 tok/s each, 54.7 -> 56.3 with 15,600 tokens of context; no clear gain alone. |
+| `FREETOKEN_DMA_ALLREDUCE=out` | unset; set in the two-card Mistral profiles | With `FREETOKEN_MISTRAL_FUSED=1`, `FREETOKEN_HOST_ALLREDUCE_MID_MB=112` and `GPU_MAX_HW_QUEUES=8`: a prompt chunk's exchanges leave through a copy engine and are read back by a kernel, or by the engine too when the GPU computes meanwhile; the missing experts take the other engine. The same sums: **bit-exact** (`tests/kernels/test_dma_allreduce_two_ranks.py`). 50 MB in 4.2 ms against 6.2 while experts cross PCIe; cold reads 4,603 -> 4,914 tok/s when it was added. The two-way `1` of the Qwen profiles is slower here. |
+| `FREETOKEN_GDP_GATHER` | `1` | With `FREETOKEN_MISTRAL_FUSED=1`, two ranks: from 1,024 rows a GDP block's ranks swap their heads' outputs (11-14 MB a chunk of 8,192 tokens) and each runs the whole output projection, instead of adding two partial sums of 50 MB. 75 MiB more weights a card with int8 dense layers, 109 expert slots less. Cold reads 6,830-7,270 -> 7,200-7,930 tok/s. The order of the sums changes, both cards get the same bits. |
+| `FREETOKEN_GDP_BLOCKS` | `1` | With `FREETOKEN_MISTRAL_FUSED=1`: a prompt's GDP recurrence by blocks of four tokens. 8,192 tokens in 2.4-2.6 ms against 4.9 on a 7900 XTX, the same error against fp64 (1.7e-3); cold reads +6 to +8 %. `0`: the Triton kernel, token by token. |
+| `FREETOKEN_MISTRAL_HIP_EXPERTS`, `FREETOKEN_SDSA_ATTEND_HIP` | `1` | With `FREETOKEN_MISTRAL_FUSED=1`: a prompt's experts and its attention over `fp8_ds_mla` K/V in HIP (`0`: in Triton). The experts +3.3 % on cold reads, the same result to 4e-5; the attention 16.3 -> 4.35 ms a layer of 8,192 rows on a 7900 XTX with 8 heads a card, as close to exact math. One card runs its 16 heads in two launches. |
+| `FREETOKEN_MISTRAL_AR_OVERLAP` | `1` | With `FREETOKEN_MISTRAL_FUSED=1`, two ranks: a prompt chunk's exchanges run on a stream of their own while the experts compute (they only read the block's input). Cold reads 4,100 -> 4,645 tok/s when it was added. |
+| `FREETOKEN_SDSA_SPLIT_SELECT` | `1` | Two ranks with `FREETOKEN_HOST_ALLREDUCE_MID_MB` and `FREETOKEN_MISTRAL_FUSED=1`: each rank selects the attention keys of half of a chunk's rows, then they swap. The same keys. With the HIP top-k, 203k tokens at 3,848 tok/s instead of 2,735. |
+| `FREETOKEN_PREFILL_HITS_IN_PLACE`, `FREETOKEN_PREFILL_HOST_AHEAD`, `FREETOKEN_MOE_WARM_PART` | `1` with `FREETOKEN_MISTRAL_FUSED=1`, else `0` | A long prompt reads the experts already in VRAM where they are; the host no longer waits for the GPU at each layer; the cache starts filled with as many experts of every layer (first reads +8-10 %). The first two are neutral on the speed. |
+| `FREETOKEN_DMA_ALLREDUCE_SWAP`, `FREETOKEN_PREFILL_EXPERT_BATCHES`, `FREETOKEN_PREFILL_EXPERTS_YIELD` | `1` | With `FREETOKEN_DMA_ALLREDUCE=out`: an exchange sent beside a computation comes back through the copy engine (1,471 -> 1,402 ms a chunk); the missing experts are queued as one batch of 4 MB copies; they pause while the GPU waits for an exchange. The last two are neutral on the speed. |
+| `FREETOKEN_MTP_PREFILL_KV_ONLY` | `1` | With `FREETOKEN_MISTRAL_FUSED=1` and the MTP head: a prompt runs the head's block up to its K/V only, 95 -> 20 ms a chunk, the same acceptance. |
+| `FREETOKEN_MTP_HEAD_FP4` | `1` | With `FREETOKEN_MISTRAL_FUSED=1` and the MTP head: the drafts are found with an MXFP4 copy of the LM head (204 MiB a rank on two cards) and ranked by its own BF16 rows. The verification reads the full head. `0`: the drafts read the full head too. |
+| `FREETOKEN_MISTRAL_EARLY_ROUTE` | `1` | With `FREETOKEN_MISTRAL_FUSED=1`: the experts are routed before the mixer (they only read the block's input), an idea from NInferno ([credits.md](credits.md)). `0`: after it, the copies then run alone. +1 to +3 % decode. |
+| `FREETOKEN_QSA_NO_SPILL` | `1` with `FREETOKEN_MISTRAL_FUSED=1`, else `0` | The sparse attention kernel in 16-token tiles (8 over `fp8_ds_mla` K/V up to 512 rows), one software-pipeline stage and four warps in its merge: no scratch memory, but for 72-84 bytes a lane over BF16 K/V above 512 rows. Kernels that spill registers there failed on a 7900 XTX under load: NaN in a few rows about once in 1,000 calls, or a server that stops in the middle of a decode step. Another tile size orders the sums differently: not the same bits. Over fp8 K/V a decode step's attention costs the same as with 16-token tiles, a chunk of 48-400 rows 6-38 % more. The Qwen profiles keep the older one. |
+| `FREETOKEN_SCHED_ONE_STREAM` | `1` with `FREETOKEN_MISTRAL_FUSED=1`, else `0` | The scheduler works on the engine's GPU stream instead of its own. With its own, some starts decode at half speed until the restart (61 tok/s instead of 110 without the MTP head): the scheduler's hardware queue waits on the engine's while a decode graph runs, and that wait slows the graph itself. Switched live on a slow server: 61 -> 111 tok/s, and back. 0 slow start of 13 with it, 2 of 3 without. The same work in the same order. |
+| `FREETOKEN_MISTRAL_FAST_DENSE` | unset | Without the fused kernels only: `1` reads the dense weights in BF16 with fp32 sums instead of widening them to fp32 at every call, 17.9 -> 23.6 tok/s. Not bit-exact. |
 
-Decode CUDA graphs are on in `mistral5-nano-xtx-xt` (`--cuda-graph-max-bs 4`, buckets 1-4) with
-`FREETOKEN_SPARSE_LOGITS=1`: each SDSA layer scores the paged 132-byte indexer slab in a device-bounded Triton
-kernel (`kernel/triton/sdsa_indexer.py`) and runs the QSA radix top-k over static buffers, and the LM head keeps each
-rank's logits shard so its all-gather stays outside the captured graph. At 2,600 real block-3 tokens the paged
-scoring and full-width top-k selected the exact eager winners on every row (kernel logits max difference 4.5e-8);
-the capture/replay kernel test (`tests/kernels/test_sdsa.py`) and real-weight check (`rdna3/tests/sdsa_paged_check.py`)
-pass on both cards. The profile's fp32 LM head weight is widened once at load (the same values and the same
-`F.linear` call as the per-call cast): bit-exact, it removes a 1.6 GiB weight copy per decode step and the graph
-pool falls from 1.7 GiB to about 0.2 GiB a rank. Measured on the two-card profile, three unique-tag greedy 128-token
-prompts at temperature 0: eager same build 2.71 / 9.28 / 9.08 tok/s (first prompt cold expert cache) against graph
-18.04 / 18.75 / 18.56 (mean 18.45); `quick_bench` 512-token decode 2.8 -> 18.3 tok/s, cold 8.3k read 6.66 -> 6.37
-s (6.4-7.7 s across runs, unchanged within variance), smoke 12/12 and the 22k-token cached prefix/follow-up check
-PASS. `--cuda-graph-max-bs 0` keeps the eager torch SDSA path. `uniform_extend_graph` stays `none` (no verify/MTP
-head yet, N4.5).
+Decode CUDA graphs are on in the Mistral profiles (`--cuda-graph-max-bs`: 4 on two cards, 1 on one), the conversations in
+RAM included; `--cuda-graph-max-bs 0` keeps the eager path.
+
+The Mistral profiles use the checkpoint's MTP draft head with two steps (`--speculative-algorithm mtp
+--speculative-num-steps 2`; `--no-mtp` turns it off); three steps are slower on most prompts. The rejection is exact in
+distribution, but greedy answers differ from plain decode on the fixed prompts tried (the order of the sums changes with
+the number of rows). Drafts are verified while at most `FREETOKEN_SPEC_BS_MAX` requests decode (default 1); past it the
+scheduler runs plain one-row steps on a second captured graph, so requests at once keep their speed.
 
 ## Speculative decoding with the MTP head (Qwen3.8-Flash-Next)
 
@@ -1049,9 +1062,9 @@ head: the server refuses the two together.
 |---|---|---|
 | `FREETOKEN_MTP` | unset (`1` in the profiles except `gre`) | `1`: load the MTP head and draft with it; its experts share the expert cache (an NVFP4 checkpoint's stacked bf16 head experts are quantized to NVFP4 at load, an EXL3 checkpoint's are read as they are). Only with `FREETOKEN_SPEC_VERIFY_M` > 1 (else a warning, and no head) and a checkpoint whose head experts are in one of those two forms (others are refused). |
 | `FREETOKEN_SPEC_VERIFY_M` | `1` (`4` in the profiles except `gre`) | The most rows a verify step runs (1 + drafts). With the head, `4` is the measured setting (the adaptive depth then picks 2-4 rows per request); greedy answers stay identical to plain decode with `FREETOKEN_INT8_DENSE=1`, as every profile sets (bf16 dense layers outside the GEMV table go through `F.linear`, whose sums can change with the row count) and the default fp32 GDN state (`FREETOKEN_MAMBA_SSM_DTYPE`). Without the head, `m` > 1 runs placeholder rows (a cost measurement only). |
-| `FREETOKEN_SPEC_BS_MAX` | `1`; `4` in `xtx-xt`, `xtx-xt-1m`, `xtx-xt-4x262k` (`--agents N` past four with Qwen4-35B-A3B) | Verify drafts only while at most this many requests decode (at most `--cuda-graph-max-bs`, checked at start; a server started for fewer requests, `--max-running-requests` below it, verifies up to its own count). With more, steps run one row per request, the head only writes its KV (so drafts stay good when a request is alone again) and scheduling overlaps as without the head. `2` against `1` (`xtx-xt`, an earlier build): two agents at ~100k of context decode 33.6-34.4 tok/s each instead of 30.8-31.1, 2-3 short requests finish 3-4 % sooner, 1 and 4 requests take the same time; a sweep to 248k ran without an out-of-memory retry. More than 2 rows each at four requests lose (an earlier build: four requests at 4 rows each 26.3 tok/s against 35.35 without verifying), hence `FREETOKEN_SPEC_BS_DEEP=2` beside it. Greedy answers as with `1`; past 8 rows per step answers can change. `xtx-xtx` and `xt-xt` leave it unset (not measured there). |
+| `FREETOKEN_SPEC_BS_MAX` | `1`; `4` in `xtx-xt`, `xtx-xt-1m`, `xtx-xt-4x262k` (`--agents N` past four with Qwen4-35B-A3B) | Verify drafts only while at most this many requests decode (at most `--cuda-graph-max-bs`, checked at start; a server started for fewer requests, `--max-running-requests` below it, verifies up to its own count). With more, steps run one row per request, the head only writes its KV (so drafts stay good when a request is alone again) and scheduling overlaps as without the head. Mistral 5 Nano's head does not write it then; a request alone again after 256 tokens beside another decoded as fast as before (three trials). `2` against `1` (`xtx-xt`, an earlier build): two agents at ~100k of context decode 33.6-34.4 tok/s each instead of 30.8-31.1, 2-3 short requests finish 3-4 % sooner, 1 and 4 requests take the same time; a sweep to 248k ran without an out-of-memory retry. More than 2 rows each at four requests lose (an earlier build: four requests at 4 rows each 26.3 tok/s against 35.35 without verifying), hence `FREETOKEN_SPEC_BS_DEEP=2` beside it. Greedy answers as with `1`; past 8 rows per step answers can change. `xtx-xtx` and `xt-xt` leave it unset (not measured there). |
 | `FREETOKEN_SPEC_BS_DEEP` | `FREETOKEN_SPEC_BS_MAX`; `2` in `xtx-xt`, `xtx-xt-1m`, `xtx-xt-4x262k` (with Qwen4-35B-A3B the running requests' count: its step costs ~8 ms plus ~1 ms a row, see `FREETOKEN_SPEC_STEP_COSTS` in [options-internals.md](options-internals.md)) | More than 2 rows per request only while at most this many requests decode (at most `FREETOKEN_SPEC_BS_MAX`); past it, up to `FREETOKEN_SPEC_BS_MAX` requests, a step verifies 2 rows each and the head drafts one guess (1 row and no drafts if `FREETOKEN_SPEC_VERIFY_MS` has no 2). Each row of a wide step brings its own missing experts, so the second row pays where the third and fourth do not: four requests (NVFP4, `xtx-xt-4x262k`, one row count for every step) 31.3 tok/s each at 1 row, 35.2 at 2, 31.7 at 3, 30.4 at 4. `4` / `2` against `2` / `2` on `xtx-xt-4x262k`: three requests +6-9 % each, four +3-6 % greedy (-0.3 to +2.5 % at T 0.6), one request unchanged; `xtx-xt` and `xtx-xt-1m` gain at three requests too ([benchmarks.md](benchmarks.md#several-requests-and-agents-at-once-xtx-xt)). At the profile's own 1,050,000-token pool (EXL3 3.05 bpw, one run each): three requests 43.1 -> 45.9 tok/s each, four at T 0.6 38.2 -> 39.3; cold reads, decodes at 28k-130k of context and agent turns unchanged, 17 of 17 answers the same. Greedy answers the same on prompts read apart; four sent at once can differ, as between two runs without it (their prompts are read in one batch). At most 8 rows per step; a step of 3-4 requests no longer overlaps with the next one's scheduling, as a verify step must not. Two more CUDA graphs per card: ~280-380 MiB less VRAM free after the capture, the expert slots unchanged. |
-| `FREETOKEN_SPARSE_LOGITS` | `0`; `1` in `xtx-xt`, `xtx-xt-1m`, `xtx-xt-4x262k`, `mistral5-nano-xtx-xt`, `mistral5-nano-xtx-xt-1m`, `mistral5-nano-xtx-xt-4x262k` | ROCm, TP > 1: a decode step's LM head keeps each rank's shard of the logits. A step whose choices need only each row's largest logits (greedy rows, or sampling from a `top_k` of at most 256; under a presence or frequency penalty each rank first penalizes its shard: [`FREETOKEN_SPARSE_PENALTIES`](options-internals.md)) all-gathers every rank's k largest (two Triton kernels a shard) instead of the whole vocabulary's logits, and a kernel merges them into the values, ids and order `torch.topk` of the whole row gives (one row: equal values by ascending index; several rows: its bitonic sort's order) and `torch.argmax`'s pick. Other steps gather the whole rows as before; the engine runs one such gather at start (the first all-gather of a process sets up RCCL's path for it, 0.9 s, which the first request's prefill paid otherwise). Bit-exact: the same greedy and sampled answers (the sampled texts identical to the whole-row path's in every run), except for a logit of exactly -0.0, +0.0 or NaN among a row's k largest (`torch.topk` orders those otherwise than `torch.argmax`, and one merge follows the latter). With `FREETOKEN_SAMPLE_KERNELS` and `FREETOKEN_LMHEAD_SPLIT` on `xtx-xt-4x262k` (and two smaller changes of the same build: the graphs' positions in one flat buffer, no GPU hashing for the disk PLE store), two runs each: EXL3 3.05 bpw one request greedy 94.1 -> 95.1 tok/s (+1.0 %), at T 0.6 95.2 -> 99.8 (+4.8 %), four requests +1.1 % / +2.5 %; NVFP4 (a 300k-token pool) 94.8 -> 96.5 (+1.8 %), at T 0.6 94.0 -> 99.3 (+5.6 %), four requests +2.1 % / +6.4 %. |
+| `FREETOKEN_SPARSE_LOGITS` | `0`; `1` in `xtx-xt`, `xtx-xt-1m`, `xtx-xt-4x262k`, `mistral5-nano-xtx-xt`, `mistral5-nano-xtx-xt-1m`, `mistral5-nano-xtx-xt-4x262k` | ROCm, TP > 1: a decode step's LM head keeps each rank's shard of the logits. A step whose choices need only each row's largest logits (greedy rows, or sampling from a `top_k` of at most 256; under a presence or frequency penalty each rank first penalizes its shard: [`FREETOKEN_SPARSE_PENALTIES`](options-internals.md)) all-gathers every rank's k largest (two Triton kernels a shard) instead of the whole vocabulary's logits, and a kernel merges them into the values, ids and order `torch.topk` of the whole row gives (one row: equal values by ascending index; several rows: its bitonic sort's order) and `torch.argmax`'s pick. Other steps gather the whole rows as before; the engine runs one such gather at start (the first all-gather of a process sets up RCCL's path for it, 0.9 s, which the first request's prefill paid otherwise). Bit-exact: the same greedy and sampled answers (the sampled texts identical to the whole-row path's in every run), except for a logit of exactly -0.0, +0.0 or NaN among a row's k largest (`torch.topk` orders those otherwise than `torch.argmax`, and one merge follows the latter). With `FREETOKEN_SAMPLE_KERNELS` and `FREETOKEN_LMHEAD_SPLIT` on `xtx-xt-4x262k` (and two smaller changes of the same build: the graphs' positions in one flat buffer, no GPU hashing for the disk PLE store), two runs each: EXL3 3.05 bpw one request greedy 94.1 -> 95.1 tok/s (+1.0 %), at T 0.6 95.2 -> 99.8 (+4.8 %), four requests +1.1 % / +2.5 %; NVFP4 (a 300k-token pool) 94.8 -> 96.5 (+1.8 %), at T 0.6 94.0 -> 99.3 (+5.6 %), four requests +2.1 % / +6.4 %. On a verify step the head keeps each rank's shard too (`phase == "verify"` is a decode-row forward) and the spec runner gathers once, contiguous, outside the captured graph; a second gather over already-full logits returned a non-contiguous view whose row stride made `sampling.softmax` write past its output, so the first sampled request corrupted model weights until this was fixed. |
 | `FREETOKEN_DRAFT_VOCAB` | `0`; `latin` in `xtx-xt`, `xtx-xt-1m`, `xtx-xt-4x262k` | The MTP head's decode drafts score part of the vocabulary instead of all of it: `latin` the tokens whose text is Latin script, punctuation or the symbols code and markdown use, and the tokenizer's added tokens (143,589 + 33 of 248,320 for Qwen3.8-Flash-Next, read from `tokenizer.json` at start); `n` the first n ids; a path, a JSON list of ids. Needs the int8 LM head (`FREETOKEN_INT8_DENSE`); the rows split over the ranks as the LM head's do, copied once at start. The verify step keeps the whole LM head, so greedy answers are the same whatever the drafts; Latin script covers 99.998 % of the tokens of the measured English and code answers and 100 % of French ones, and on them the drafts did not change: greedy and sampled answers the same (`xtx-xt-4x262k`, EXL3 29 of 29 and 12 of 12, NVFP4 25 and 12). Two pairs: EXL3 3.05 bpw one request +1.7 % greedy, +1.3 % at T 0.6, French +1.6 %, two requests +0.8 %; NVFP4 +0.8 / +1.2 / +1.0 %; four requests unchanged (one draft a step there); `xtx-xt` (the K/V in VRAM, EXL3, one pair) +1.0 % greedy, +1.5 % at T 0.6, French +1.1 %, the same answers. One card (`xtx`, a 131,072-token context, EXL3, two pairs): 63.55 / 63.42 -> 63.06 / 62.99 greedy, the same at T 0.6 and in French: off there (the step waits on the missing experts, the head is a smaller part of it). The first 98,304 ids instead (most English and code tokens): +2 % greedy but French answers 2-5 % slower, French words having ids above 160,000. The reduced head's int8 rows take VRAM the expert cache would hold: EXL3 at a 300k-token pool 12,924 -> 12,734 slots; the speeds above include it. |
 
 ## Sampling
@@ -1164,6 +1177,7 @@ on by default because it is bit-exact or validated; the labels (**bit-exact**, *
 | `FREETOKEN_HOST_ALLREDUCE_UNCACHED` | `1` | Register the shared pages as uncached fine-grained memory (`0`: default registration). |
 | `FREETOKEN_HOST_ALLREDUCE_AHEAD` | `1` | The kernel loads four of the peer's 16-byte chunks a thread before it sums any (a message of up to 32 KB in one round of PCIe reads instead of one per 8 KB), each in one 16-byte load when the pages are registered uncached (two 8-byte atomic loads otherwise). The same sums, bit-identical to RCCL (`rdna3/tests/host_allreduce_check.py`). Per call in a CUDA graph, both cards: 15 KB (three decode rows) 8.4 -> 7.6-7.9 µs, 20 KB 10.0 -> 8.5, 40 KB 14.1 -> 12.0, 80 KB 23.8 -> 19.5; one row unchanged (~8 µs). In serving (`xtx-xt-4x262k`, EXL3 3.05 bpw, two runs each): +0.2 % greedy, +0.5 % at T 0.6, +0.45 % at four requests, the same answers. `0`: one chunk at a time. |
 | `FREETOKEN_HOST_ALLREDUCE_TIMEOUT_S` | `300` | How long a rank waits for its peer before trapping (a desynchronized pair must not hang forever); `0` = wait forever. |
+| `FREETOKEN_DMA_ALLREDUCE_SLOT_MB` / `_PIECE_KB` | `80` / `8192` | With `FREETOKEN_DMA_ALLREDUCE`: the largest message that takes the copy engines (a 16k-token chunk of hidden 2560 in bf16), and the size of the pieces it goes in; the ring in VRAM holds four pieces. |
 | `FREETOKEN_TP_SYNC_TOKENS` | `1` | `1` broadcasts rank 0's sampled tokens to the other ranks after each sampled step (through the host all-gather's slots with `FREETOKEN_HOST_ALLREDUCE`, else RCCL). `0` = off; `check` also compares the ranks' draws and logs each disagreement (one sync per step). |
 | `FREETOKEN_FUSE_MOE_ALLREDUCE` | `1` | qwen4_exp at TP>1: one all-reduce per MoE block (routed + shared experts) instead of two. +2.7 % decode, -4.5 % prefill time. Reorders sums, *agent-validated*. |
 | `FREETOKEN_PREFILL_AR_OVERLAP` | `1` | qwen4_exp at two ranks, with `FREETOKEN_FUSE_MOE_ALLREDUCE` and the fused MoE epilogue (offloaded NVFP4 or EXL3 experts decoded on the GPU: not with `--hybrid`): a prefill chunk whose routed experts run in token blocks (`FREETOKEN_NVFP4_PREFILL_BLOCK`, `FREETOKEN_EXL3_PREFILL_BLOCK`) starts each block's all-reduce while the next block computes, instead of one all-reduce after the last block. Each element is the same epilogue, then the same sum of the two ranks' values: **bit-exact** (`tests/moe/test_prefill_block_hook.py`). Cold reads on `xtx-xt-4x262k` 4-6 % shorter (NVFP4 164k tokens 70.1 -> 67.0 s, EXL3 3.05 bpw 66.6 -> 62.8 s). The engine synchronizes the device once before the next decode step: without it the decode graphs ran a third slower at four requests. `0`: one all-reduce after the experts. |
@@ -1217,11 +1231,11 @@ on by default because it is bit-exact or validated; the labels (**bit-exact**, *
 | `FREETOKEN_EXL3_PREFILL_TAIL_TILES` | `1` | EXL3 checkpoints, a prefill block of 3072 tokens or more: the gate-up GEMM runs each expert's full 64-row tiles in one launch and its remaining rows in 32-row tiles in a second one (the down GEMM keeps its 32-row tiles: no gain there). The same K order: **bit-exact** (`tests/moe/test_prefill_tail_tiles.py`). Cold reads of 113-210k tokens 1.4-1.6 % shorter on `xtx-xt-4x262k`. `0`: one launch of 32-row tiles. |
 | `FREETOKEN_ROUTER_KEYS` | `1` on ROCm | The MoE router's top-k (a softmax over the experts, one wave a row) picks each expert with one reduction of 64-bit keys (the value's ordered bits, then the inverted expert id: the largest value, the lowest id among equal ones) instead of three (the largest value, the lowest id holding it, the winner's weight by a masked sum), and computes the winner's weight with the softmax's own operations on that value. The same experts, order and weight bits (`tests/kernels/test_router_keys.py`: bf16 and fp32 rows full of equal values, signed zeros, infinities, NaN, fewer finite values than picks). In serving the kernel takes 5-7 µs a call against 10-15 with `0` (traced; ~50 calls a step with the MTP head). `xtx-xt-4x262k`, EXL3 3.05 bpw, two runs each (an earlier build of this path, without the check for rows of fewer finite values than picks): one request greedy 94.5 -> 95.6 tok/s (+1.2 %), four requests +1.0 %; at T 0.6 101.4 -> 102.7 (+1.3 %, one run each); the same greedy and sampled answers as with `0`. `0`: the three reductions. |
 | `FREETOKEN_HYBRID_MIN_REQS` | `1` | With `--moe-strategy hybrid`: decode steps of fewer requests fetch every miss (the offload path). CUDA graphs are captured per batch size, so each size takes one path. `rdna3/serve.sh --hybrid` does not set it. |
-| `FREETOKEN_HYBRID_FLAG_IN_KERNEL` | `1` | With `--moe-strategy hybrid`: one kernel writes the CPU's inputs into its pinned IO rows and rings the coordinator, another waits for the CPU's partial and adds it back, over two pinned flag words (`0`: upstream's copies around the doorbell's stream memops, ~3.2 us a node). Bit-identical. With the other hybrid kernels, one request on NVFP4 `xtx-xt` 74.3 -> 78.3 tok/s, measured with an earlier handshake that these replaced, not again since ([cpu-experts.md](cpu-experts.md)). Replaces `FREETOKEN_HYBRID_SPLIT_KERNEL`. |
+| `FREETOKEN_HYBRID_FLAG_IN_KERNEL` | `1` | With `--moe-strategy hybrid`: one kernel writes the CPU's inputs into its pinned IO rows and rings the coordinator, another waits for the CPU's partial and adds it back, over two pinned flag words (`0`: upstream's copies around the doorbell's stream memops, ~3.2 us a node). Bit-identical ([cpu-experts.md](cpu-experts.md)). |
 | `FREETOKEN_CPU_MOE_GROUP` | `1` | CPU expert executor, every format but EXL3 (which decodes a shared expert once by itself): upstream's grouping, one task per (expert, row block) for the routes of rows that share an expert, so its rows are read from RAM once, and several rows per task in the second pass (`0`: one task per route and per row). Bit-identical. |
 | `FREETOKEN_HYBRID_SKIP_CPU_ROUTES` | `1` | With `--moe-strategy hybrid`, NVFP4 and EXL3: the GPU decode kernels write zeros for the routes the CPU computes (slot -1) instead of computing them on slot 0 at weight 0. Bit-identical; +1-3 % decode ([cpu-experts.md](cpu-experts.md)). |
 | `FREETOKEN_CPU_MOE_EXL3_COLS` | `1` | EXL3 on the CPU: adjacent tile columns per task, the first prefetching their contiguous row segments. 7-8 % less CPU time on 31 threads alone, within the noise in serving. |
-| `FREETOKEN_PREFILL_CACHED_MAX` | for Qwen3.8-Flash-Next `2400` with NVFP4 experts, `1280` with EXL3 ones; `0` otherwise (Mistral 5 Nano profiles set `8192`, [options.md](options.md#mistral-5-nano-specifics)) | A prefill chunk of at most this many tokens (an agent's tool result) reads its routed experts through the slot cache: only the ones it lacks cross PCIe, those the next layer is predicted to need copied while this one computes (`FREETOKEN_PREFILL_PREDICT`), instead of streaming every expert the cache lacks through the full-layer buffers; `0` = off. Decided once per forward, so every layer takes the same path; off when a layer is a CPU or unpinned one, or when the expert cache is several slot pools or holds fewer slots than two layers of experts. The same bits; the experts it brings in are the next to be evicted, so the decode after the turn keeps its cache. EXL3 3.05 `xtx-xt-4x262k`, 25k of context, measured with a top-14 prediction (`FREETOKEN_PREFILL_PREDICT_EXTRA=4`; the default top-10 is faster still: see `FREETOKEN_PREFILL_PREDICT`): 132-339-token turns 0.76-0.79 -> 0.50-0.56 s to their first token, ~1k-token turns 0.84-0.88 -> 0.76-0.82 s, unchanged above the threshold ([journey.md](journey.md#27-agent-turns-short-prefills-through-the-expert-cache-2026-10-14)). `2400` on the same profile (EXL3 3.05, cold reads of one request, three pairs, the same answers): 1.4-1.5k tokens 14-22 % shorter, 1.6-2k 3-13 % (depending on the text), 2.2-2.4k 0.4-2 %, from 2.8k unchanged; in a 56k-token conversation whose tool outputs (1.5-2.5k tokens) are answered with up to 128 tokens, the turns' prefills 4.3 % longer in all (the first after the long read 0.86 -> 1.21 s, the others -2 to +0.5 %), each answer's decode 0-5 % faster; NVFP4 (one pair) cold reads of 1.4-2.4k tokens 16-30 % shorter, the answered conversation's turns 12 % shorter in all (13-19 % each below the threshold, the first after the long read included), the decode -0.5 to +4 %; three conversations at once read their turns together above the threshold, unchanged; NVFP4 `4096` against `2400`: 2.4-3.3k-token reads 3-12 % shorter, 3.4-3.8k the same, one 4.2k read 16 % longer; EXL3 `3200` against `2400`: 2.8-3.2k 2 % shorter ([journey.md](journey.md#42-a-drafter-from-another-engine-copy-drafts-and-what-a-verify-row-costs-2026-10-27-and-28)). Under `--hybrid` the answers then move, as any change of the cache's contents moves them there ([cpu-experts.md](cpu-experts.md)). Mistral 5 Nano's MXFP4 kernel also implements the slot-map grouped GEMM (`supports_prefill_slot_map`, bit-exact against the full-layer path in `tests/kernels/test_mistral_prefill_slots.py`); its profile leaves the setting unset. |
+| `FREETOKEN_PREFILL_CACHED_MAX` | for Qwen3.8-Flash-Next `2400` with NVFP4 experts, `1280` with EXL3 ones; `0` otherwise (Mistral 5 Nano profiles set `2048`, [options.md](options.md#mistral-5-nano-specifics)) | A prefill chunk of at most this many tokens (an agent's tool result) reads its routed experts through the slot cache: only the ones it lacks cross PCIe, those the next layer is predicted to need copied while this one computes (`FREETOKEN_PREFILL_PREDICT`), instead of streaming every expert the cache lacks through the full-layer buffers; `0` = off. Decided once per forward, so every layer takes the same path; off when a layer is a CPU or unpinned one, or when the expert cache is several slot pools or holds fewer slots than two layers of experts. The same bits; the experts it brings in are the next to be evicted, so the decode after the turn keeps its cache. EXL3 3.05 `xtx-xt-4x262k`, 25k of context, measured with a top-14 prediction (`FREETOKEN_PREFILL_PREDICT_EXTRA=4`; the default top-10 is faster still: see `FREETOKEN_PREFILL_PREDICT`): 132-339-token turns 0.76-0.79 -> 0.50-0.56 s to their first token, ~1k-token turns 0.84-0.88 -> 0.76-0.82 s, unchanged above the threshold ([journey.md](journey.md#27-agent-turns-short-prefills-through-the-expert-cache-2026-10-14)). `2400` on the same profile (EXL3 3.05, cold reads of one request, three pairs, the same answers): 1.4-1.5k tokens 14-22 % shorter, 1.6-2k 3-13 % (depending on the text), 2.2-2.4k 0.4-2 %, from 2.8k unchanged; in a 56k-token conversation whose tool outputs (1.5-2.5k tokens) are answered with up to 128 tokens, the turns' prefills 4.3 % longer in all (the first after the long read 0.86 -> 1.21 s, the others -2 to +0.5 %), each answer's decode 0-5 % faster; NVFP4 (one pair) cold reads of 1.4-2.4k tokens 16-30 % shorter, the answered conversation's turns 12 % shorter in all (13-19 % each below the threshold, the first after the long read included), the decode -0.5 to +4 %; three conversations at once read their turns together above the threshold, unchanged; NVFP4 `4096` against `2400`: 2.4-3.3k-token reads 3-12 % shorter, 3.4-3.8k the same, one 4.2k read 16 % longer; EXL3 `3200` against `2400`: 2.8-3.2k 2 % shorter ([journey.md](journey.md#42-a-drafter-from-another-engine-copy-drafts-and-what-a-verify-row-costs-2026-10-27-and-28)). Under `--hybrid` the answers then move, as any change of the cache's contents moves them there ([cpu-experts.md](cpu-experts.md)). Mistral 5 Nano's MXFP4 kernel also implements the slot-map grouped GEMM (`supports_prefill_slot_map`, bit-exact against the full-layer path in `tests/kernels/test_mistral_prefill_slots.py`). |
 
 ## VRAM a prompt may take
 
@@ -1703,7 +1717,8 @@ How to reproduce or check a change: [testing.md](testing.md).
 
 # How it works
 
-What this build changes in FreeToken, and why, for Qwen3.8-Flash-Next on RDNA3. Upstream's own design (expert
+What this build changes in FreeToken, and why, for Qwen3.8-Flash-Next on RDNA3; what is Mistral 5 Nano's own is on
+[its page](mistral5-nano.md#the-model-in-this-build). Upstream's own design (expert
 offload, radix cache, FTW weights, APIs) is described in [FREETOKEN_UPSTREAM_README.md](../FREETOKEN_UPSTREAM_README.md).
 
 ## The whole picture
@@ -1863,7 +1878,7 @@ routes to only part of the experts, so it does not stream whole layers:
   pass, and the expert tiles are sized for a few rows an expert.
 
 On `xtx-xt-4x262k`, a ~520-token agent turn at 45k of context takes ~0.49 s to its first token with EXL3 3.05 bpw and
-0.71-0.73 s with NVFP4 (three 262k contexts); a 142-360-token turn at 224k took 0.46-0.59 s with EXL3 on an earlier build.
+0.71-0.73 s with NVFP4 (three 262k contexts).
 How each step was measured: [journey.md](journey.md#27-agent-turns-short-prefills-through-the-expert-cache-2026-10-14),
 [section 31](journey.md#31-short-agent-turns-2026-10-17-and-18) and
 [section 33](journey.md#33-short-turns-the-host-waiting-at-every-layer-2026-10-18-and-19).
@@ -5782,13 +5797,161 @@ template and parsers are in the tree).
   6.275/6.228 s vs 6.305/7.217 s, smoke 12/12 both arms; not bit-exact (real-weight continuation NLL 1.04994 ->
   1.03758, logits rms_rel 0.0356, top-1 identical), so it stays off by default and outside the profiles;
   `FREETOKEN_SDSA_KV_HOST=1` rejects it.
-- **MTP groundwork:** the checkpoint's MTP head loads on CPU (33 dense tensors, 512 MXFP4 experts) and its TP=1 GPU
-  forward matches the CPU reference (`rms_rel` 0.0047); `gdp_verify`/`gdp_state_replay` added for verify rows and
-  replay commit (bit-exact to sequential `gdp_recurrent` in the Triton interpreter and on both cards). Serving MTP
-  on the two-card profiles is blocked by the engine's rejection of speculative decoding at TP > 1 (the internal
-  `FREETOKEN_MTP` path is built for Qwen3.8's head only).
+- **MTP served on two cards (2026-12-18):** the checkpoint's MTP head loads on CPU (33 dense tensors, 512 MXFP4
+  experts) and its TP=1 GPU forward matches the CPU reference (`rms_rel` 0.0047); `gdp_verify`/`gdp_state_replay` are
+  bit-exact to sequential `gdp_recurrent` in the Triton interpreter and on both cards. Cross-rank draft agreement
+  (`MTPProposer.supports_tp`, rank-0 broadcast of drafts and verify rows) and `sdsa_sparse`'s verify graph let
+  `SpecRunner` verify on TP=2. The first served attempt exposed a sampling corruption: with `FREETOKEN_SPARSE_LOGITS=1`
+  a verify batch (phase `verify`) made `ParallelLMHead.forward` gather the logits inside the model (`is_decode` is
+  false for `verify`), and `SpecRunner.verify_step` gathered that already-full slice again; `gather_full`'s
+  `[:, :vocab]` slice of the doubled tensor is a non-contiguous view whose row stride is twice its width, so
+  `sampling.softmax` wrote its output rows past `probs` and into model weights (rank 0's layer-24 `o_proj.weight`
+  turned NaN on the first non-greedy request; every later answer was `<unk>`; greedy requests were unaffected because
+  `torch.argmax` honors strides). `ParallelLMHead.forward` now treats `phase == "verify"` like a decode row
+  (`local=self.decode_local and decode_rows`; `tests/layers/test_lm_head_dump.py` covers verify), so the verify graph
+  keeps local logits and the runner gathers once, contiguous, outside the graph. Served on `mistral5-nano-xtx-xt`
+  (rebuilt dev image): smoke 12/12 including temperature 0.6 and `/v1/messages`, a 22,336-token prefix-cache hit at
+  2.55 s TTFT with the planted code `7741-ALPHA` and a cached follow-up 2.54 s, a 22k-token cold read 15.5 s
+  (1,439 tok/s), `quick_bench` 512-token decode 23.8 tok/s (18.0 off), cold 8.3k read 6.05 vs 5.76 s, agent turn 0.97
+  vs 0.88 s; three fixed 128-token greedy prompts 26.57 tok/s (27.08/25.10/27.54) against 17.97 (17.81/18.00/18.11)
+  off on the same image (+48 %); `--speculative-num-steps 1` gave 24.93. Greedy answers differ on the fixed prompts
+  (first differing token after 12-65 tokens on five of six, and one 16-token budget missed `DONE` because of the
+  divergence; the one-step arm diverges at the same places): batched verify rows change bf16 `F.linear` sums with the
+  row count, as section 63 records. Off by default and not in the profiles until the maintainers' benchmark accepts
+  it. RAM locked 51.6 GiB after `/health` (50.5 without the head), VRAM min free XTX 1.48 / XT 0.70 GiB during a
+  4-session soak (2.32 / 1.46 without); four concurrent sessions' 4x4 soak took 95.7 s against 48.8 s (16/16, 0
+  errors both), because the verify step runs four rows per request for every request of the batch.
+  **Concurrency fallback (run 28, 2026-12-18):** the scheduler asks the proposer per decode batch
+  (`Mistral5MTPDraft.verify_concurrency_cap`, `Proposer.use_verify`, `SpecRunner.use_verify`): verify only while
+  at most `FREETOKEN_SPEC_BS_MAX` requests decode (default 1), a plain one-row decode step otherwise (the engine
+  captures a second graph family on its own buffers; the SDSA capture scratch holds both row counts, and the draft
+  graphs keep the verify family's pool). Rebuilt image `9a2f18c54411`: fixed 4-request 64-token workload
+  4.46 s off vs 4.64 s on (outputs identical), 4x4 soak **51.5 -> 59.0 s** (16/16, 0 errors; was 95.7), single-request
+  fixed 128-token greedy 18.15 -> 26.27 tok/s (+45 %), RAM locked 51.5 -> 51.8 GiB, VRAM min free during soak XTX
+  3.28 -> 1.84 / XT 2.39 -> 0.90 GiB; the residual gap is the loaded head's VRAM (expert cache 5,533 -> 5,211 slots)
+  and draft prefill of prompt chunks; CPU tests `test_mtp_proposer_verify_concurrency_cap` plus engine/scheduler/spec
+  suites pass (409 + 63).
 
-## 63. Still open
+## 63. Mistral 5 Nano: a decode step made of launches (2026-12-26)
+
+Other engines published several times our decode speed on this model (chonk.cpp, Strata, strata-nano, NInferno: see
+[credits.md](credits.md)). No per-kernel census had been made since decode
+moved into CUDA graphs. Replaying each part of a step alone gave ~5,800 launches and ~40 ms a token, most of them
+one-line torch ops of 2.8 us or more, and linears that widened their BF16 weight to fp32 at every call.
+
+- **Fused kernels** (`FREETOKEN_MISTRAL_FUSED`): the same parts, 40.0 -> 7.1 ms on the XT and 39.2 -> 9.0 ms on the
+  XTX. Served: 18.7 -> 54 tok/s.
+- **What was left**, measured by running one part twice in the served step (the added time is its cost): SDSA 4.0 ms for
+  8 blocks, experts 1.7 ms, all-reduces 1.0 ms. The SDSA decode still ran as separate torch ops; one kernel for the
+  K/V store, the indexer key and the query quantization, and merged projections: 54 -> 67 tok/s.
+- **MTP** then gained nothing (a 3-row verify 19.8 ms, the chained draft step 3.4 ms, eager). A fused GDP verify kernel
+  and a CUDA graph for the SDSA draft chain: 66 -> 78 tok/s at 2 steps; 3 steps are slower on most prompts.
+- **A smaller quant** (3-bit GGUFs that would fit both cards) was considered for the expert misses and not tried: a
+  miss-free step would be only ~0.5-2.5 ms shorter.
+
+The night after went on with the decode, then with the prompts (decode at temperature 0 with the MTP head, cold reads of
+repository text):
+
+- **Decode, 78 -> 144 tok/s**: dense layers in int8, the missing experts on the copy engines driven by a host thread, the
+  indexer's scores in HIP (610 -> 45 us a layer at 186k keys), and the VRAM this freed given to the expert cache.
+- **A crash** found on the way: the sparse attention kernel's 32-512-row profile spilled registers and returned NaN in a
+  few rows about once in 1,000 calls under load; the server then died of an illegal memory access. A profile meant to use
+  no scratch memory (`FREETOKEN_QSA_NO_SPILL`) ended that; over fp8 K/V it still spilled (section 65).
+- **Prompts, 1,460 -> 7,800-8,350 tok/s.** A chunk's time was spread over some twenty pieces, so no single change made it.
+  The largest: the selection of the 2,048 keys in HIP and split between the cards, the exchanges between the cards sent
+  under the experts' projections, the experts and the GDP recurrence in HIP, fp8 K/V with its own attention kernel, the
+  GDP heads swapped instead of their sums, chunks of 12,288 tokens.
+- **The K/V in RAM** (the 1M and 4 x 262k profiles) crossed PCIe in BF16. In fp8 (codes in RAM, scales in VRAM) half of it
+  does: 901,038 tokens in 197 s against 226, and four conversations of 15,600 tokens at 54.5 tok/s each against 47.9.
+- **PCIe was the limit of an 8,192-token chunk**: about 570 MiB of missing experts a layer on the slower card's 26 GB/s.
+  What did not help: experts in smaller batches, a pause of their copies during the exchanges, longer runs ahead. At
+  12,288 tokens the computation is, with both cards at their power limit.
+- **The first request took 7.3 s**: the API process loaded its tokenizer when it came. It now does while the engine loads:
+  2.0 s.
+- **Four conversations** miss ~2.5 experts a layer and step where one misses 0.15. Without any copy a step would take 12.8
+  ms instead of 16.0. The experts in one launch, each waiting for its own weights only (`FREETOKEN_MISTRAL_EXPERT_STEP`),
+  gave 3 to 7 %. More VRAM slots would give more: the misses come from the cache's size.
+- **A slow mode, and its cause.** Without the MTP head, some starts (4 of 24, later 2 of 3) decode at half speed until
+  the restart: 61 tok/s instead of 110. Timestamps in the captured graphs first showed the same GPU work a step and more
+  time between two; on later slow starts the graph itself took 15.3 ms instead of 8.7. More or fewer hardware queues,
+  synchronizing every stream or another process's queues changed nothing, but attaching and detaching a debugger, which
+  suspends and maps the queues again, cured a slow server. The scheduler has a GPU stream of its own, which waits on the
+  engine's while the decode graph runs, and a hardware queue that waits slows the one that works. Switched live on a slow
+  server, the scheduler on the engine's stream decodes at 111 tok/s and back on its own at 61. It now stays on the
+  engine's (`FREETOKEN_SCHED_ONE_STREAM`): 0 slow start of 13. With the MTP head the scheduler already worked there, and
+  0 start of 21 was slow. Why only some starts: not found; how the driver places the queues is a guess.
+- **Experts written over**, found while reading the code again: the cache holds 28 layers of experts and the draft head's.
+  After each long chunk the last layer prefetched the head's as if they were a 29th layer, and nothing waited for that
+  copy. Late, it could land on experts a decode step had just loaded. Comparing every resident expert with its copy in
+  RAM found 2 to 4 wrong ones after 4 of 12 prompts on a 7900 XTX alone, and none on two cards. The prefetch now stops at
+  the 28th layer: none in 30 checks (12 on two cards, 12 on the XTX, 6 on the XT).
+- **One card**: the same kernels serve the model on one RX 7900 XTX or XT. The draft head keeps its 512 experts in VRAM,
+  about 10 % of the cache, and still pays: 82 tok/s against 75 on the XTX, 69 against 66 on the XT.
+- **Agent turns**: a chunk of up to 2,048 tokens (1,024 before) reads its experts through the expert cache, where only the
+  missing ones are copied, instead of streaming every layer's: a turn of ~1k tokens 1.66 -> 1.16 s on one card, 0.76 ->
+  0.32 s on two.
+- **The depth sweep was wrong for this model**: it timed the answer only, and this model always thinks first. Thoughts are
+  timed now, and no longer sent back as answers. No figure here comes from the sweep before that.
+- **Where it ended**, once sections 64 and 65 were fixed (one request, contexts of 9k tokens up to 260k on two cards, 124k
+  on one): 138-150 tok/s and prompts at 5,870-8,220 on two cards, 86-92 and 3,640-4,160 on the XTX, 73-81 and
+  3,380-3,830 on the XT.
+- **What the RDNA3 cards taught.** A kernel copies to host memory at 14-18 GB/s, a copy engine at 26. HIP picks the engine
+  of a stream each time it goes from idle to busy. A copy submitted late from another thread can deadlock behind copies
+  that wait for it. Any other running dispatch, a sleeping wave included, made the GDP recurrence 2.7x slower. Two dot
+  products are issued together only when neither waits for the sums of the four instructions before: 2 sums in flight
+  give 15 T op/s on the XTX, 8 give 53. The compiler forms such pairs in fp16 and never in bf16.
+
+## 64. The rare GPU page fault: memory used before the card can see it (2026-12-27)
+
+A Mistral 5 Nano server alone on the RX 7900 XTX stopped answering at its first long prompt. The kernel's log had a
+`[gfxhub] page fault`, a write refused for lack of permission, the kind seen since October about once in 70 starts and
+listed below as unexplained. This time the process had hung instead of dying, so it could be questioned:
+
+- The address was the first byte of the first segment PyTorch had ever mapped for the prompts' copy stream, 14,848 bytes
+  of it in use. The mapping was there when looked at later.
+- **Reproduced alone in seconds, on both cards**: blocks taken on idle streams with expandable segments and written at
+  once, while another stream copies from host memory. The same fault status. Without the copies, 25,000 such blocks a card
+  gave none; with PyTorch's plain segments (`expandable_segments:False`) and the copies, 1,184 blocks gave none.
+- **Cause, as far as this shows**: the mapping call of an expandable segment returns before the driver has written the
+  pages in the GPU's tables. The driver does that on a copy engine, so behind the copies already there. A stream with
+  work queued hides the delay, an idle one starts its kernel at once and faults. Two milliseconds of wait were not enough.
+- **Fix for the side streams**: each takes its first 2 MiB while the card is idle, at the end of the start and after each
+  release of cached VRAM (`utils.side_stream`, `utils.prime_streams`). The reproduction with it: no fault in 24 programs
+  of 96 first writes; without it, a fault each time.
+- **The main stream grows too**, during the first prompts: blocks of 1 MiB taken one by one on it faulted in 5 of 12 runs,
+  blocks of 24 MiB in 1 of 6. Mapping one large block ahead did not help the small ones, which the allocator keeps in
+  segments of their own (4 faults in 6 runs). So the start now maps both: the scratch of the largest prompt chunk, and
+  64 MiB for the small blocks (`utils.map_ahead`). No fault in 18 runs.
+- **What it does not cover**: a stream that outgrows what was mapped, or a release of the cache while requests run (the
+  VRAM guard's, when another program takes VRAM), which maps the main stream's memory again beside the copies.
+- A plain allocation right after the mapping makes the driver wait most of the time, not always: not used.
+  `tests/kernels/test_prime_streams.py` keeps the two cases.
+- The writes reported lost right after a release on two RX 7900 XTX (kernel 7.2) may have the same cause. Not checked.
+
+## 65. A server that stops in the middle of a step: kernels short of registers (2026-12-27)
+
+With the page fault gone, the same bench on the RX 7900 XTX alone stopped twice in one start, each time in a decode step
+after a prompt: no answer, no error, the card idle. The first time it went on by itself twelve minutes later, when the
+driver took the queues off the card and put them back.
+
+- The kernel's log had no page fault, only a burst of `sq_intr: error` of type 1, an illegal instruction, with `priv 1`:
+  raised in the driver's trap handler, not in one of our kernels.
+- **The stuck launch**, read from the queue in the hung process's memory: the sparse attention of a decode step (3 rows,
+  64 splits), compiled with 260 bytes of scratch memory a lane. Section 63's crash came from the same kernel in another
+  shape, also spilling.
+- **Our own profile was at fault**: `FREETOKEN_QSA_NO_SPILL` was checked with BF16 K/V. Over `fp8_ds_mla` K/V, which the
+  profiles use, the scales take registers too: 260 bytes a lane up to 512 rows, on one card and on two, and 68 in the
+  merge of the splits. Prompt chunks on one card spilled as well (160 bytes).
+- **Fix**: tiles of 8 tokens over fp8 K/V, four warps in the merge. A decode step's attention costs the same.
+  `tests/kernels/test_qsa_no_spill.py` reads the compiled kernels and fails on any scratch.
+- **One card's prompts, by the way**: the HIP attention of two cards took at most 9 heads and left the 16 of a
+  single card to the spilling kernel. In two launches of 8 heads, a layer of 8,192 rows takes 10.4 ms instead of 20.9 on
+  the XT. Served on the XTX, prompts are read 0 to 4 % faster: there the attention is a small part of a chunk.
+- **Not found**: why a kernel with scratch memory fails there. The illegal instruction points at the trap handler
+  meeting a wave it cannot handle; the kernel driver's code was not looked into. The Qwen profiles keep their kernels,
+  some of which spill, and have not shown it.
+
+## 66. Still open
 
 - Qwen4-35B-A3B: two numerically different runs route 30-40 % of a layer's positions to another set of experts
   (section 56: a flat router, bf16 logits tied between the eighth and the ninth expert), which is where the floor of
@@ -5808,7 +5971,7 @@ template and parsers are in the tree).
   `F.linear` changes its sums with the row count for some shapes ((3072, 256), (6656, 2560)): serving does not use it
   for them (int8 or table GEMVs), but `test_qsa_spec_rows`' toy projections did, which made it fail on 3-4 rows;
   computed a row at a time they pass (the test now does so).
-- A rare GPU page fault (`[gfxhub] page fault`, permission fault, `sq_intr` errors): those while serving came with a
+- A rare GPU page fault (cause and fix in section 64, with what the fix leaves out; the record before that). `[gfxhub] page fault`, permission fault, `sq_intr` errors: those while serving came with a
   card within tens of MiB of full (section 21; the torch allocator is now capped 512 MiB short of that). One at start on
   2026-10-07, ~3 s after the CUDA graphs were captured, with 3.9 GiB free on the XTX (EXL3 3.05 bpw; 1 start in ~32 that
   night, the 16 starts of a series after it were clean); one more at the first request of a start on 2026-10-19 (on the
@@ -5988,8 +6151,8 @@ GiB as Linux reports it, a desktop on):
 
 **what the server locks + ~3 GiB it grows by in use + ~30 GiB for everything else <= your RAM (`free -g`)**
 
-- With ~31 GiB left beside it after the start (NVFP4, three conversations of 262k in RAM: 94.4 GiB locked on an earlier build, 97 now), it served
-  751 requests with 16 GB still free; hours later it held ~97 GiB.
+- With ~31 GiB left beside it after the start (NVFP4, three conversations of 262k in RAM), it served 751 requests with
+  16 GB still free.
 - With ~29 GiB left and 13-15 GiB of other programs beside the desktop, the host ran out of memory
   ([journey.md](journey.md#30-a-rank-killed-by-the-hosts-oom-killer-2026-10-17)); with ~25 GiB left (four
   conversations, 100.3 GiB locked) and benchmark tools running beside it, too.
@@ -6006,8 +6169,9 @@ What the server locks after its start ([how these figures are taken](#how-the-ra
 | one card (`xtx`, `xt`) | 74 GiB | 53 GiB |
 
 Qwen4-35B-A3B NVFP4 locks 32 GiB on `xtx-xt`, 26 GiB on one card and 47 GiB on `xtx-xt-4x262k` with four
-conversations ([every layout](qwen4-35b.md#contexts-and-conversations-at-once)); the rest of this section is
-Qwen3.8-Flash-Next's ([its layouts](qwen3.8-flash-next.md#contexts-and-conversations-at-once)). What each option
+conversations ([every layout](qwen4-35b.md#contexts-and-conversations-at-once)). Mistral 5 Nano locks 54 GiB on two
+cards, 52 GiB on one and 63 GiB with four conversations of 262k ([its profiles](mistral5-nano.md#running-it)). The rest
+of this section is Qwen3.8-Flash-Next's ([its layouts](qwen3.8-flash-next.md#contexts-and-conversations-at-once)). What each option
 adds or frees: [options.md](options.md#at-a-glance-what-each-choice-costs-in-ram-and-vram).
 
 1.2 GiB of each is the input embedding kept in RAM rather than VRAM (`FREETOKEN_EMBED_HOST`) and a RAM cache of the PLE
@@ -6138,12 +6302,14 @@ only (more ranks would use RCCL). Nothing beyond two GPUs has been run.
 
 The profiles are tuned for Qwen3.8-Flash-Next NVFP4 (the tuned kernel tiles, the chunk sizes and the memory ratios are
 this model's). Qwen4-35B-A3B NVFP4, the 35B model of the same family, runs on the same profiles: 173-180 tok/s and four
-262k conversations in ~47 GiB of RAM on `xtx-xt-4x262k` ([qwen4-35b.md](qwen4-35b.md)). ERNIE 5.5 Flash Preview, a
-280B model of another family, runs from its Q3_K_M GGUF on the two cards through a server and profiles of its own
-([ernie55.md](ernie55.md)). Other models FreeToken supports ([models.md](../models.md)) should load with upstream's behavior plus
+262k conversations in ~47 GiB of RAM on `xtx-xt-4x262k` ([qwen4-35b.md](qwen4-35b.md)). Mistral 5 Nano (95B, text only)
+runs on one card or two with its own profiles ([mistral5-nano.md](mistral5-nano.md)). ERNIE 5.5 Flash Preview has a server
+of its own ([ernie55.md](ernie55.md)). Other models FreeToken supports ([models.md](../models.md)) should load with upstream's behavior plus
 the ROCm fixes (untested here); the tuning options may or may not apply to them.
 
 ## Images (vision)?
+
+The two Qwen models only: this build serves the text of Mistral 5 Nano, and `rdna3/serve.sh` refuses `--vision` with it.
 
 Off by default: `rdna3/serve.sh` passes `--text-model-only` unless it is started with `--vision`. Measured on
 `xtx-xt`, `xtx` and `xt`, up to each profile's full context ([benchmarks.md](benchmarks.md#images---vision-xtx-xt)).
@@ -7275,19 +7441,27 @@ above). Measurements: [mistral5-nano.md](mistral5-nano.md).
 |---|---:|---|
 | `python/freetoken/models/mistral5_nano/args.py`, `config.py`, `weight.py`, `model.py`, `ops.py`, `quant.py`, `__init__.py` | new (447), new (111), new (508), new (284), new (519), new (59), new (29) | `MistralLarge5ForCausalLM` for the consolidated `params.json` checkpoint: the 72-char pattern map (40 blocks: 32 GDP, 8 SDSA, 28 MoE, 4 dense FFN, 8 without FFN), `ModelConfig` wiring (explicit MoE layer ids + online MTP bank slot 28, GDP/SDSA groups, wide residual), sharded dense reader and MXFP4 expert pieces, the 40-block forward, and the BF16/fp32 torch-first block ops |
 | `python/freetoken/models/mistral5_nano/reference.py`, `reference_model.py` | new (1169), new (412) | the CPU reference oracle (precision helpers, wide residual, GDP 3-Householder recurrence, SDSA indexer/top-k/sparse attention, MXFP4 experts, shortcut MoE, 40-block model and MTP skeleton) and the tiny fixture goldens |
-| `python/freetoken/models/mistral5_nano/gdp.py`, `attention.py`, `mtp.py` | new (216), new (142), new (196) | `Mistral5GDP` (checkpoint projections/conv/decay/gated norm, TP head slices, verify conv/recurrence branch), `Mistral5SDSA` (SDSA MQA + indexer op), and the MTP draft (`Mistral5MTPDraft`, `draft_config`, `mtp_expert_method`, resident MTP expert banks; CPU loading and mapping, GPU TP=1 forward check passes on the XTX; serving on TP>1 blocked by the proposer policy) |
+| `python/freetoken/models/mistral5_nano/gdp.py`, `attention.py`, `mtp.py` | new (216), new (142), new (200) | `Mistral5GDP` (checkpoint projections/conv/decay/gated norm, TP head slices, verify conv/recurrence branch), `Mistral5SDSA` (SDSA MQA + indexer op), and the MTP draft (`Mistral5MTPDraft`, `draft_config`, `mtp_expert_method`, resident MTP expert banks, `verify_concurrency_cap`; CPU loading and mapping, GPU forward check passes on the XTX) |
 | `python/freetoken/kernel/triton/gdp.py`, `mistral_mxfp4.py`, `sdsa.py`, `sdsa_indexer.py` | new (586), new (112), new (200), new (280) | gfx1100 Triton kernels: exact recurrent GDP decode/prefill (with 64-token snapshot store) and verify stash/replay commit, MXFP4 expert activation rounding/clamped-relu2, SDSA indexer quantization/scoring/top-k helpers and sparse attention wiring, and the paged 132-byte indexer score kernels (decode graph and prefill row kernel) |
 | `python/freetoken/moe/fused_mistral_fp4.py`, `moe/fused_ds_fp4.py`, `kernel/triton/dsv4/fused_moe.py`, `layers/quantization/moe/mxfp4.py` | new (236), 7/3, 36/0, 70/1 | Mistral non-gated MXFP4 expert path (decode GEMV + grouped prefill, TP intermediate slicing, `mistral_fp4` bank schema, slot-map prefill, inline decode miss reads); optional `miss_kwargs` on the DSV4 decode GEMV and `FREETOKEN_MOE_MISS_READS` fill in its kernel |
 | `python/freetoken/kvcache/sdsa_pool.py`, `kvcache/__init__.py`, `kvcache/base.py`, `kvcache/linear_state_pool.py`, `attention/sdsa_sparse.py`, `attention/__init__.py`, `attention/base.py` | new (194), 24/0, 2/1, 45/14, new (390), 16/0, 3/0 | `SDSAKVCache` (paged BF16 MQA K/V + 132-byte FP8 indexer rows, host-mapped K/V option `FREETOKEN_SDSA_KV_HOST`, selected-row VRAM staging `FREETOKEN_SDSA_STAGE_SELECTED`), the `sdsa_sparse` backend (eager paginated decode/verify score, paged graph capture, prefill staging, hybrid-radix pages), GDP verify scratch/commit in the linear-state pool, and the `AttnType.SDSA` / GDP pool geometry plumbing (conv width, state dims, `num_householder`) |
 | `python/freetoken/models/config.py`, `models/register.py`, `models/loader.py`, `kernel/aot_models.py`, `engine/engine.py`, `moe/expert_pieces.py`, `moe/legacy_format.py`, `moe/offload_cache.py`, `layers/norm.py` | 129/2, 19/1, 17/4, 20/0, 13/8, 15/0, 1/0, 15/1, 14/3 | architecture registration and consolidated-checkpoint index support; explicit non-contiguous MoE layer ids/bank mapping and `mistral_fp4` format; AOT entry and expert row shape; SDSA host-KV page clamp in `--moe-cache-auto`; grouped RMSNorm group_size/norm_before_gate knobs |
 | `python/freetoken/tokenizer/tekken.py`, `tokenizer/mistral_chat.py`, `utils/hf.py`, `server/reasoning_parser.py`, `server/function_call_parser.py`, `server/args.py`, `server/generation.py` | new (305), new (422), 42/0, 114/0, 238/80, 3/1, 1/1 | minimal Tekken v15 tokenizer (no `mistral-common`), v15 chat template, `mistral` reasoning `[THINK]` parser and streaming `[TOOL_CALLS]name[ARGS]{json}` tool parser, `params.json` config shim and parser auto-inference |
+| `python/freetoken/kernel/triton/mistral5_fused.py`, `models/mistral5_nano/{ops,gdp,attention,model,mtp}.py`, `attention/sdsa_sparse.py`, `moe/fused_mistral_fp4.py`, `spec/mtp/chain_graph.py`, `tests/kernels/test_mistral5_fused.py` | new, edited, new | `FREETOKEN_MISTRAL_FUSED` (set by this model's profiles, not bit-exact): Mistral 5 Nano's decode and verify steps in fused kernels; the MTP draft chain of an SDSA draft in a CUDA graph (always, with the MTP head); `spec/mtp/proposer.py` looks its graphs up by requests and rows, as they are stored, so other models' MTP drafts replay theirs too on one card |
+| `python/freetoken/kernel/{expert_dma,mistral5_expert_step,mistral5_int8,mistral5_experts,gdp_blocks,sdsa_score,sdsa_topk,sdsa_attend,ordered_copy}.py` with their `csrc/jit/*.cuh`, `kernel/triton/mistral5_prefill.py`, `kernel/{dma_allreduce,host_allreduce,batch_memcpy}.py`, `kernel/triton/qsa/attend.py`, `moe/{offload_cache,prefill_hooks}.py`, `layers/moe.py`, `layers/quantization/int8_weight_only.py`, `distributed/impl.py`, `tests/kernels/test_{mistral5_prompt_kernels,mistral5_decode_kernels,dma_allreduce_two_ranks}.py` | new, edited | the rest of the `FREETOKEN_MISTRAL_FUSED` path: HIP kernels for the prompt's experts, GDP recurrence, key selection and fp8 attention; int8 dense rows; missing experts on the copy engines in decode, and the decode experts in one launch; ordered copies and exchanges between the cards during a prompt (`FREETOKEN_DMA_ALLREDUCE=out`), GDP heads swapped between the ranks; sparse attention profiles without scratch memory (`FREETOKEN_QSA_NO_SPILL`, `tests/kernels/test_qsa_no_spill.py`) |
+| `python/freetoken/kvcache/sdsa_pool.py`, `mha_pool.py`, `server/args.py`, `tests/kvcache/test_sdsa_pool.py`, `tests/kernels/test_sdsa.py` | 12/13, 1/1, 1/1, 26/7, 41/0 | `--kv-cache-dtype fp8_ds_mla` with the K/V in host memory (`FREETOKEN_SDSA_KV_HOST=1`), refused before |
+| `python/freetoken/server/api_server.py`, `tests/server/test_frontend_warm.py` | 3/0, new | the API process loads its tokenizer while the engine loads, for every model (first request 7.3 -> 2.0 s on Mistral 5 Nano) |
+| `python/freetoken/scheduler/scheduler.py`, `engine/engine.py`, `moe/offload_cache.py`, `models/mistral5_nano/config.py`, `tests/models/test_mistral5_nano.py` | edited | `FREETOKEN_SCHED_ONE_STREAM` (on with the fused kernels): the scheduler on the engine's GPU stream, against starts that decode at half speed; the plain decode graphs beside a draft head padded with a one-row request; the prefetch and the warm fill of the expert cache limited to the trunk's 28 layers |
+| `python/freetoken/utils/torch_utils.py`, `server/launch.py`, `scheduler/scheduler.py`, `engine/engine.py`, `engine/vram_guard.py`, `moe/offload_cache.py`, `kvcache/host_kv_pool.py`, `models/qwen4_exp/ple.py`, `models/mistral5_nano/ops.py`, `tests/kernels/test_prime_streams.py` | edited, test new | the first memory of every GPU stream and the largest prompt chunk's scratch are mapped at the end of the start, while the card is idle (`side_stream`, `prime_streams`, `map_ahead`), against a rare GPU page fault at the first prompts |
 | `python/freetoken/kernel/triton/dense_gemv.py` | 21/7 | opt-in fp32-output BF16 GEMV for the dense/head/router path (`FREETOKEN_MISTRAL_FAST_DENSE`; off by default, not bit-exact) |
-| `python/freetoken/kvcache/format.py`, `kernel/triton/kv_rows.py`, `kernel/triton/qsa/attend.py` | 11/2, 82/0, 53/9 | `FP8_DS_MLA` now carries Mistral's 528-byte row layout (E4M3 codes, two 128-group fp32 scales a slab); the Triton row store matches `write_fp8_ds_mla_rows` bit for bit (signed zero included) and the sparse attention kernel dequantizes the fp8 cache (bit-identical to the dequantized BF16 path); `--kv-cache-dtype fp8_ds_mla` works at TP=2, off by default |
-| `rdna3/profiles/mistral5-nano-xtx-xt.env`, `mistral5-nano-xtx-xt-1m.env`, `mistral5-nano-xtx-xt-4x262k.env`, `rdna3/serve.sh`, `rdna3/download.sh`, `rdna3/README.md` | new (32), new (33), new (31), 73/31, 10/6, 1/1 | the three two-card profiles (`TESTED=0`), consolidated checkpoint kind, Mistral RAM accounting and host-KV rows in `--check`, `--agents` native 1M positions, and `download.sh mistral5-nano` |
-| `tests/models/test_mistral5_nano*.py`, `tests/models/mistral5_nano_fixture.py`, `tests/kernels/test_{sdsa,gdp,mistral_mxfp4,mistral_prefill_slots,gemv_bf16_rows}.py`, `tests/kvcache/test_{sdsa_pool,linear_state_pool_alloc}.py`, `tests/moe/test_mistral_fp4_cpu.py`, `tests/server/test_mistral_parsers.py`, `tests/tokenizer/test_{tekken,mistral_chat}.py`, `tests/engine/test_{attention_backend_matrix,cache_budget}.py`, `tests/rdna3/test_serve_sh.py` | new (3,987 total), 18/0, 10/1, 19/0, 30/0, 51/0 | CPU tests for config/reader/reference/kernels/parsers/tokenizer/launcher and GDP verify scratch; GPU kernel checks incl. GDP verify/replay bit-exactness; `serve.sh` Mistral cases |
+| `python/freetoken/kvcache/format.py`, `kernel/triton/kv_rows.py`, `kernel/triton/qsa/attend.py` | 11/2, 82/0, 53/9 | `FP8_DS_MLA` now carries Mistral's 528-byte row layout (E4M3 codes, two 128-group fp32 scales a slab); the Triton row store matches `write_fp8_ds_mla_rows` bit for bit (signed zero included) and the sparse attention kernel dequantizes the fp8 cache (bit-identical to the dequantized BF16 path); `--kv-cache-dtype fp8_ds_mla` works at TP=2, set by this model's profiles |
+| `rdna3/profiles/mistral5-nano-{xtx-xt,xtx-xt-1m,xtx-xt-4x262k,xtx,xt}.env`, `rdna3/serve.sh`, `rdna3/download.sh`, `rdna3/README.md`, `rdna3/bench/depth_sweep.py` | new, edited | the three two-card profiles and the two one-card ones, `--no-mtp` for a head turned on by the engine's flags, the sweep counting the tokens of a thought; consolidated checkpoint kind, Mistral RAM accounting and host-KV rows in `--check`, `--agents` native 1M positions, and `download.sh mistral5-nano` |
+| `tests/models/test_mistral5_nano*.py`, `tests/models/mistral5_nano_fixture.py`, `tests/kernels/test_{sdsa,gdp,mistral_mxfp4,mistral_prefill_slots,gemv_bf16_rows}.py`, `tests/kvcache/test_{sdsa_pool,linear_state_pool_alloc}.py`, `tests/moe/test_mistral_fp4_cpu.py`, `tests/server/test_mistral_parsers.py`, `tests/tokenizer/test_{tekken,mistral_chat}.py`, `tests/engine/test_{attention_backend_matrix,cache_budget}.py`, `tests/rdna3/test_serve_sh.py` | new (4,006 total), 18/0, 10/1, 19/0, 30/0, 51/0 | CPU tests for config/reader/reference/kernels/parsers/tokenizer/launcher and GDP verify scratch, MTP concurrency cap; GPU kernel checks incl. GDP verify/replay bit-exactness; `serve.sh` Mistral cases |
 | `rdna3/tests/gdp_check.py`, `gdp_snapshot_check.py`, `sdsa_check.py`, `sdsa_paged_check.py`, `sdsa_indexer_prefill_check.py`, `sdsa_stage_check.py`, `mxfp4_check.py`, `indexer_select_check.py`, `model_check.py`, `model_tp2_check.py`, `model_reference_check.py`, `model_precision_check.py`, `mistral5_shape_check.py`, `tokenizer_check.py`, `mtp_check.py` | new (2,491 total) | real-checkpoint GPU checks: GDP and its snapshot/resume, SDSA eager/paged/prefill/staging, indexer selection, MXFP4 experts, single-card, TP=2, reference parity, precision, tokenizer, MTP forward |
-| `python/freetoken/spec/proposer.py`, `spec/mtp/proposer.py`, `spec/runner.py` | 7/2, 16/2, 11/0 | speculative draft agreement across TP ranks (rank-0 broadcast of drafts and verify rows, `supports_tp` hook, full-logit gather under sparse logits) and `sdsa_sparse` verify-graph declaration; CPU tests only, served MTP untested |
-| `docs/rdna3/mistral5-nano.md`, `docs/rdna3/options.md`, `docs/rdna3/options-internals.md`, `docs/rdna3/README.md`, `docs/rdna3/journey.md`, `llms.txt`, `llms-full.txt`, `progress-mistral5-nano.md` | new (186), 29/1, 2/2, 3/2, 78/1, 4/0, 115/6, new (1,598) | the model page, Mistral options and journey section, index/llms-full and the port's progress/task log (working file) |
+| `python/freetoken/spec/proposer.py`, `spec/mtp/proposer.py`, `spec/runner.py` | 16/2, 30/2, 17/0 | speculative draft agreement across TP ranks (rank-0 broadcast of drafts and verify rows, `supports_tp` hook, full-logit gather under sparse logits) and `sdsa_sparse` verify-graph declaration; the proposer's `use_verify`/`decode_graphs_needed` concurrency fallback (verify only while at most `FREETOKEN_SPEC_BS_MAX` requests decode for a draft with `verify_concurrency_cap`) |
+| `python/freetoken/engine/engine.py`, `engine/graph.py`, `engine/spec_protocol.py`, `scheduler/scheduler.py` | 52/23, 5/1, 4/0, 7/2 | the scheduler picks a verify or plain decode phase from the proposer's `use_verify`; the engine captures a second target decode graph family (`decode_graph_runner`, `graph_runner_for`, `GraphRunner(init_attn_capture=False)` sharing the SDSA capture scratch) for the fallback, and tears both down on shutdown/rebuild |
+| `python/freetoken/layers/embedding.py`, `tests/layers/test_lm_head_dump.py` | 4/2, 3/3 | `ParallelLMHead.forward` keeps a verify step's logits local like a decode row under `FREETOKEN_SPARSE_LOGITS` (`phase == "verify"`), so the spec runner gathers once, contiguous, outside the verify graph; a second `gather_full` returned a non-contiguous slice whose row stride made the sampling kernels write past `probs`; test covers the verify phase |
+| `docs/rdna3/mistral5-nano.md`, `docs/rdna3/options.md`, `docs/rdna3/options-internals.md`, `docs/rdna3/README.md`, `docs/rdna3/journey.md`, `llms.txt`, `llms-full.txt`, `progress-mistral5-nano.md` | new (208), 43/1, 2/2, 4/4, 107/1, 8/7, 431/24, new (1,787) | the model page, Mistral options and journey section, index/llms-full and the port's progress/task log (working file); MTP opt-in measurements, verify-logits fix and concurrency fallback |
 
 ## Tooling and documentation
 
@@ -7314,7 +7488,7 @@ Two independent things decide how much context a server holds:
    is 262,144 tokens, shared by every request running. In pinned host RAM (`FREETOKEN_QSA_KV_HOST=1`) it is as large
    as your RAM allows.
 2. **How far the positions go** sets how long one request can be: a longer prompt is refused. Qwen4-35B-A3B is trained
-   to 1,048,576 positions and needs nothing more. Qwen3.8-Flash-Next is trained to 262,144;
+   to 1,048,576 positions, as is Mistral 5 Nano, and needs nothing more. Qwen3.8-Flash-Next is trained to 262,144;
    `FREETOKEN_ROPE_MAX_POSITION=1048576` (profile `xtx-xt-1m`) extends its rope table to 1,048,576 positions, the same
    table below 262,144, so shorter contexts are unchanged.
 
@@ -7615,192 +7789,152 @@ first table.
 
 <!-- file: docs/rdna3/mistral5-nano.md -->
 
-# Mistral 5 Nano: 95B MoE on two cards
+# Mistral 5 Nano: 95B MoE on one or two cards
 
-Mistral 5 Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, model type `mistral_large5`) is a 95B-parameter
-mixture of experts with about 7B active per token. The checkpoint is 59 GiB on disk: BF16 dense weights and MXFP4
-routed experts. It is served by the same `ft serve` and `rdna3/serve.sh` as the other models, tensor-parallel on two
-cards, from three profiles of its own.
+Mistral 5 Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, model type `mistral_large5`) is a 95B-parameter mixture of
+experts with about 7B active per token. The checkpoint is 59 GiB on disk: BF16 dense weights and MXFP4 routed experts.
+`ft serve` and `rdna3/serve.sh` run it like the other models, from profiles of its own, on one card or on two.
 
-This page describes what the port implements, how to run it, and what was measured on an RX 7900 XTX + RX 7900 XT
-machine (125 GiB RAM). All three profiles stay `TESTED=0` until the maintainers' private benchmark has run.
-
-## The model in this build
-
-- 40 decoder blocks in a shortcut-MoE layout: 32 GDP (Gated DeltaProduct) linear-attention blocks, 8 SDSA sparse
-  attention blocks (top-2048 keys, an FP8 indexer, one replicated KV head of 256 dims, NoPE), 28 MoE blocks with
-  a wide-residual shortcut, 4 dense clamped-relu2 FFN blocks, and 8 blocks without an FFN.
-- Wide residual is 3 streams (read/write/retention logits, BF16 streams, fp32 mixing). Hidden size 3,072, MoE latent
-  768, 512 routed experts per layer with top-10 per token, intermediate 4,096 (2,240/1,856 split across the two
-  ranks at `FREETOKEN_TP_SPLIT=0.55`), MXFP4 e2m1 weights with e8m0 scales and a W4A8 activation round-trip.
-- Vocabulary 262,144, untied, fp32 logits from a BF16 head (widened once to fp32 at load in the default path).
-- The exact recurrent GDP prefill kernel tiles 8 V columns a program (192 programs for a 24-head block at
-  TP=1): at an 8,192-token chunk on a 7900 XTX it takes 11.8 ms a layer against 22.5 ms at 32 columns (0.38 s
-  against 0.72 s across the 32 GDP layers), with bit-identical outputs and states; the decode kernel keeps 32
-  columns (0.10-0.11 ms a layer).
-- Tekken v15 tokenizer through the in-tree loader (`tokenizer/tekken.py`, no `mistral-common` dependency), the v15
-  chat template (`tokenizer/mistral_chat.py`), and automatic `mistral` reasoning and tool parsers
-  (`[THINK]`/`[/THINK]`, `[TOOL_CALLS]name[ARGS]{json}`). `reasoning_effort` is `low`, `high`, or `max` (default
-  `high` unless a request sets it).
-- Default precision decisions: BF16 dense and shared MLP weights, BF16 SDSA K/V, FP8 indexer rows (132 bytes a
-  token), FP32 head and router. On real weights and a fixed continuation, BF16 dense serving had NLL 1.002 and
-  top-1 5/5; the CPU reference with FP8 dense had NLL 1.020 and top-1 5/5, and FP8 vs BF16 SDSA K/V differed by
-  rms_rel 0.0356 with the top-1 stable. The FP8 indexer vs a BF16 indexer at 2,600 tokens selected the same top-2048
-  set on 99.49 % of slots on average (minimum overlap 95.51 %). The defaults are not validated on the maintainers'
-  agentic benchmark; see [options.md](options.md#mistral-5-nano-specifics).
-
-SDSA K/V also has an opt-in fp8 row format (`--kv-cache-dtype fp8_ds_mla`, off by default): E4M3 codes with
-two 128-group pow2 fp32 scales per slab (528 bytes a token and layer, K and V each 264 bytes), stored in VRAM on
-both cards and read by `sdsa_sparse` without a host copy. The layout and quantization match the reference
-`write_fp8_ds_mla_rows` bit for bit (including -0.0) and attention on the fp8 cache is bit-identical to attention on
-the dequantized BF16 rows (`tests/kernels/test_sdsa.py`, both cards). On `mistral5-nano-xtx-xt` (same graph build):
-KV allocation 2.26 -> **1.29 GiB a card**, expert cache 5,588 -> **6,233 slots**, greedy 128-token decode
-17.95 vs **17.96 tok/s**, cold 8.3k reads 6.275/6.228 s vs 6.305/7.217 s, smoke 12/12 both arms, VRAM min free
-XT/XTX 1.34/2.32 -> 1.47/2.28 GiB. It is not bit-exact to BF16 K/V: the real-weight CPU report gives continuation
-NLL **1.04994 (BF16) vs 1.03758 (fp8)**, logits rms_rel 0.0356, top-1 identical on all positions; not
-agent-validated, so it is off by default and not in the profiles. `FREETOKEN_SDSA_KV_HOST=1` rejects it.
-
-Not served yet: vision (`Pixtral`, P5), the MTP draft head (P4: `Mistral5MTPDraft` and its real-weight loader
-are in the tree, the GPU forward, GDP verify/rollback and the speculative loop are untested), and 1M-token decode
-CUDA graphs. Text serving does not need them.
+It reads and writes **text only** here: the checkpoint also has a vision encoder, which this build does not serve.
 
 ## Running it
 
 ```bash
-rdna3/download.sh mistral5-nano                                             # 59 GiB into ~/models/NemoChonk-Nano-95B-A7B-Preview
-rdna3/serve.sh --check --model /mnt/llm/models/mistralai/NemoChonk-Nano-95B-A7B-Preview
-rdna3/serve.sh mistral5-nano-xtx-xt --model /mnt/llm/models/mistralai/NemoChonk-Nano-95B-A7B-Preview
-rdna3/serve.sh mistral5-nano-xtx-xt-1m --model /mnt/llm/models/mistralai/NemoChonk-Nano-95B-A7B-Preview
-rdna3/serve.sh mistral5-nano-xtx-xt-4x262k --model /mnt/llm/models/mistralai/NemoChonk-Nano-95B-A7B-Preview
+rdna3/download.sh mistral5-nano                     # 59 GiB into ~/models/NemoChonk-Nano-95B-A7B-Preview
+rdna3/serve.sh --check --model ~/models/NemoChonk-Nano-95B-A7B-Preview               # the profile for your cards
+rdna3/serve.sh mistral5-nano-xtx-xt --model ~/models/NemoChonk-Nano-95B-A7B-Preview
 ```
 
-`mistral5-nano-xtx-xt` serves a 262,144-token context with decode CUDA graphs (buckets 1-4), 4 concurrent requests
-sharing the pool, and `FREETOKEN_SPARSE_LOGITS=1` for the LM head's all-gather. `mistral5-nano-xtx-xt-1m` serves a
-1,048,576-token context with the SDSA BF16 K/V in pinned device-mapped host RAM (`FREETOKEN_SDSA_KV_HOST=1`, 8,192
-bytes a token per card, 8.0 GiB per card at 1M) while the 132-byte FP8 indexer rows stay in VRAM (1.03 GiB per
-card) with decode graphs on (buckets 1-4). `mistral5-nano-xtx-xt-4x262k` is the same host-K/V layout sized for four
-262,144-token conversations at once (`KV_TOKENS=1050000`, derived from the 262k and 1M profiles, `TESTED=0`), also
-with decode graphs (buckets 1-4): a single greedy 128-token prompt decodes at 18.01 tok/s against 10.40 tok/s with
-graphs off on the same build (+73 %), a 4x4 multi-turn soak of 16 requests ran 49.5 s (35.82 tok/s aggregate
-completion/wall) against 87.2 s torch-eager, and smoke passed 12/12; `serve.sh --check` prints its predicted RAM. `--agents N --ctx C` sizes the shared K/V pool for N
-conversations of C tokens using Mistral's native 1,048,576 positions.
+| Profile | Cards | Context | Requests at once | RAM locked |
+|---|---|---:|---:|---:|
+| `mistral5-nano-xtx-xt` | RX 7900 XTX + XT | 262,144, shared by the requests | 4 | 54 GiB |
+| `mistral5-nano-xtx-xt-4x262k` | RX 7900 XTX + XT | 262,144 each | 4 (`--agents N`: another count) | 63 GiB |
+| `mistral5-nano-xtx-xt-1m` | RX 7900 XTX + XT | 1,048,576, shared by the requests | 4 | 63 GiB |
+| `mistral5-nano-xtx` | RX 7900 XTX | 131,072 (262,144 with `--ctx 262144`) | 1 | 52 GiB |
+| `mistral5-nano-xt` | RX 7900 XT | 131,072 (262,144 with `--ctx 262144`) | 1 | 52 GiB |
 
-The server reports `mistral5-nano` (`--served-name` changes it). `/v1/stats` reports `attn: hybrid_linear`, `moe: true`.
-
-## Contexts, prefix cache and memory
-
-The 262,144-token contract was verified on the served TP=2 profile before decode graphs: a 259,618-token planted
-retrieval read answered `7741-ALPHA` after a 434.68 s TTFT (597 tok/s), a repeat at 259,609 tokens answered
-`8392-BETA` after 315.67 s (822 tok/s), and a follow-up turn on the cached 259,584-token prefix had TTFT 2.24-2.35 s.
-Hybrid-radix prefix caching with GDP state snapshots at 64-token boundaries and raw conv windows resumes exactly at
-the kernel level (snapshot/restore `torch.equal` on output and state in `tests/kernels/test_gdp.py`; real block-0
-diff 0.0039 = one BF16 ULP in `rdna3/tests/gdp_snapshot_check.py`). On the graph build, a 22,354-token prompt
-followed by its 22,360-token sibling reused 22,336 cached tokens: TTFT 1.14 s versus 22.3 s cold, answer correct.
-
-| profile | RAM locked after `/health` | K/V | decode graphs |
-|---|---:|---|---|
-| `mistral5-nano-xtx-xt` (262,144) | 50.5 GiB | VRAM, 2.26 GiB | on, buckets 1-4 |
-| `mistral5-nano-xtx-xt-1m` (1,048,576) | 70.1 GiB (77.9 GiB after a 1M read) | host-mapped, 8.0 GiB/card + 1 GiB staging | on, buckets 1-4 |
-| `mistral5-nano-xtx-xt-4x262k` (4 x 262,144) | 66.5 GiB after `/health` (measured with graphs and the slot cache) | host-mapped, 8.0 GiB/card + 1 GiB staging | on, buckets 1-4 |
-
-VRAM on the 262k profile reached at most 21.72/23.98 GiB used on the XTX (2.27 GiB free) and 18.30/19.98 GiB on the
-XT (1.68 GiB free) during `quick_bench`, with graph pools 0.19/0.13 GiB a rank and 5,560 expert slots. The 1M profile
-starts with 19.2/24.0 GiB used on the XTX and 15.9/20.0 GiB on the XT at 1,048,576 pool tokens (num_pages 16,384,
-6,388 expert slots) and 8.0 GiB of host-mapped K/V a rank.
-
-On `mistral5-nano-xtx-xt-1m` with `FREETOKEN_SDSA_PREFILL_TRITON=1`, a cold 1,038,499-token prompt prefilled in
-3,088.9 s (336 tok/s over 128 chunks of 8,192) with peak VRAM 21.60/23.98 GiB used on the XTX (2.39 GiB free) and
-18.41/19.98 GiB on the XT (1.58 GiB free); `ram-locked.sh` read 70.1 GiB after `/health` and 78.0 GiB after the run.
-The first answer (160-token budget) spent the whole budget thinking and returned no code, and a follow-up on the
-cached 1,038,464-token prefix (216 new tokens, TTFT 8.32 s, 512-token budget) did too. A retry on the same cached
-prefix with a direct instruction and 1,024-token budget (48 new tokens, TTFT 18.4 s) returned the planted `9042-GAMMA`
-in content after 468 tokens (finish stop). With selected-row staging on (the 1M profile's default), a cold
-1,038,512-token prompt (the long prompt plus the direct code instruction) prefilled in **2,536.3 s (410 tok/s)**,
-1.22x faster, and returned `9042-GAMMA` in content after 89 tokens (finish stop); peak VRAM was 21.04/23.98 GiB used
-on the XTX (2.95 GiB free) and 18.22/19.98 GiB on the XT (1.76 GiB free), and `ram-locked.sh` read 70.1 GiB after
-`/health` and 77.9 GiB after the read. Staging also cut a cold 64,053-token read from 126.383 s (506.8 tok/s) to
-57.856 s (1,107.1 tok/s, 2.18x) and a cold 8,332-token read from 7.77-8.31 s to 6.17-6.22 s (matching the 6.25-6.31 s
-of the K/V-in-VRAM profile). The one-layer 1 GiB staging slab is priced by `--moe-cache-auto` (6,389 -> 5,679 expert
-slots; VRAM min free 2.61 / 3.69 GiB at 8.3k against 1.54 / 2.09 GiB without staging). Decode at 1M without graphs
-ran 1.69-1.78 tok/s with the old eager torch indexer scoring; the eager decode path now uses the same paged Triton
-score + radix top-k as the graph path (64k-context decode measured 9.61 tok/s). Host-KV decode graphs (buckets 1-4)
-are on in the 1M and 4x262k profiles and captured cleanly on both pools: on 1M a short greedy 128-token prompt
-decoded at 17.97 tok/s and a cold 8,331-token read took 5.70 s TTFT (VRAM min free XT 1.62 / XTX 2.65 GiB), with
-deep-context 1M decode still untested; on 4x262k the single-request decode went from 10.40 tok/s eager to 18.01
-tok/s with graphs, and the 4x4 soak fell from 87.2 s to 49.5 s (VRAM min free XT 1.66 / XTX 2.63 GiB during the
-soak; XT min free 3.34 / XTX 4.53 during the final short-turn check). At 64,045 tokens of context on 4x262k
-(with the Triton prefill scorer for the timing), 128 tokens decoded at 17.1 tok/s; a repeated cold 64,054-token
-read prefilled in 49.5 s (1,294 tok/s; the first run on a fresh image paid ~27 s of first-use Triton compile),
-unchanged with the slot cache off, at VRAM min free XT 1.54 / XTX 2.62 GiB.
+The `-4x262k` and `-1m` profiles keep the attention's K/V in RAM, the others in VRAM. The server reports the model name
+`mistral5-nano` (`--served-name` changes it). `reasoning_effort` is `low`, `high` or `max` (`high` unless a request sets
+it); the model always thinks before it answers. Tool calls work through the OpenAI and Anthropic APIs.
+`--no-mtp` turns the draft head off.
 
 ## Speeds
 
-One request at a time on `mistral5-nano-xtx-xt`:
+One request at a time, on a conversation that grows to the full context
+([method](benchmarks.md#how-the-numbers-are-taken); this model's thoughts are counted with its answers). "Reading" is a
+new part of the prompt, "agent turn" the wait before the first token when ~1k tokens are added.
 
-| | value |
+**RX 7900 XTX + RX 7900 XT**, `mistral5-nano-xtx-xt`
+
+| Context | Writing | Reading | Agent turn |
+|---:|---:|---:|---:|
+| 9k | 144 tok/s | 8,220 tok/s | 0.31 s |
+| 16k | 148 tok/s | 6,620 tok/s | 0.34 s |
+| 25k | 145 tok/s | 7,250 tok/s | 0.37 s |
+| 40k | 147 tok/s | 6,990 tok/s | 0.43 s |
+| 60k | 150 tok/s | 7,250 tok/s | 0.50 s |
+| 87k | 143 tok/s | 6,980 tok/s | 0.63 s |
+| 123k | 141 tok/s | 7,140 tok/s | 0.73 s |
+| 165k | 143 tok/s | 6,370 tok/s | 0.91 s |
+| 207k | 142 tok/s | 6,160 tok/s | 1.07 s |
+| 260k | 138 tok/s | 5,870 tok/s | 1.26 s |
+
+**One RX 7900 XTX**, `mistral5-nano-xtx`
+
+| Context | Writing | Reading | Agent turn |
+|---:|---:|---:|---:|
+| 9k | 88 tok/s | 3,640 tok/s | 0.76 s |
+| 16k | 86 tok/s | 3,800 tok/s | 0.80 s |
+| 25k | 90 tok/s | 3,890 tok/s | 0.84 s |
+| 40k | 91 tok/s | 4,160 tok/s | 0.86 s |
+| 60k | 92 tok/s | 3,780 tok/s | 0.96 s |
+| 87k | 92 tok/s | 4,120 tok/s | 1.04 s |
+| 124k | 92 tok/s | 4,090 tok/s | 1.17 s |
+
+**One RX 7900 XT**, `mistral5-nano-xt`
+
+| Context | Writing | Reading | Agent turn |
+|---:|---:|---:|---:|
+| 9k | 74 tok/s | 3,380 tok/s | 0.84 s |
+| 16k | 75 tok/s | 3,550 tok/s | 0.87 s |
+| 25k | 73 tok/s | 3,580 tok/s | 0.95 s |
+| 40k | 81 tok/s | 3,830 tok/s | 0.96 s |
+| 60k | 76 tok/s | 3,430 tok/s | 1.05 s |
+| 87k | 75 tok/s | 3,620 tok/s | 1.15 s |
+| 124k | 78 tok/s | 3,600 tok/s | 1.28 s |
+
+Medians of two passes at temperature 0, the draft head on.
+
+Eight unrelated prompts, 256 tokens written for each (mean, range):
+
+| | temperature 0 |
 |---|---:|
-| `quick_bench` decode, 512 tokens | 18.0-18.3 tok/s (eager same build 2.8; the original pre-graph baseline 2.7) |
-| controlled unique-tag greedy 128-token prompts (3 prompts, mean) | 18.45 tok/s (18.04 / 18.75 / 18.56) vs 9.21 eager same build |
-| cold read of 8,338 tokens | 6.37-7.74 s (1,077-1,309 tok/s over runs) |
-| agent turn, ~1.5k new tokens on a cached ~8.3k conversation | 1.20-2.98 s across runs |
-| cold read of 22,354 tokens | 22.3 s |
-| cached sibling of 22,360 tokens | 1.14 s TTFT |
+| `mistral5-nano-xtx-xt` | 142 tok/s (130-154) |
+| `mistral5-nano-xtx-xt-4x262k` | 140 tok/s (127-154) |
+| `mistral5-nano-xtx` | 81 tok/s (75-90) |
+| `mistral5-nano-xt` | 68 tok/s (63-75) |
 
-The decode speed depends strongly on the generated tokens and expert-cache trajectory, as on the other profiles:
-the same eager build measured 3.3-10.3 tok/s on 128-token runs, and near-tie greedy branches still vary between runs
-even with identical kernels. Eager SDSA decode spent its time in ~6,400 eager kernels a step and rank-0 spin-waiting
-at host all-reduces; decode graphs removed both. The graph SDSA path scores the paged 132-byte slab with a
-device-bounded Triton kernel and runs the QSA radix top-k over static buffers; on 2,600 real block-3 tokens its
-top-2048 selection matched the eager path exactly on every row (logits max difference 4.5e-8,
-`rdna3/tests/sdsa_paged_check.py`). With `FREETOKEN_MISTRAL_FAST_DENSE=1` (off by default) the same controlled
-128-token prompts measured 23.57 tok/s against 17.93 default (+31 %, smoke 12/12); the path accumulates the BF16
-weights in a different fp32 order than the default fp32-cast linear, so greedy outputs can differ at rounding level
-and it is not agent-validated.
+With `--ctx 262144`, one card goes on to 260k tokens (one pass). The XTX then writes at 83-92 tok/s, reads at 3,000-4,130
+and answers an agent turn in 0.78-1.69 s; the XT writes at 68-75 tok/s, reads at 3,180-3,800 and takes 0.87-1.78 s.
 
-Earlier, non-graph measurements at 262k context (8,132 tokens: 8.15 s / 998 tok/s; 63,906: 79.9 s / 800 tok/s;
-127,739: 152.3 s / 839 tok/s) are kept in `progress-mistral5-nano.md` and [benchmarks.md](benchmarks.md).
+Several at once on `mistral5-nano-xtx-xt-4x262k`: two conversations write at 88 tok/s each (177 in all), four at 61
+each (243), four with ~12k tokens of context each at 57 (228).
 
-## Options and knobs
+### At 1M tokens
 
-[options.md](options.md#mistral-5-nano-specifics) lists the Mistral-specific environment variables:
-`FREETOKEN_SDSA_KV_HOST` (1M and 4x262k profiles), `FREETOKEN_SDSA_STAGE_SELECTED` (1M and 4x262k profiles, with
-host K/V: stages a prefill's selected K/V rows into a one-layer VRAM slab; 1M-profile 8.3k reads 8.24-8.31 ->
-6.17-6.22 s, 64k 126.4 -> 57.9 s, full 1M 3,088.9 -> 2,536.3 s with the Triton prefill scorer, bit-exact copies),
-`FREETOKEN_SDSA_PREFILL_TRITON` (off by default: paged Triton prefill indexer scoring, 22.6 ms -> 2.0 ms per
-chunk-rowblock at 475,000 tokens; logits differ at ~1e-8, not agent-validated), `FREETOKEN_MISTRAL_FAST_DENSE` (off
-by default: faster dense GEMV/GEMM, 17.93 -> 23.57 tok/s under graph decode, not bit-exact and not agent-validated),
-`FREETOKEN_PREFILL_CACHED_MAX=8192` (set in all three profiles: short prefills through the expert slot cache,
-bit-exact; 1,432-token TTFT 1.78 -> 1.19-1.33 s, cold 8,331-token read 6.30 -> 5.92 s, 4x262k 4x4 soak 94.8 -> 87.2 s
-eager and 49.5 s with decode graphs),
-`--kv-cache-dtype fp8_ds_mla` (off by default: SDSA K/V in the 528-byte fp8 row format, 2.26 -> 1.29 GiB a card,
-expert cache 5,588 -> 6,233 slots, decode 17.95 vs 17.96 tok/s, cold read unchanged; not bit-exact, NLL 1.04994 ->
-1.03758), and `FREETOKEN_SPARSE_LOGITS` (the LM head's per-rank logit shard). Decode
-CUDA graphs use the standard `--cuda-graph-max-bs` flag (buckets 1-4 in all three profiles, host-K/V pools
-included); `--cuda-graph-max-bs 0` returns to the eager torch SDSA path. The Mistral MXFP4 prefill also implements the slot-map path (`supports_prefill_slot_map`), bit-exact in
-`tests/kernels/test_mistral_prefill_slots.py`; the three Mistral profiles set `FREETOKEN_PREFILL_CACHED_MAX=8192`
-(a short 1,432-token prompt TTFT 1.78 -> 1.19-1.33 s, an 8,331-token read 6.30 -> 5.92 s, the 4x262k soak 94.8 ->
-87.2 s, bit-exact).
+On `mistral5-nano-xtx-xt-1m`, a prompt of 901,038 tokens is read in 197 s (4,572 tok/s). The model then gave back a code
+planted in it, wrote at 116-132 tok/s and answered a follow-up in 3.1 s. Prompts of 173-185k tokens are read at 7,433 tok/s.
+
+## Precision
+
+Nothing here is bit-exact with the checkpoint's own precision:
+
+- **The experts** stay in the checkpoint's MXFP4; the router and the LM head keep their BF16 weights.
+- **The dense layers** run in int8 rows with one scale each (`FREETOKEN_INT8_DENSE`): rms error of a weight row 0.9 %.
+- **The K/V** is stored in fp8, in the reference's own row format (`--kv-cache-dtype fp8_ds_mla`). On real weights, the
+  continuation's NLL is 1.038 with it and 1.050 in BF16, the first choice the same at every position.
+- **The kernels** add in another order than the reference (`FREETOKEN_MISTRAL_FUSED`).
+- **The draft head** does not change the distribution of the answers, but a greedy answer may differ from plain decode.
+
+The server passes 25 checks of 25 on every profile measured above (arithmetic, facts, codes planted at 6k and 30k tokens,
+code, tool calls). On the maintainers' agentic benchmark (29 planted bugs), `mistral5-nano-xtx-xt-4x262k` fixed 18 (one run).
+
+## Contexts, prefix cache and memory
+
+The experts (46 GiB) live in pinned RAM; the VRAM left by the dense weights, the K/V and the draft head caches the most
+used ones. With 260k tokens of context the cards peaked at 22.5 GiB of 24 (the XTX, which also drives a desktop) and
+18.8 of 20 (the XT).
+
+The prefix cache keeps snapshots of the recurrent state every 64 tokens, so a follow-up reads only what is new.
+
+## The model in this build
+
+- 40 decoder blocks: 32 GDP (Gated DeltaProduct) linear-attention blocks and 8 SDSA sparse-attention blocks (the 2,048
+  best keys, chosen by an FP8 indexer; one K/V head of 256 dims, no positional encoding). 28 of them have a mixture of
+  experts with a wide-residual shortcut, 4 a dense FFN and 8 no FFN.
+- The wide residual is 3 streams, mixed in fp32. Hidden size 3,072, MoE latent size 768, 512 routed experts a layer with
+  the 10 best per token, intermediate size 4,096 (2,240 / 1,856 over the two cards with `FREETOKEN_TP_SPLIT=0.55`).
+- Vocabulary 262,144, untied. The Tekken v15 tokenizer and chat template are in the tree (`tokenizer/tekken.py`,
+  `tokenizer/mistral_chat.py`: no `mistral-common`), with the `mistral` reasoning and tool-call parsers.
+- An MTP draft head of one block, with its own 512 experts kept in VRAM. It drafts two tokens a step while one request
+  writes (`FREETOKEN_SPEC_BS_MAX`); several requests decode without it.
+
+A decode step is bound by the number of kernel launches on RDNA3, so the fused kernels do the work of ~5,800 small ones
+in a few hundred. A prompt is bound by the dense products and by PCIe, which brings the experts missing from VRAM. How the
+kernels came to be: [journey.md](journey.md#63-mistral-5-nano-a-decode-step-made-of-launches-2026-12-26). Every setting:
+[options.md](options.md#mistral-5-nano-specifics).
 
 ## Tests and checks
 
-- `tests/kernels/test_sdsa.py` (11 tests, both cards): FP8 indexer quant rows, eager score/top-k vs the CPU reference,
-  tie/empty rules, paged sparse attention vs dense, host-mapped K/V rows, the paged Triton decode score + graph
-  capture/replay, the paged prefill scoring kernel (scattered pages, ragged visibility, exact selection), the
-  host-KV selected-row staging bit-exactness check, the fp8_ds_mla row store/attention check, and the 32k memory bound.
-- `tests/kernels/test_mistral_mxfp4.py`, `tests/moe/test_mistral_fp4_cpu.py`,
-  `tests/kernels/test_mistral_prefill_slots.py`: MXFP4 expert kernels, TP slices and slot-map prefill bit-exactness.
-- `tests/kernels/test_gdp.py` (10 cases, both cards) and `rdna3/tests/gdp_snapshot_check.py`: GDP recurrence, prefill
-  tile/warps equivalence (prefill BV 8 default, decode BV 32), snapshot/resume, and bit-exact verify stash +
-  replay commit (`gdp_verify`/`gdp_state_replay`); `tests/kvcache/test_linear_state_pool_alloc.py` covers the GDP
-  verify scratch shapes and byte pricing.
-- `tests/models/test_mistral5_nano_mtp.py` (CPU, 10 tests): MTP draft config, checkpoint mapping and sharding,
-  tiny-checkpoint loader, resident expert method and KV pool; `rdna3/tests/mtp_check.py` (GPU, XTX) passes the TP=1
-  real-weight draft forward against the CPU reference: hidden max_abs 0.25, rms_rel 0.0047 on scale 70.5; GDP
-  verify/rollback and the served MTP path are untested.
-- `rdna3/tests/model_check.py`, `model_tp2_check.py`, `model_reference_check.py`, `model_precision_check.py`,
-  `mxfp4_check.py`, `sdsa_check.py`, `sdsa_paged_check.py`, `tokenizer_check.py`, `indexer_select_check.py`: real
-  checkpoint checks on both cards.
-- Served smoke 12/12 (`work/mistral5-nano/smoke.py`), prefix-cache check, concurrency buckets 1-4, `serve.sh` tests.
+- `tests/kernels/test_mistral5_fused.py`, `test_mistral5_decode_kernels.py`, `test_mistral5_prompt_kernels.py`: the fused
+  kernels against the separate ops or exact math, the verify step against single steps.
+- `tests/kernels/test_qsa_no_spill.py`: the attention kernels use no scratch memory.
+- `tests/kernels/test_dma_allreduce_two_ranks.py`: the exchanges between the two cards, bit for bit.
+- `tests/kernels/test_sdsa.py`, `test_gdp.py`, `test_mistral_mxfp4.py`, `test_mistral_prefill_slots.py`,
+  `tests/moe/test_mistral_fp4_cpu.py`: each block's kernels against the CPU reference, on both cards.
+- `tests/models/test_mistral5_nano*.py`: configuration, checkpoint mapping, the model and its draft head on tiny checkpoints.
+- `rdna3/tests/` (`model_check.py`, `model_tp2_check.py`, `model_reference_check.py`, `mtp_check.py`, `sdsa_check.py`,
+  `gdp_snapshot_check.py`, `tokenizer_check.py`): the same on the real checkpoint.
 
 
 ---
@@ -8451,11 +8585,9 @@ prefix is reused). The pool is shared: up to four requests run at once, together
 
 ## The K/V in RAM against the K/V in VRAM
 
-On an earlier build, before the decode cache, a request alone decoded a few percent slower than with the K/V in VRAM:
-at 118k, EXL3 3.05 bpw, 90.6 tok/s in VRAM, 86.6 on the host with a 262k page table, 84.2 with the 1M one (the kernels
-read the K/V across PCIe, and the wider table costs a few percent more); not measured again. It reads prompts a little
-faster: the VRAM the K/V no longer takes goes to the expert cache (~11.3k experts per card instead of 9.8k on `xtx-xt`,
-earlier builds). With NVFP4 and four conversations, benchmark tools running beside the server, the machine ran out of
+The kernels read the K/V across PCIe, behind a decode cache in VRAM; before that cache a request alone decoded a few
+percent slower than with the K/V in VRAM, and the two were not compared since. Prompts are read a little faster: the
+VRAM the K/V no longer takes goes to the expert cache. With NVFP4 and four conversations, benchmark tools running beside the server, the machine ran out of
 memory: three is the most on 128 GB.
 
 ## Memory
@@ -8493,6 +8625,26 @@ taken: [limits.md](limits.md#how-much-ram-do-i-need). VRAM while serving and the
 - **flash-linear-attention**, vendored under `python/freetoken/kernel/fla` as upstream does.
 - **Qwen3.8-Flash-Next** and **Qwen4-35B-A3B** by the Qwen team and their NVFP4 checkpoints by RadixArk; their licenses
   apply to the weights.
+- **Mistral 5 Nano** (NemoChonk) by Mistral AI and NVIDIA; the weights are under the Mistral 5 Ecosystem Open-Weight
+  License. This build's port is written from Mistral's reference implementation, a vLLM fork
+  ([mistral/Mistral5-NemoChonk-Preview](https://github.com/mistral/Mistral5-NemoChonk-Preview), Apache License 2.0,
+  copyright contributors to the vLLM project): the block layout, the wide residual, the GDP recurrence, the sparse
+  attention with its FP8 indexer and K/V rows, the MXFP4 rounding, the draft head, the Tekken v15 chat template and its
+  parsers. The CPU reference (`models/mistral5_nano/reference.py`) follows its code closely; the RDNA3 kernels are ours.
+- **NInferno** ([Brontir/NInferno](https://github.com/Brontir/NInferno), Apache License 2.0): the idea of working on Mistral
+  5 Nano's routed experts beside the mixer, from the description of its pull request #1609 by MichaelDementii. Here the
+  experts are routed before the mixer and the missing ones cross PCIe during it; no NInferno code is used.
+- **Strata** ([Niko1221/Strata](https://github.com/Niko1221/Strata)), **strata-nano**
+  ([jordan01236/strata-nano](https://github.com/jordan01236/strata-nano)) and **chonk.cpp**
+  ([V3sr/chonk.cpp](https://github.com/V3sr/chonk.cpp)), all under the MIT License: their published notes and speeds on
+  Mistral 5 Nano showed how far behind this build was, which started the work on its kernels. Solutions they describe
+  and that this build also has, in code of its own written after reading those notes: a decode step in fused kernels, the
+  GDP recurrence of a prompt taken several tokens at a time (Strata), the experts copied while the GPU computes, two
+  drafts a step from the MTP head. No code of theirs is used, and their sources were not consulted.
+- **llama.cpp** ([ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp), MIT License): the GGUF format and its
+  quantized rows, and the ERNIE 5.5 architecture as its pull request #31925 implements it, which the port here follows.
+- **ERNIE 5.5 Flash Preview** by Baidu (part of its tokenizer's constants, Apache License 2.0) and its Q3_K_M GGUF by
+  Xylolabs.
 - **exllamav3** by turboderp ([turboderp-org/exllamav3](https://github.com/turboderp-org/exllamav3), MIT License): the
   EXL3 format and its checkpoints (e.g. turboderp/Qwen3.8-Flash-Next-exl3). The reference codec and the RDNA3 kernels
   here are written from its format description and CUDA sources (bit layout, codebooks, tile order, n-gram rings); no
@@ -8503,4 +8655,6 @@ and their GEMVs, the split-K bf16 GEMVs, the host-memory all-reduce, the top-k-f
 sampling path for ROCm, rank-0 token broadcast, the tuned NVFP4 tiles, the blocked PLE and prefill MoE paths, expert
 reuse in prefill on ROCm, batch-invariant multi-request decoding, the RAM tier for conversations, the MTP-head speculative decoding for
 Qwen3.8-Flash-Next, the attention K/V in host RAM for long contexts, short prefills through the expert cache with the
-next layer's experts predicted, the tokenizer's prompt prefix cache, the EXL3 reader and its RDNA3 kernels, the profiles and tooling, and the measurements in these docs.
+next layer's experts predicted, the tokenizer's prompt prefix cache, the EXL3 reader and its RDNA3 kernels, Mistral 5 Nano's
+fused decode and prompt kernels, its experts brought in by the copy engines and the exchanges between two cards during a
+prompt, the profiles and tooling, and the measurements in these docs.
