@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, ClassVar, List
 import torch
 
 from freetoken.engine.sample import make_device_tensor
-from freetoken.kernel.triton.attention import extend_paged_attention
+from freetoken.kernel.triton.attention import MAX_DECODE_ROWS, decode_kv_split_cap, decode_paged_attention, extend_paged_attention, gather_kv_indices
 from freetoken.spec.proposer import DraftContext, Proposer, SpecProposal, check_draft_path
 from freetoken.utils import init_logger
 
@@ -91,6 +91,8 @@ def with_draft_kv_layers(model_config, draft: Inkling2DSparkConfig):
 def window_context(table: torch.Tensor, rows: torch.Tensor, starts: torch.Tensor, window: int, to_window_slot) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """``(indptr, slots, lengths)``: the window slots of positions ``[max(0, p - window), p)`` of each request, ``lengths[i]`` of them from ``slots[indptr[i]]``.
 
+    ``indptr`` is not a CSR offset list: ``indptr[i + 1] - indptr[i]`` can run past ``lengths[i]``, so readers bound each request by its lengths or positions.
+
     Every request gets ``window`` entries whatever its ``p``, so the shapes stay fixed for a captured graph.
     """
     bs, dev = rows.shape[0], rows.device
@@ -98,7 +100,7 @@ def window_context(table: torch.Tensor, rows: torch.Tensor, starts: torch.Tensor
     lengths = torch.clamp(p, max=window)
     pos = (starts.view(-1, 1) - window + torch.arange(window, device=dev)).clamp(min=0)
     slots = to_window_slot(table[rows.view(-1, 1), pos]).view(-1)
-    indptr = torch.cat([torch.arange(bs, device=dev, dtype=torch.int32) * window + (window - lengths), p.new_zeros(1)])
+    indptr = torch.cat([torch.arange(bs, device=dev, dtype=torch.int32) * window + (window - lengths), p.new_full((1,), bs * window)])
     return indptr, slots, lengths
 
 
@@ -138,7 +140,13 @@ class DSparkProposer(Proposer):
         f_rnn = (config.max_running_req + 1) * c.hidden_size * item
         # a block runs up to block_size - 1 positions past the last one a request may take
         rope = (config.max_seq_len + c.block_size) * c.head_dim * 4
-        return verify + prefill + f_rnn + rope, 0
+        # the draft attention's per-step scratch: every request's slot list and the split partials
+        bs, H = config.max_running_req, c.num_heads
+        indices = bs * (config.max_seq_len + c.block_size) * 4
+        dev = torch.cuda.current_device()
+        rows = max(b * decode_kv_split_cap(b, H, c.num_kv_heads, dev, config.kv_format) for b in range(1, bs + 1)) * c.block_size
+        partials = rows * H * (c.head_dim + 1) * 4
+        return verify + prefill + f_rnn + rope + indices + partials, 0
 
     @classmethod
     def target_may_be_windowed(cls, config) -> bool:
@@ -194,11 +202,13 @@ class DSparkProposer(Proposer):
         self.pending_prefill = sink, spans
         return sink
 
-    def store_context(self, features: torch.Tensor, positions: torch.Tensor, out_loc: torch.Tensor) -> None:
+    def store_context(self, features: torch.Tensor, positions: torch.Tensor, out_loc: torch.Tensor, pick: torch.Tensor, rows: torch.Tensor) -> None:
+        """Context K/V of the ``features`` rows, and the Markov context of the rows ``pick`` into ``f_rnn[rows]``."""
         kv = self.ctx.kv_cache
+        mixed = self.draft.mix(features, pick, self.f_rnn, rows)
         for i in range(self.draft_config.num_layers):
-            k, v = self.draft.context_kv(i, features, positions)
-            kv.store_kv(k.flatten(1), v.flatten(1).contiguous(), out_loc, self.kv_base + i)
+            k, v = self.draft.context_kv(i, mixed[i], positions)
+            kv.store_kv(k.flatten(1), v.flatten(1), out_loc, self.kv_base + i)
 
     def on_prefill(self, batch: Batch, next_tokens_gpu: torch.Tensor) -> None:
         """Context K/V of every chunk row, and each request's Markov context from its last row."""
@@ -209,17 +219,14 @@ class DSparkProposer(Proposer):
                 "and the final hidden: its forward does not export every tap to the feature sink"
             )
         n = sink.buffer.shape[0]
-        self.store_context(sink.buffer, batch.positions[:n], batch.out_loc[:n])
         last = make_device_tensor(list(itertools.accumulate(m for _, m in spans)), torch.int64, self.device) - 1
         table = make_device_tensor([row for row, _ in spans], torch.int64, self.device)
-        self.f_rnn[table] = self.draft.f_rnn(sink.buffer[last])
+        self.store_context(sink.buffer, batch.positions[:n], batch.out_loc[:n], last, table)
 
     def advance_context(self, n: int, bs: int, positions: torch.Tensor, out_loc: torch.Tensor, emitted: torch.Tensor, rows: torch.Tensor) -> None:
         """The first ``n`` verify rows' context K/V, and each of the ``bs`` requests' Markov context from its last accepted row."""
-        features = self.aux_buf[:n]
-        self.store_context(features, positions[:n], out_loc[:n])
         pick = torch.arange(bs, device=self.device) * self.width + emitted[:bs]
-        self.f_rnn[rows[:bs]] = self.draft.f_rnn(features[pick])
+        self.store_context(self.aux_buf[:n], positions[:n], out_loc[:n], pick, rows[:bs])
 
     def post_verify(self, batch: Batch, out: torch.Tensor, emitted: torch.Tensor) -> None:
         """Context K/V of every verify row, and each request's Markov context from its last accepted row."""
@@ -242,6 +249,46 @@ class DSparkProposer(Proposer):
 
     def block_attention(self, rows: torch.Tensor, starts: torch.Tensor):
         """``attend(layer, q, k, v)`` for the draft's block forward: the block's own keys plus the context below each start."""
+        if self.width < self.block or self.block > MAX_DECODE_ROWS:
+            # the verify allocates slots for k + 1 rows only, so the later block rows have none to store their K/V in;
+            # and the decode kernel takes at most MAX_DECODE_ROWS rows per request
+            return self.extend_block_attention(rows, starts)
+        c, kv, table = self.draft_config, self.ctx.kv_cache, self.ctx.page_table
+        bs, block, dev = rows.shape[0], self.block, rows.device
+        H, Hkv, D = c.num_heads, c.num_kv_heads, c.head_dim
+        qo_indptr = torch.arange(bs + 1, device=dev, dtype=torch.int32) * block
+        # NOTE: the scheduler allocates the verify rows' slots before the draft step; post_verify overwrites the block K/V stored here
+        out_loc = table[rows.view(-1, 1), starts.view(-1, 1) + torch.arange(block, device=dev)].view(-1)
+        ends = (starts + block).to(torch.int32)
+        full_indptr = torch.cat([ends.new_zeros(1), ends.cumsum(0, dtype=torch.int32)])
+        full_indices = torch.empty(bs * table.shape[1], dtype=torch.int32, device=dev)
+        gather_kv_indices(table, rows, full_indptr.view(1, -1), full_indices.view(1, -1))
+        local_window = c.window + block
+        local_indptr, local_indices, n_local = window_context(table, rows, starts + block, local_window, kv.translate_loc_from_full_to_swa)
+        # every row sits at the block's last key, so it sees the whole block
+        full_pos, local_pos = ((n - 1).repeat_interleave(block) for n in (ends, n_local))
+        splits = decode_kv_split_cap(bs, H, Hkv, dev.index, kv.kv_format)
+        logits = torch.empty(bs * block, H, splits, D, dtype=torch.float32, device=dev)
+        lse = torch.empty(bs * block, H, splits, dtype=torch.float32, device=dev)
+
+        def attend(layer: int, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+            kv_layer = self.kv_base + layer
+            local = layer in c.local_layers
+            kv.store_kv(k.flatten(1), v.flatten(1), out_loc, kv_layer)
+            return decode_paged_attention(
+                q, kv.k_cache(kv_layer).view(-1, Hkv, D), kv.v_cache(kv_layer).view(-1, Hkv, D),
+                local_indptr if local else full_indptr, local_indices if local else full_indices,
+                local_pos if local else full_pos, logits, lse, D**-0.5,
+                # the slot list already holds just the window; the same window here only bounds the split count
+                sliding_window=local_window if local else None,
+                kv_format=kv.kv_format, k_scale=kv.k_scale(kv_layer), v_scale=kv.v_scale(kv_layer),
+                qo_indptr=qo_indptr, max_q_len=block,
+            )
+
+        return attend
+
+    def extend_block_attention(self, rows: torch.Tensor, starts: torch.Tensor):
+        """:meth:`block_attention` with the block's K/V kept out of the pool."""
         c, kv, table = self.draft_config, self.ctx.kv_cache, self.ctx.page_table
         bs, block, dev = rows.shape[0], self.block, rows.device
         qo_indptr = torch.arange(bs + 1, device=dev, dtype=torch.int32) * block
@@ -251,18 +298,18 @@ class DSparkProposer(Proposer):
         full_indptr = torch.cat([rows.to(torch.int32) * width, p.new_zeros(1)])
         full_indices = table.view(-1)
         local_indptr, local_indices, n_local = window_context(table, rows, starts, c.window, kv.translate_loc_from_full_to_swa)
+        # every row of a block attends to the whole block
+        local_ends, full_ends = ((prefix + block).repeat_interleave(block) for prefix in (n_local, p))
 
         def attend(layer: int, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
             kv_layer = self.kv_base + layer
             local = layer in c.local_layers
-            prefix = n_local if local else p
             Hkv, D = c.num_kv_heads, c.head_dim
             return extend_paged_attention(
                 q, kv.k_cache(kv_layer).view(-1, Hkv, D), kv.v_cache(kv_layer).view(-1, Hkv, D),
                 qo_indptr, local_indptr if local else full_indptr, local_indices if local else full_indices,
-                prefix, block, D**-0.5, k_extend=k, v_extend=v,
-                # every row of a block attends to the whole block
-                block_ends=(prefix + block).repeat_interleave(block),
+                n_local if local else p, block, D**-0.5, k_extend=k, v_extend=v,
+                block_ends=local_ends if local else full_ends,
                 kv_format=kv.kv_format, k_scale=kv.k_scale(kv_layer), v_scale=kv.v_scale(kv_layer),
             )
 
@@ -274,7 +321,7 @@ class DSparkProposer(Proposer):
         hidden = self.draft.forward_block(anchor, positions, self.block_attention(rows, starts))
         hidden, f_rnn = hidden[:, 1 : self.width], self.f_rnn[rows]
         if not sample:
-            return self.draft.walk(hidden, anchor, f_rnn, self.softcap, lambda j, logits: logits.argmax(-1)), None, None
+            return self.draft.walk(hidden, anchor, f_rnn, self.softcap), None, None
         support, probs = [], []
         first = torch.zeros(anchor.shape[0], dtype=torch.int64, device=anchor.device)
 

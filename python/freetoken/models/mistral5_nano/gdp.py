@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 
 import torch
 import torch.nn.functional as F
-from freetoken.distributed import get_tp_info
+from freetoken.distributed import DistributedCommunicator, get_tp_info
 from freetoken.distributed.split import gdn_head_partition
 from freetoken.kernel.causal_conv1d import causal_conv1d_decode, causal_conv1d_varlen, causal_conv1d_verify
 from freetoken.kernel.triton.gdp import gdp_chunk_prefill, gdp_recurrent, gdp_verify
@@ -332,8 +332,11 @@ class Mistral5GDP(BaseOP):
         core = gdp_prefill(
             mixed, self._log_decay(decay_logits).contiguous(), torch.sigmoid(beta_logits.float()).contiguous(), state,
             indices, bounds, scale=self.scale, snaps=snap_tokens, snap_state=snap_state, snap_dst=track_dst)
-        heads = self.o_norm.forward(core.reshape(total, self.local_gate_dim), gate.contiguous())
-        comm = self.o_proj._comm
+        return self._output(self.o_norm.forward(core.reshape(total, self.local_gate_dim), gate.contiguous()))
+
+    def _output(self, heads: torch.Tensor) -> torch.Tensor:
+        """A prompt's output projection: from both ranks' heads where they are swapped, else this rank's share reduced."""
+        total, comm = heads.shape[0], DistributedCommunicator()  # the layer's own ParallelGroup has no exchange
         if self._peer_o is None or total < _GATHER_MIN_ROWS or not comm.can_exchange():
             return self.o_proj.forward(heads)
         if self.o_proj.defer_all_reduce:  # the caller swaps the heads and calls ``finish``

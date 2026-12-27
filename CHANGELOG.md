@@ -211,6 +211,13 @@ What each change measured, and how it was found: [docs/rdna3/journey.md](docs/rd
   (upstream's new form compares `tl.histogram` counts, which Triton 3.8 folds to false on ROCm). The same greedy
   answers as before at the same speeds: Qwen3.8-Flash-Next on `xtx-xt-4x262k` with both checkpoints (twelve short
   ones, a 220k-token read and the turn after it), ERNIE 5.5 Flash on `ernie55-q3km-2x262k` (twelve short ones).
+- Upstream FreeToken 0.2.5 merged up to `7406070`, the authors' commits kept: among others tensor parallelism for its
+  GQA models, RCCL (PR #135), kernels compiled at run time, a chat encoder and tool-call / reasoning parsers for Qwen4,
+  DFlash 2 drafts for Qwen4-35B-A3B (untested on RDNA3), `ft launch pi`. On Qwen4, `reasoning_effort` `none` or `off`
+  now turns thinking off, `ultra` means `xhigh`, and an unknown value is refused with HTTP 400 (all four gave `high`).
+  Qwen4-35B-A3B on `xtx-xt-4x262k` gives the same greedy answers as before at the same speeds (twelve short ones, a
+  255k-token read and the turn after it, NVFP4); its Q8_0 GGUF the same twelve short ones. Qwen3.8-Flash-Next EXL3
+  3.05 bpw and Mistral 5 Nano on two cards and decider-4b: the same answers at the same speeds too.
 - Opt-in, not bit-exact: `FREETOKEN_INT8_TP_TILES`. Measured and left off: `FREETOKEN_MOE_COPY_OVERLAP` (33 % slower).
 
 ### Fixed

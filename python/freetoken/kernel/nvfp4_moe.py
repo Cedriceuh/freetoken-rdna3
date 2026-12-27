@@ -27,6 +27,7 @@ from freetoken.kernel.triton.nvfp4_fused_moe import (
     _prefill_nvfp4_moe_kernel,
 )
 from freetoken.utils import init_logger
+from freetoken.utils.arch import get_rocm_gfx_arch
 
 logger = init_logger(__name__)
 
@@ -37,15 +38,12 @@ _DECODE_BLOCK_N = 64
 _DECODE_BLOCK_KB = 128
 _DECODE_WARPS = 4
 
-# Marlin-style decode: every K-loop load must keep the word tile's register layout, so BLOCK_N * BLOCK_KW <= 128 * num_warps and BLOCK_KW <= 32 at 4 warps.
+# Marlin-style decode tiles (BLOCK_N, BLOCK_KW, UNROLL, num_warps), for short K and for K >= _DECODE_MARLIN_DEEPK_THRESHOLD.
+# Every K-loop load must keep the word tile's register layout, so BLOCK_N * BLOCK_KW <= 128 * num_warps and BLOCK_KW <= 32 at 4 warps.
 # Long K (gate_up) uses the narrow N tile for more programs at M=1; short K (down) uses the wide one.
-_DECODE_MARLIN_BLOCK_N = 16
-_DECODE_MARLIN_BLOCK_KW = 16
-_DECODE_MARLIN_UNROLL = 2
-_DECODE_MARLIN_WARPS = 4
-_DECODE_MARLIN_DEEPK_BLOCK_N = 8
-_DECODE_MARLIN_DEEPK_BLOCK_KW = 32
-_DECODE_MARLIN_DEEPK_UNROLL = 2
+_DECODE_MARLIN_TILES = ((16, 16, 2, 4), (8, 32, 2, 4))
+# gfx12, tuned on gfx1201 with Qwen4 down (N x K = 2048 x 512) and gate_up (1024 x 2048): one warp drops the LDS exchange and barriers of every short-K loop trip
+_DECODE_MARLIN_TILES_GFX12 = ((8, 16, 4, 1), (8, 64, 2, 8))
 _DECODE_MARLIN_DEEPK_THRESHOLD = 2048
 # FREETOKEN_NVFP4_DECODE_TUNED=1: decode tiles swept on the 7900 XTX / XT for Qwen3.8-Flash-Next (per rank at
 # FREETOKEN_TP_SPLIT=0.55: gate_up N 704 / 576, K 2560; down N 2560, K 352 / 288) inside a 48-launch CUDA graph
@@ -64,6 +62,12 @@ _DECODE_TUNED: dict[tuple[int, int], tuple[tuple[int, int, int, int], tuple[int,
 # FREETOKEN_HYBRID_SKIP_CPU_ROUTES=0: under --moe-strategy hybrid the decode GEMV still runs the routes the CPU computes
 # (on slot 0, weight 0) instead of writing zeros for them without a read
 SKIP_CPU_ROUTES = os.environ.get("FREETOKEN_HYBRID_SKIP_CPU_ROUTES", "1") != "0"
+
+
+def _decode_marlin_tiles() -> Tuple[Tuple[int, int, int, int], Tuple[int, int, int, int]]:
+    if (get_rocm_gfx_arch() or "").startswith("gfx12"):
+        return _DECODE_MARLIN_TILES_GFX12
+    return _DECODE_MARLIN_TILES
 
 
 def _tl_dtype(dt: torch.dtype):
@@ -140,10 +144,7 @@ def decode_gemm_marlin(
     scale = e4m3_kernel_view(scale)
     total_routes = M * top_k
     deep_k = K >= _DECODE_MARLIN_DEEPK_THRESHOLD
-    block_n = _DECODE_MARLIN_DEEPK_BLOCK_N if deep_k else _DECODE_MARLIN_BLOCK_N
-    block_kw = _DECODE_MARLIN_DEEPK_BLOCK_KW if deep_k else _DECODE_MARLIN_BLOCK_KW
-    unroll = _DECODE_MARLIN_DEEPK_UNROLL if deep_k else _DECODE_MARLIN_UNROLL
-    warps = _DECODE_MARLIN_WARPS
+    block_n, block_kw, unroll, warps = _decode_marlin_tiles()[deep_k]
     tuned = _DECODE_TUNED.get((N, K)) if NVFP4_DECODE_TUNED else None
     if NVFP4_DECODE_TUNED and tuned is None and (N, K) not in _DECODE_UNTUNED_SEEN:
         _DECODE_UNTUNED_SEEN.add((N, K))  # the table is per (N, K) of one model and split: say when it does nothing
@@ -259,10 +260,7 @@ def decode_gemm_marlin_act(
     packed_i32 = packed.view(torch.int32)
     scale = e4m3_kernel_view(scale)
     deep_k = K >= _DECODE_MARLIN_DEEPK_THRESHOLD
-    block_n = _DECODE_MARLIN_DEEPK_BLOCK_N if deep_k else _DECODE_MARLIN_BLOCK_N
-    block_kw = _DECODE_MARLIN_DEEPK_BLOCK_KW if deep_k else _DECODE_MARLIN_BLOCK_KW
-    unroll = _DECODE_MARLIN_DEEPK_UNROLL if deep_k else _DECODE_MARLIN_UNROLL
-    warps = _DECODE_MARLIN_WARPS
+    block_n, block_kw, unroll, warps = _decode_marlin_tiles()[deep_k]
     tuned = _DECODE_TUNED.get((N, K)) if NVFP4_DECODE_TUNED else None
     if tuned is not None:
         block_n, block_kw, warps, unroll = tuned[0] if M == 1 else tuned[1]
@@ -368,8 +366,13 @@ _PREFILL_TUNING = {
     ("geforce", (12, 0)): _TUNING_GEFORCE,
     ("geforce", None): replace(_TUNING_GEFORCE, tiles=_PREFILL_TILES_H100),
 }
-# steps while the Gluon kernel runs BLOCK_SIZE_M >= 64, from an RTX PRO 6000 sweep; classes without an entry keep the Triton steps
-_PREFILL_BLOCK_M_STEPS_GLUON = ((3.0, (16, 36, 96)),)
+# (rho class, compute capability) -> BLOCK_SIZE_M steps while the Gluon kernel runs BLOCK_SIZE_M >= 64;
+# classes without an entry keep the Triton steps
+_PREFILL_BLOCK_M_STEPS_GLUON = {
+    ("pro", (12, 0)): (16, 36, 96),
+    ("wide", (12, 0)): (16, 36, 96),
+    ("geforce", (8, 9)): (16, 128, _INF),
+}
 
 
 # Gluon prefill GEMM tiles: BLOCK_SIZE_N -> (BLOCK_SIZE_K, setmaxnreg of the loader / decode warps)
@@ -388,16 +391,31 @@ def _gluon_prefill_config(N: int, block_m: int, mul_routed_weight: bool) -> Dict
                 LOAD_REGS=load_regs, DECODE_REGS=decode_regs, num_warps=8)
 
 
+def _gluon_prefill_config_sm89(K: int, block_m: int, rho_class: str) -> Dict[str, Any]:
+    if block_m >= 128:
+        return dict(BLOCK_SIZE_M=block_m, BLOCK_SIZE_N=128, BLOCK_SIZE_K=64,
+                    GROUP_SIZE_M=8, STAGES=2, MMA_WARPS_N=8, num_warps=8)
+    # GeForce sm_89 fits 3 CTAs/SM with BK=64 (25 KB SMEM); pro sm_89 (L4) wins with BK=128 to halve barriers
+    block_k = 64 if rho_class == "geforce" or K % 128 != 0 else 128
+    return dict(BLOCK_SIZE_M=block_m, BLOCK_SIZE_N=128, BLOCK_SIZE_K=block_k,
+                GROUP_SIZE_M=8, STAGES=2, MMA_WARPS_N=4, num_warps=4)
+
+
 @functools.lru_cache(maxsize=None)
 def _gluon_prefill(device_index: int):
     """The Gluon module whose prefill GEMM replaces the Triton kernel on this GPU, or None."""
     from freetoken.kernel import gluon
 
-    if torch.cuda.get_device_capability(device_index) != (12, 0) or not gluon.available():
+    cc = torch.cuda.get_device_capability(device_index)
+    if cc not in ((12, 0), (8, 9)) or not gluon.available():
         return None
-    from freetoken.kernel.gluon.nvfp4.moe import sm120
+    if cc == (12, 0):
+        from freetoken.kernel.gluon.nvfp4.moe import sm120
 
-    return sm120
+        return sm120
+    from freetoken.kernel.gluon.nvfp4.moe import sm89
+
+    return sm89
 
 
 @functools.lru_cache(maxsize=None)
@@ -407,12 +425,17 @@ def _device_rho(device_index: int) -> float:
 
 
 @functools.lru_cache(maxsize=None)
+def _device_rho_class(device_index: int) -> str:
+    rho = _device_rho(device_index)
+    return "wide" if rho >= 8.0 else "pro" if rho >= 3.0 else "geforce"
+
+
+@functools.lru_cache(maxsize=None)
 def _prefill_tuning(device_index: int) -> _PrefillTuning:
     if is_rocm():
         # TODO: tune for AMD GPUs; they keep the H100 tuning
         return _TUNING_H100
-    rho = _device_rho(device_index)
-    rho_class = "wide" if rho >= 8.0 else "pro" if rho >= 3.0 else "geforce"
+    rho_class = _device_rho_class(device_index)
     cc = torch.cuda.get_device_capability(device_index)
     return _PREFILL_TUNING.get((rho_class, cc), _PREFILL_TUNING[(rho_class, None)])
 
@@ -421,8 +444,8 @@ def _prefill_tuning(device_index: int) -> _PrefillTuning:
 def _prefill_block_m_steps(device_index: int) -> Tuple[float, float, float]:
     steps = _prefill_tuning(device_index).steps
     if _gluon_prefill(device_index) is not None:
-        rho = _device_rho(device_index)
-        steps = next((s for min_rho, s in _PREFILL_BLOCK_M_STEPS_GLUON if rho >= min_rho), steps)
+        key = (_device_rho_class(device_index), torch.cuda.get_device_capability(device_index))
+        steps = _PREFILL_BLOCK_M_STEPS_GLUON.get(key, steps)
     return steps
 
 
@@ -484,9 +507,12 @@ def prefill_gemm(
 ) -> None:
     gluon = _gluon_prefill(a.device.index)
     if gluon is not None and cfg["BLOCK_SIZE_M"] >= 64 and gluon.supports(a, packed, scale, c):
+        if torch.cuda.get_device_capability(a.device.index) == (8, 9):
+            gcfg = _gluon_prefill_config_sm89(packed.shape[2] * 2, cfg["BLOCK_SIZE_M"], _device_rho_class(a.device.index))
+        else:
+            gcfg = _gluon_prefill_config(packed.shape[1], cfg["BLOCK_SIZE_M"], mul_routed_weight)
         gluon.prefill_gemm(a, packed, scale, glob, c, topk_weights_flat, sorted_ids, expert_ids, num_tokens_post_padded,
-                           num_valid_tokens, kernel_top_k, mul_routed_weight,
-                           _gluon_prefill_config(packed.shape[1], cfg["BLOCK_SIZE_M"], mul_routed_weight))
+                           num_valid_tokens, kernel_top_k, mul_routed_weight, gcfg)
         return
     N = packed.shape[1]
     K = packed.shape[2] * 2

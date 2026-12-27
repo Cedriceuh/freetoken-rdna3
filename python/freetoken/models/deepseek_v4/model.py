@@ -26,7 +26,7 @@ import torch
 import torch.nn.functional as F
 
 from freetoken.core import get_global_ctx
-from freetoken.kernel.triton.dsv4.hc import hc_post_combine, hc_pre_combine
+from freetoken.kernel.triton.dsv4.hc import HC_MIX_MAX_ROWS, hc_mix, hc_post_combine, hc_pre_combine
 from freetoken.kernel.triton.dsv4.sinkhorn import hc_split_sinkhorn
 from freetoken.layers import BaseOP, OPList, ParallelLMHead, RMSNorm, VocabParallelEmbedding
 from freetoken.models.blocks import BaseLLMModel, embed_input_ids
@@ -43,6 +43,15 @@ from .layers import get_compress_topk_idxs, get_window_topk_idxs  # noqa: F401
 from .moe import Expert, Gate  # noqa: F401
 
 
+def _mix(xf: torch.Tensor, fn: torch.Tensor, eps: float) -> torch.Tensor:
+    """Hyper-connection mixes ``(xf @ fn.T) * rsqrt(mean(xf**2) + eps)``; ``xf`` [B,S,K] fp32 -> [B,S,N]."""
+    rows = xf.shape[0] * xf.shape[1]
+    if xf.is_cuda and rows <= HC_MIX_MAX_ROWS:
+        return hc_mix(xf.view(rows, -1), fn, eps).view(*xf.shape[:2], -1)
+    rsqrt = torch.rsqrt(xf.square().mean(-1, keepdim=True) + eps)
+    return F.linear(xf, fn) * rsqrt
+
+
 class Block(BaseOP):
     """Decoder block with manifold-constrained Hyper-Connections (4 residual streams)."""
 
@@ -51,7 +60,10 @@ class Block(BaseOP):
         self.norm_eps = args.norm_eps
         self.dim = args.dim
         self.attn = Attention(layer_id, args, quant_config=quant_config, prefix=f"{prefix}.attn")
-        self.ffn = MoE(layer_id, args, strategy=strategy, decode_target=decode_target, quant_config=quant_config, prefix=f"{prefix}.ffn")
+        self.ffn = MoE(
+            layer_id, args, strategy=strategy, decode_target=decode_target,
+            quant_config=quant_config, prefix=f"{prefix}.ffn",
+        )
         self.attn_norm = RMSNorm(args.dim, self.norm_eps)
         self.ffn_norm = RMSNorm(args.dim, self.norm_eps)
         self.hc_mult = hc_mult = args.hc_mult
@@ -69,8 +81,7 @@ class Block(BaseOP):
     def hc_pre(self, x, hc_fn, hc_scale, hc_base):
         shape, dtype = x.size(), x.dtype
         xf = x.flatten(2).float()
-        rsqrt = torch.rsqrt(xf.square().mean(-1, keepdim=True) + self.norm_eps)
-        mixes = F.linear(xf, hc_fn) * rsqrt
+        mixes = _mix(xf, hc_fn, self.norm_eps)
         pre, post, comb = hc_split_sinkhorn(
             mixes.view(-1, mixes.size(-1)), hc_scale, hc_base, self.hc_mult, self.hc_sinkhorn_iters, self.hc_eps
         )
@@ -147,8 +158,7 @@ class Transformer(BaseOP):
         shape, dtype = x.size(), x.dtype
         dim = self.args.dim
         xf = x.flatten(2).float()
-        rsqrt = torch.rsqrt(xf.square().mean(-1, keepdim=True) + self.norm_eps)
-        mixes = F.linear(xf, self.hc_head_fn) * rsqrt
+        mixes = _mix(xf, self.hc_head_fn, self.norm_eps)
         pre = torch.sigmoid(mixes * self.hc_head_scale + self.hc_head_base) + self.hc_eps
         M = shape[0] * shape[1]
         return hc_pre_combine(xf.view(M, self.hc_mult, dim), pre.view(M, self.hc_mult), dtype).view(*shape[:2], dim)
@@ -236,7 +246,9 @@ class DeepseekV4ForCausalLM(BaseLLMModel):
     def __init__(self, config):
         self._config = config
         self._args: DeepseekV4Args = config.dsv4_args
-        self.model = Transformer(self._args, config.quant, strategy=config.moe_strategy, decode_target=config.decode_target, prefix="model")
+        self.model = Transformer(
+            self._args, config.quant, strategy=config.moe_strategy, decode_target=config.decode_target, prefix="model",
+        )
         self._bound = False
         # Vision (DeepSeek-V4-Flash-Vision-Exp). config.is_multimodal is the engine's
         # resolved gate, so a text-only process never builds weights the loader skips.

@@ -3761,7 +3761,37 @@ driver took the queues off the card and put them back.
   meeting a wave it cannot handle; the kernel driver's code was not looked into. The Qwen profiles keep their kernels,
   some of which spill, and have not shown it.
 
-## 66. Still open
+## 66. Upstream up to 7406070 (2026-12-27)
+
+61 commits merged, the authors' kept: releases 0.2.4 and 0.2.5 and what followed. What upstream brought is listed in
+[changes-from-upstream.md](changes-from-upstream.md#on-upstream-up-to-7406070).
+
+- **Found by reading the merge again, not by the suite:** upstream refuses every GGUF above one GPU, which stopped the
+  Q8_0 of Qwen4-35B-A3B on two cards; an EXL3 repack of Qwen4 with its tokenizer at the root no longer loaded; a source
+  tree mounted over the image had no compiled host module. All three work again, with a test each.
+- **Found by the suite:** the early page lock took upstream's shared banks for mappings of its own; four tests had
+  to follow the merged code.
+- **Found by starting each model:** Mistral 5 Nano ended its server at the first long prompt on two cards. The layers
+  now hold upstream's parallel group, which has no exchange between two ranks; that path asks the engine's
+  communicator again, with a test.
+- **Checked:**
+  - The CPU suite: 2,899 pass, none fails, and no test that passed before is skipped. The kernel, layer and attention
+    tests on the cards: 3,192 pass (3,095 before), the same 9 fail before and after (kernels for NVIDIA cards, ggml
+    batch sizes gfx1100 has no kernel for, ties in a top-k, one rounding).
+  - Token ids of 596 rendered conversations a checkpoint: the same, but for `reasoning_effort` on Qwen4.
+  - Qwen4-35B-A3B NVFP4 on `xtx-xt-4x262k`: 12 of 12 greedy answers identical, 242.9 tok/s on average against 243.5; a
+    255,437-token read at 6,659 tok/s against 6,579 and the turn after it, the same texts.
+  - Its Q8_0 GGUF: 12 of 12 identical, 172.4 against 166.0; the read at 6,277 tok/s against 6,201. The answers after that
+    read differ, as they do between two starts of the build before the merge.
+  - Qwen3.8-Flash-Next EXL3 3.05 bpw on `xtx-xt-4x262k`: 14 of 14 identical, a 255,420-token read and the turn after
+    it included, 153.2 tok/s against 152.1.
+  - Mistral 5 Nano on `mistral5-nano-xtx-xt-4x262k`: 12 of 12 identical, 145.9 tok/s against 146.5 and 147.4 (two
+    starts). After a 236,390-token read the two starts of the build before the merge differ from each other; the merge
+    gives the text of the second.
+  - decider-4b (text, a 5,205-token state, an image): the same probabilities to the last digit.
+- **Not started on the merge:** ERNIE 5.5 Flash and the NVFP4 checkpoint of Qwen3.8-Flash-Next; only their tests ran.
+
+## 67. Still open
 
 - Qwen4-35B-A3B: two numerically different runs route 30-40 % of a layer's positions to another set of experts
   (section 56: a flat router, bf16 logits tied between the eighth and the ninth expert), which is where the floor of

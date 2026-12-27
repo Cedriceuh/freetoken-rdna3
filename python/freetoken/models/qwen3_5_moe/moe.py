@@ -39,11 +39,11 @@ class _SharedExpert(BaseOP):
             quant_config=config.quant, prefix=f"{prefix}.down_proj",
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, *, reduce: bool = True) -> torch.Tensor:
         act = self._gate_up_act_int8(x) if _ACT_IN_GEMV else None
         if act is None:
             act = silu_and_mul(self.gate_up_proj.forward(x))
-        return self.down_proj.forward(act)
+        return self.down_proj.forward(act, reduce=reduce)
 
     def _gate_up_act_int8(self, x: torch.Tensor) -> torch.Tensor | None:
         """Int8 decode rows: the gate | up GEMV applies silu_and_mul as it stores (FREETOKEN_SHARED_ACT_IN_GEMV), the

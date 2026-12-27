@@ -27,7 +27,20 @@ from .mp import (
     ZmqSubQueue,
 )
 from .registry import Registry
-from .torch_utils import map_ahead, note_vram_release_race, nvtx_annotate, prime_streams, release_cached_vram, side_stream, torch_dtype
+from .torch_utils import (
+    aux_stream,
+    float_dtype_name,
+    if_runs_in_parallel,
+    limit_torch_threads,
+    map_ahead,
+    maybe_run_parallel,
+    note_vram_release_race,
+    nvtx_annotate,
+    prime_streams,
+    release_cached_vram,
+    side_stream,
+    torch_dtype,
+)
 
 __all__ = [
     "cached_load_hf_config",
@@ -55,10 +68,15 @@ __all__ = [
     "torch_dtype",
     "map_ahead",
     "note_vram_release_race",
+    "float_dtype_name",
     "nvtx_annotate",
     "prime_streams",
     "release_cached_vram",
     "side_stream",
+    "aux_stream",
+    "if_runs_in_parallel",
+    "maybe_run_parallel",
+    "limit_torch_threads",
     "Registry",
     "ZmqPushQueue",
     "ZmqPullQueue",

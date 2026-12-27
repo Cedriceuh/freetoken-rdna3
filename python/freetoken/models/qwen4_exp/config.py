@@ -7,6 +7,9 @@ from typing import Any, Tuple
 
 import torch
 
+from freetoken.distributed import ParallelGroup
+from freetoken.distributed.plan import validate_split_expert_checkpoint
+from freetoken.env import ENV
 from freetoken.layers.quantization import QuantConfig
 from freetoken.models.config import (
     mrope_layout_from_rope_params,
@@ -47,6 +50,8 @@ class Qwen4ExpArgs:
     image_token_id: int | None = None
     # GGUF stores ssm_out with its value-head columns in llama.cpp's tiled order
     gdn_out_heads_tiled: bool = False
+    # a DFlash tap of layer i merges that layer's output streams with layer i+1's attention mix when True, with a plain mean when False
+    dflash_tap_via_attn_mix: bool = False
 
     @property
     def index_topk_blocks(self) -> int:
@@ -232,6 +237,10 @@ def parse_config(hf_config: Any) -> ModelConfig:
     if isinstance(eos_token_id, (list, tuple)):
         eos_token_id = eos_token_id[0]
 
+    tap_via_attn_mix = ENV.DFLASH_TAP_VIA_ATTN_MIX.value
+    if tap_via_attn_mix is None:
+        # the Qwen4 DFlash drafts are trained on attention-mix taps, the Qwen3.8 ones on stream means
+        tap_via_attn_mix = getattr(hf_config, "model_type", None) == "qwen4_moe"
     qwen4_args = Qwen4ExpArgs(
         hidden_size=text.hidden_size,
         hc_count=int(text.hc_count),
@@ -251,6 +260,7 @@ def parse_config(hf_config: Any) -> ModelConfig:
         index_budget=int(text.indexer_budget),
         index_ratio=int(text.indexer_compress_ratio),
         image_token_id=getattr(hf_config, "image_token_id", None),
+        dflash_tap_via_attn_mix=tap_via_attn_mix,
     )
 
     return ModelConfig(
@@ -288,4 +298,44 @@ def parse_config(hf_config: Any) -> ModelConfig:
     )
 
 
-__all__ = ["PLE_CONV_STATE", "PLE_NGRAM_STATE", "Qwen4ExpArgs", "parse_config", "ple_slot_states"]
+def validate_parallel(tp: ParallelGroup, model_config: ModelConfig, model_path: str | None = None) -> None:
+    if tp.size == 1:
+        return
+    if model_config.is_multimodal:
+        raise ValueError("Qwen3.8 tensor parallelism requires --text-model-only")
+    if model_config.expert_quant != "nvfp4" or model_config.qwen4_args.gdn_out_heads_tiled:
+        raise ValueError("Qwen3.8 tensor parallelism requires the original NVFP4 safetensors checkpoint")
+    if model_path is not None:
+        validate_split_expert_checkpoint(model_path)
+
+    gdn = model_config.linear_attention_group()
+    axes = {
+        "QSA query heads": model_config.num_qo_heads,
+        "QSA KV heads": model_config.num_kv_heads,
+        "GDN key heads": gdn.num_key_heads,
+        "GDN value heads": gdn.num_value_heads,
+        "vocabulary": model_config.vocab_size,
+        "shared expert": model_config.shared_expert_intermediate_size,
+        "routed expert": model_config.moe_intermediate_size,
+    }
+    for name, width in axes.items():
+        if width % tp.size:
+            raise ValueError(f"Qwen3.8 cannot split {name} ({width}) over TP={tp.size}")
+
+    quant = model_config.quant
+    if quant is not None:
+        for layer in range(model_config.num_layers):
+            prefix = f"model.layers.{layer}"
+            projections = (
+                ("linear_attn.in_proj", "linear_attn.in_proj_qkvz", "linear_attn.in_proj_ba", "linear_attn.out_proj")
+                if model_config.is_linear_layer(layer)
+                else ("self_attn.qkv_proj", "self_attn.o_proj")
+            )
+            for name in (*projections, "mlp.shared_expert.gate_up_proj", "mlp.shared_expert.down_proj"):
+                if quant.scheme_for(f"{prefix}.{name}") is not None:
+                    raise ValueError(f"Qwen3.8 tensor parallelism requires unquantized {prefix}.{name}")
+        if any(quant.scheme_for(name) is not None for name in ("model.embed_tokens", "lm_head")):
+            raise ValueError("Qwen3.8 tensor parallelism requires unquantized embedding and LM head weights")
+
+
+__all__ = ["PLE_CONV_STATE", "PLE_NGRAM_STATE", "Qwen4ExpArgs", "parse_config", "ple_slot_states", "validate_parallel"]

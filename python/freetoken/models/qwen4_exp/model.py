@@ -37,6 +37,7 @@ from freetoken.models.qwen3_vl.vision import Qwen3VLVisionModel, QwenVLVisionMix
 
 if TYPE_CHECKING:
     from freetoken.core import Batch
+    from freetoken.models.blocks import FeatureSink
     from freetoken.models.config import ModelConfig
 
 
@@ -120,10 +121,13 @@ class Qwen4ExpDecoderLayer(BaseOP):
         )
 
     @nvtx_annotate("Layer_{}", layer_id_field="_layer_id")
-    def forward(self, hidden: torch.Tensor, batch: Batch) -> torch.Tensor:
+    def forward(self, hidden: torch.Tensor, batch: Batch, features: FeatureSink | None = None) -> torch.Tensor:
+        """``features`` takes this layer's attention mix as the tap of the layer before (``tap_via_attn_mix``)."""
         if self.ple is not None:
             hidden = _add_ple(hidden, self.ple, batch)
         block_input, inject = self.attn_hyper_connection.mix(hidden)
+        if features is not None:
+            features.layer_output(self._layer_id - 1, block_input)
         if self._is_linear:
             block_output = self.linear_attn.forward(block_input)
         else:
@@ -171,6 +175,7 @@ class Qwen4ExpDecoderLayer(BaseOP):
 class Qwen4ExpModel(BaseOP):
     def __init__(self, config: ModelConfig, *, prefix: str = "model") -> None:
         self.hc_count = config.qwen4_args.hc_count
+        self.tap_via_attn_mix = config.qwen4_args.dflash_tap_via_attn_mix
         self.embed_tokens = VocabParallelEmbedding(
             num_embeddings=config.vocab_size,
             embedding_dim=config.hidden_size,
@@ -205,6 +210,8 @@ class Qwen4ExpModel(BaseOP):
         features = getattr(batch, "features", None)
         wanted = features.wanted_layers if features is not None else ()
         layers = self.layers.op_list
+        if self.tap_via_attn_mix:
+            assert len(layers) - 1 not in wanted, "the last layer has no next layer to tap"
         carry = []
         if _FUSED_HC_NORM and hidden.is_cuda and not wanted:
             for i, layer in enumerate(layers):
@@ -216,6 +223,9 @@ class Qwen4ExpModel(BaseOP):
         else:
             # a draft that reads layer outputs (upstream's DFlash) gets them from the plain per-layer forward
             for i, layer in enumerate(layers):
+                if self.tap_via_attn_mix:
+                    hidden = layer.forward(hidden, batch, features if i - 1 in wanted else None)
+                    continue
                 hidden = layer.forward(hidden, batch)
                 if i in wanted:
                     features.layer_output(i, hidden, num_streams=self.hc_count)

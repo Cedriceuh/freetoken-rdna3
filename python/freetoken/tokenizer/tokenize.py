@@ -1,12 +1,9 @@
 from __future__ import annotations
 
-import importlib.util
 import json
-import os
 import threading
 from copy import deepcopy
-from types import ModuleType
-from typing import TYPE_CHECKING, Any, List
+from typing import TYPE_CHECKING, Any, Callable, List
 
 import torch
 from freetoken.message import TokenizeMsg, UserMsg
@@ -28,38 +25,22 @@ from .inline_system import has_inline_system, normalize_inline_system, probe_inl
 from .prefix_cache import PromptPrefixCache
 from .qwen4_chat import SegmentEncoder, is_qwen4_protocol
 from .qwen4_chat import segments as qwen4_segments
+from .renderers import JinjaRenderer, select_renderer
 
 logger = init_logger(__name__)
-
-
-def resolve_thinking_mode(chat_template_kwargs: dict[str, Any] | None, tools: Any | None) -> str:
-    """Resolve the thinking mode (``"thinking"`` or ``"chat"``) for a chat request.
-
-    The single source of truth for this decision: the encode side
-    (``_apply_dsv4_chat_encoder`` below) uses it to pick the prompt the model
-    sees, and the frontend parse side (``server/openai_api.py``) imports it to
-    decide whether the model's output begins inside a reasoning block. Keeping
-    one implementation prevents the two sides from disagreeing. Thinking is on
-    when tools are offered (dsv4 only emits well-formed tool calls in thinking
-    mode) or when the caller requests it via ``chat_template_kwargs``.
-    """
-    ctk = chat_template_kwargs or {}
-    mode = str(ctk.get("thinking_mode") or "chat")
-    if tools or ctk.get("enable_thinking") or ctk.get("thinking"):
-        mode = "thinking"
-    if mode not in ("chat", "thinking"):
-        mode = "chat"
-    return mode
 
 
 _EFFORT_PROBE_MESSAGES = [{"role": "user", "content": "ping"}]
 
 
 class TokenizeManager:
-    def __init__(self, tokenizer: PreTrainedTokenizerBase, mm_processor: MMProcessor | None = None) -> None:
+    def __init__(
+        self, tokenizer: PreTrainedTokenizerBase, mm_processor: MMProcessor | None = None, *, tokenizer_mode: str = "auto"
+    ) -> None:
         self.tokenizer = tokenizer
         self.mm_processor = mm_processor  # None: the model takes no images
-        self._dsv4_encoder = _load_dsv4_encoder_if_needed(tokenizer)
+        # The server passes the mode it resolved once; "auto" can only read name_or_path, which GGUF tokenizers lack
+        self.renderer = select_renderer(tokenizer, tokenizer_mode)
         self._effort_profile: EffortProfile | None = None
         self._thinking_profile: ThinkingProfile | None = None
         self._effort_lock = threading.Lock()
@@ -67,44 +48,39 @@ class TokenizeManager:
         self._inline_system_lock = threading.Lock()
         self._inline_system_modes: dict[str, str] = {}
         self._prefix_cache = PromptPrefixCache(tokenizer)
-        # Qwen4's protocol: message text is encoded apart from the control tokens (qwen4_chat.py)
-        self._qwen4 = SegmentEncoder(tokenizer) if is_qwen4_protocol(tokenizer) else None
+        # Qwen4's protocol: the segments of the renderer's encoder, their tokens reused from one prompt to the next
+        # (qwen4_chat.py)
+        self._qwen4 = SegmentEncoder(tokenizer) if tokenizer_mode != "hf" and is_qwen4_protocol(tokenizer) else None
 
     def tokenize(self, msgs: List[TokenizeMsg]) -> List[UserMsg]:
         results: List[UserMsg] = []
         # TODO: batch tokenization
         for msg in msgs:
-            if self._qwen4 is not None and isinstance(msg.text, list):
-                messages, tools, kwargs = self._prepared(msg)
-                input_ids = self._qwen4.encode(qwen4_segments(messages, tools, **self._qwen4_kwargs(kwargs)))
-                results.append(self._user_msg(msg, input_ids))
-                continue
-            prompt = self.render_prompt(msg)
-            # A jinja chat template owns every special token (HF's apply_chat_template
-            # tokenizes with add_special_tokens=False for the same reason): tokenizers
-            # that auto-add bos (muse-glimmer's, llama's) would otherwise double it --
-            # the template already rendered one. Raw-string prompts and the dsv4
-            # encoder path keep the default.
-            templated = isinstance(msg.text, list) and self._dsv4_encoder is None
-            if templated and self._prefix_cache.usable:
-                # the same tokens, the conversation's earlier prompt reused up to its last turn start
-                input_ids = self._prefix_cache.encode(prompt)
+            images = msg.images
+            if isinstance(msg.text, list):
+                messages, kwargs, images = self._chat_inputs(msg)
+                input_ids = self._chat_ids(messages, msg.tools, kwargs, images)
             else:
-                input_ids: torch.Tensor = (  # type: ignore
-                    self.tokenizer.encode(
-                        prompt, return_tensors="pt", add_special_tokens=not templated
-                    )
-                )
-                input_ids = input_ids.view(-1).to(torch.int32)
-            results.append(self._user_msg(msg, input_ids))
+                input_ids = torch.tensor(self.tokenizer.encode(msg.text), dtype=torch.int32)
+            results.append(self._user_msg(msg, input_ids, images))
         return results
 
-    def _user_msg(self, msg: TokenizeMsg, input_ids: torch.Tensor) -> UserMsg:
-        if not msg.images:
+    def _chat_ids(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, kwargs: dict[str, Any],
+                  images: list[bytes] | None) -> torch.Tensor:
+        """The renderer's tokens, with those of the conversation's earlier prompt reused where they are the same."""
+        if self._qwen4 is not None:
+            return self._qwen4.encode(qwen4_segments(messages, tools, **self._qwen4_kwargs(kwargs)))
+        if isinstance(self.renderer, JinjaRenderer) and self._prefix_cache.usable:
+            # up to its last turn start
+            return self._prefix_cache.encode(self.renderer.render_text(messages, tools, kwargs, images=images))
+        return torch.tensor(self.renderer.render_ids(messages, tools, kwargs, images=images), dtype=torch.int32)
+
+    def _user_msg(self, msg: TokenizeMsg, input_ids: torch.Tensor, images: list[bytes] | None) -> UserMsg:
+        if not images:
             return UserMsg(uid=msg.uid, input_ids=input_ids, sampling_params=msg.sampling_params)
         if self.mm_processor is None:
             raise ValueError("image input is not supported for this model")
-        mm = self.mm_processor.apply(input_ids, msg.images)
+        mm = self.mm_processor.apply(input_ids, images)
         return UserMsg(
             uid=msg.uid,
             input_ids=mm.input_ids,
@@ -122,19 +98,23 @@ class TokenizeManager:
     def render_prompt(self, msg: TokenizeMsg) -> str:
         """The template/encoder half of ``tokenize``, exposed so the frontend can
         validate a request before committing an SSE stream. Sanitizes
-        ``reasoning_effort`` first: every render path (worker, frontend
-        validation, count_tokens) must quantize identically."""
+        ``reasoning_effort`` first (or runs the renderer's ``prepare_request``):
+        every render path (worker, frontend validation, count_tokens) must
+        resolve it identically."""
         if not isinstance(msg.text, list):
             return msg.text
-        messages, tools, kwargs = self._prepared(msg)
-        return self._render(messages, tools, kwargs, images=msg.images)
+        messages, kwargs, images = self._chat_inputs(msg)
+        return self._render(messages, msg.tools, kwargs, images=images)
 
-    def _prepared(self, msg: TokenizeMsg) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None, dict[str, Any]]:
-        """The (messages, tools, template kwargs) a chat request renders with."""
-        kwargs = self._sanitize_effort(msg.chat_template_kwargs or {})
-        if kwargs.get("enable_thinking") is False:
-            kwargs = thinking_off_kwargs(kwargs, self.thinking_profile())
-        messages = msg.text
+    def _chat_inputs(self, msg: TokenizeMsg) -> tuple[list[dict[str, Any]], dict[str, Any], list[bytes] | None]:
+        images = msg.images
+        if self.renderer.resolves_effort:
+            messages, kwargs = self.renderer.prepare_request(msg.text, msg.chat_template_kwargs)
+        else:
+            messages = msg.text
+            kwargs = self._sanitize_effort(msg.chat_template_kwargs or {})
+            if kwargs.get("enable_thinking") is False:
+                kwargs = thinking_off_kwargs(kwargs, self.thinking_profile())
         if msg.inline_system_policy is not None:
             if msg.inline_system_policy not in ("auto", "preserve", "fold"):
                 raise ValueError(f"invalid inline system policy: {msg.inline_system_policy}")
@@ -143,7 +123,11 @@ class TokenizeManager:
                 if mode == "auto":
                     mode = self.inline_system_mode(msg.tools, kwargs)
                 messages = normalize_inline_system(messages, mode)
-        return messages, msg.tools, kwargs
+                # A system message moved past tool results can join runs that prepare_request orders by call, so order them again
+                messages, images = reorder_with_images(
+                    messages, images, lambda m: self.renderer.prepare_request(m, msg.chat_template_kwargs)[0]
+                )
+        return messages, kwargs, images
 
     def inline_system_mode(self, tools: list[dict] | None, kwargs: dict[str, Any]) -> str:
         key = json.dumps([tools, kwargs], sort_keys=True)
@@ -167,36 +151,9 @@ class TokenizeManager:
     ) -> str:
         """Raw render, no effort sanitation — the probe needs unsupported values
         to actually reach the template so rejection is observable."""
-        if self._dsv4_encoder is not None:
-            return _apply_dsv4_chat_encoder(
-                self._dsv4_encoder, messages, tools, chat_template_kwargs, images=images
-            )
         if self._qwen4 is not None:
             return "".join(text for text, _ in qwen4_segments(messages, tools, **self._qwen4_kwargs(chat_template_kwargs)))
-        if any(m.get("role") == "developer" for m in messages):
-            # OpenAI's "developer" is the newer spelling of "system". Templates that do not
-            # name it drop it, raise on it, or render it as a role the model never saw.
-            if "developer" not in str(self.tokenizer.chat_template):
-                messages = [{**m, "role": "system"} if m.get("role") == "developer" else m for m in messages]
-        # Broadcast the effort in every spelling the ecosystem's templates read
-        # (muse-glimmer grades ``reasoning_strength``; Jinja ignores undeclared
-        # variables) -- the same rule the thinking toggles use. An explicit
-        # caller-provided spelling wins over the broadcast.
-        if "reasoning_effort" in chat_template_kwargs:
-            chat_template_kwargs = dict(chat_template_kwargs)
-            chat_template_kwargs.setdefault(
-                "reasoning_strength", chat_template_kwargs["reasoning_effort"]
-            )
-        if tools is not None:
-            chat_template_kwargs = {**chat_template_kwargs, "tools": tools}
-        prompt = self.tokenizer.apply_chat_template(
-            messages,
-            tokenize=False,
-            add_generation_prompt=True,
-            **chat_template_kwargs,
-        )
-        assert isinstance(prompt, str)
-        return prompt
+        return self.renderer.render_text(messages, tools, chat_template_kwargs, images=images)
 
     def effort_profile(self) -> EffortProfile:
         """The checkpoint's effort vocabulary, probed on first use and cached
@@ -250,113 +207,30 @@ class TokenizeManager:
         return sanitized
 
 
-def _load_dsv4_encoder_if_needed(tokenizer: PreTrainedTokenizerBase) -> ModuleType | None:
-    if getattr(tokenizer, "chat_template", None):
-        return None
-    model_path = getattr(tokenizer, "name_or_path", None) or getattr(tokenizer, "_name_or_path", "")
-    if not model_path:
-        return None
-    # DeepSeek-V4 ships encoding/encoding_dsv4.py, V4.1 encoding/encoding.py; same encode_messages contract
-    encoder_path = next(
-        (p for p in (os.path.join(str(model_path), "encoding", name) for name in ("encoding_dsv4.py", "encoding.py")) if os.path.isfile(p)),
-        None,
-    )
-    if encoder_path is None:
-        return None
-    spec = importlib.util.spec_from_file_location("encoding_dsv4", encoder_path)
-    if spec is None or spec.loader is None:
-        return None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    if not hasattr(module, "encode_messages"):
-        return None
-    return module
+def reorder_with_images(
+    messages: list[dict[str, Any]],
+    images: list[bytes] | None,
+    reorder: Callable[[list[dict[str, Any]]], list[dict[str, Any]]],
+) -> tuple[list[dict[str, Any]], list[bytes] | None]:
+    """``reorder(messages)``, with ``images`` permuted to stay with the image parts they fill."""
+    parts = image_parts(messages)
+    if not images or len(parts) != len(images):
+        return reorder(messages), images
+    tag = "freetoken_image_index"
+    for k, part in enumerate(parts):
+        part[tag] = k
+    try:
+        messages = reorder(messages)
+        order = [part.pop(tag) for part in image_parts(messages)]
+    finally:
+        for part in parts:
+            part.pop(tag, None)
+    return messages, [images[k] for k in order]
 
 
-def _apply_dsv4_chat_encoder(
-    encoder: ModuleType,
-    messages: list[dict],
-    tools: list[dict] | None,
-    chat_template_kwargs: dict,
-    *, images: list[bytes] | None = None,
-) -> str:
-    rendered_messages = [dict(message) for message in messages]
-    image_data = iter(images) if images is not None else None
-    for message in rendered_messages:
-        if isinstance(message.get("content"), list):
-            content = []
-            for part in message["content"]:
-                if isinstance(part, dict) and part.get("type") == "image":
-                    # Prerender still has refs; the tokenizer worker receives fetched bytes.
-                    # The checkpoint encoder validates sources even when rendering only text.
-                    ref = part.get("freetoken_ref")
-                    if image_data is not None:
-                        try:
-                            part = {"type": "image", "data": next(image_data)}
-                        except StopIteration:
-                            raise ValueError("image blocks outnumber fetched images") from None
-                    elif ref is not None:
-                        key = "data" if ref["kind"] == "b64" else "url"
-                        part = {"type": "image", key: ref["data"]}
-                content.append(part)
-            message["content"] = content
-        if message.get("tool_calls"):
-            message["tool_calls"] = _dsv4_tool_calls(message["tool_calls"])
-    if tools:
-        _attach_tools_to_dsv4_messages(rendered_messages, tools)
-
-    # No effort filtering here: the caller sanitized already, and the probe
-    # needs raw values to reach the encoder's own validation.
-    return encoder.encode_messages(
-        rendered_messages,
-        thinking_mode=resolve_thinking_mode(chat_template_kwargs, tools),
-        reasoning_effort=chat_template_kwargs.get("reasoning_effort"),
-    )
-
-
-def _dsv4_tool_calls(tool_calls: list[dict]) -> list[dict]:
-    """The dsv4 encoder's contract is ``function.arguments`` = JSON-object STRING
-    (it json.loads then iterates .items()); a dict (what ``render_messages``
-    produces for Jinja templates) trips its bare-except fallback, which wraps the
-    whole payload in a bogus parameter literally named ``arguments``. Re-serialize
-    here. Copies each tool-call dict: the outer message copy is shallow, so these
-    are shared with the caller."""
-    rendered = []
-    for tc in tool_calls:
-        tc = dict(tc)
-        fn = dict(tc.get("function") or {})
-        fn["arguments"] = _dsv4_arguments_str(fn.get("arguments"))
-        tc["function"] = fn
-        rendered.append(tc)
-    return rendered
-
-
-def _dsv4_arguments_str(arguments: Any) -> str:
-    """Missing/empty means no arguments (vLLM parity); anything else that is not
-    a JSON object is rejected -- ValueError becomes a per-request "could not
-    encode request" error, never a worker crash -- matching sglang's
-    validate-then-400. A non-object would otherwise raise uncaught in the
-    encoder's .items() or be wrapped as garbage."""
-    if arguments is None or (isinstance(arguments, str) and not arguments.strip()):
-        return "{}"
-    if isinstance(arguments, dict):
-        return json.dumps(arguments, ensure_ascii=False)
-    shown = f"{arguments!r:.200}"
-    if isinstance(arguments, str):
-        try:
-            parsed = json.loads(arguments)
-        except json.JSONDecodeError as err:
-            raise ValueError(
-                f"tool call function.arguments must be valid JSON, got {shown}"
-            ) from err
-        if isinstance(parsed, dict):
-            return arguments
-    raise ValueError(f"tool call function.arguments must be a JSON object, got {shown}")
-
-
-def _attach_tools_to_dsv4_messages(messages: list[dict], tools: list[dict]) -> None:
-    for message in messages:
-        if message.get("role") == "system":
-            message["tools"] = tools
-            return
-    messages.insert(0, {"role": "system", "content": "", "tools": tools})
+def image_parts(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        part
+        for message in messages if isinstance(message.get("content"), list)
+        for part in message["content"] if isinstance(part, dict) and part.get("type") == "image"
+    ]

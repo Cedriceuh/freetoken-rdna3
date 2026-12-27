@@ -13,7 +13,8 @@ model spelled with ordinary tokens (an argument that greps for </think>) gets MA
 tool-call parsers, which read text, take the control tokens only; the server strips the mark from what it sends
 (unmark()).
 
-FREETOKEN_QWEN4_SEGMENTS=0: the flat template string and unguarded output, as before.
+FREETOKEN_QWEN4_SEGMENTS=0: the renderer's own copy of the release's encoder (renderers/qwen4.py), without the reuse of a
+prompt's leading tokens, and unguarded output. --tokenizer-mode hf: the template's flat string.
 """
 
 from __future__ import annotations

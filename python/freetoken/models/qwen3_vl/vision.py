@@ -64,15 +64,15 @@ def _apply_vision_rope(
 
 
 class VisionAttention(BaseOP):
+    # the tower stays whole on every rank under --tp: each rank encodes the images it serves
     def __init__(self, vc: VisionConfig, *, quant_config: QuantConfig | None = None, prefix: str = ""):
         self.num_heads = vc.num_heads
         self.head_dim = vc.hidden_size // vc.num_heads
+        h = vc.hidden_size
         self.qkv = LinearReplicated(
-            vc.hidden_size, 3 * vc.hidden_size, has_bias=True, quant_config=quant_config, prefix=f"{prefix}.qkv"
+            h, 3 * h, has_bias=True, output_sizes=[h, h, h], quant_config=quant_config, prefix=f"{prefix}.qkv",
         )
-        self.proj = LinearReplicated(
-            vc.hidden_size, vc.hidden_size, has_bias=True, quant_config=quant_config, prefix=f"{prefix}.proj"
-        )
+        self.proj = LinearReplicated(h, h, has_bias=True, quant_config=quant_config, prefix=f"{prefix}.proj")
 
     def attend(
         self, qkv: torch.Tensor, cache: torch.Tensor, positions: torch.Tensor, lengths: List[int]

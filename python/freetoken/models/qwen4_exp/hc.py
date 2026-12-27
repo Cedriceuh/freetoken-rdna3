@@ -74,7 +74,7 @@ class GroupedPlusOneRMSNorm(BaseOP):
 class GatedResidual(BaseOP):
     """One hyper-connection block: ``mix`` reads the residual streams, ``combine`` writes a block output back.
 
-    Frozen API (HF ``Qwen4ExpTextGatedResidual``, formulas at modeling_qwen4_exp.py:959-969)::
+    API (HF ``Qwen4ExpTextGatedResidual``, formulas at modeling_qwen4_exp.py:959-969)::
 
         x, s = hc.mix(R)          # R [T, hc_count*hidden] -> x [T, hidden], s [T, hc_count] or None
         y    = block(x)           # attention / GDN / MoE, plain [T, hidden] -> [T, hidden]
@@ -95,7 +95,8 @@ class GatedResidual(BaseOP):
     Weight keys (checkpoint names, prefix stripped): ``hc_norm.weight``,
     ``input_mix_weight_down_block_inject.weight`` (loader: concat of
     ``input_mix_weight_down`` [lowrank, hc*hidden], ``block_inject_weight`` [hc_count, hc*hidden]
-    and ``pad`` zero rows), ``input_mix_weight_up.weight``.
+    and ``pad`` zero rows), ``input_mix_weight_up.weight``. When the checkpoint stores the two parts with different schemes (int8 down
+    rows, bf16 inject) they stay two linears, ``input_mix_weight_down`` and ``block_inject_weight`` (``inject_apart``).
 
     Launch budget on CUDA: ``mix`` is 3 kernels around 2 GEMMs (on int8 decode rows, the norm and 2
     GEMVs), ``combine`` is 1.
@@ -109,7 +110,18 @@ class GatedResidual(BaseOP):
         self.use_combine = use_combine
         width = args.ple_state_width
         self.hc_norm = GroupedPlusOneRMSNorm(width, config.rms_norm_eps, self.hc_count)
-        if use_combine:
+        self.inject_apart = use_combine and inject_apart(config.quant, prefix)
+        if self.inject_apart:
+            self.pad_size = 0
+            self.input_mix_weight_down = LinearReplicated(
+                width, self.lowrank, has_bias=False,
+                quant_config=config.quant, prefix=f"{prefix}.input_mix_weight_down",
+            )
+            self.block_inject_weight = LinearReplicated(
+                width, self.hc_count, has_bias=False,
+                quant_config=config.quant, prefix=f"{prefix}.block_inject_weight",
+            )
+        elif use_combine:
             # 16-row alignment for the merged skinny GEMM (vLLM hyperconnection.py:98)
             self.pad_size = (-(self.lowrank + self.hc_count)) % 16
             self.input_mix_weight_down_block_inject = LinearReplicated(
@@ -132,6 +144,8 @@ class GatedResidual(BaseOP):
         """Run the down GEMM and split off the raw inject logits; the pad columns are dropped."""
         if not self.use_combine:
             return self.input_mix_weight_down.forward(rn), None
+        if self.inject_apart:
+            return self.input_mix_weight_down.forward(rn), self.block_inject_weight.forward(rn)
         down = self.input_mix_weight_down_block_inject.forward(rn)
         # both slices keep unit inner stride, so the kernels read them without a copy
         return down[:, : self.lowrank], down[:, self.lowrank : self.lowrank + self.hc_count]
@@ -153,7 +167,7 @@ class GatedResidual(BaseOP):
         the up GEMV reads them in place and mixes its gates into the streams as it goes (FREETOKEN_HC_MIX_IN_GEMV), the
         same bits, two kernels less per hyper-connection; None otherwise."""
         if not (_HC_SILU_EPILOGUE and rn.is_cuda and rn.dim() == 2 and rn.dtype is torch.bfloat16
-                and rn.stride(-1) == 1):
+                and rn.stride(-1) == 1 and not self.inject_apart):
             return None
         from freetoken.kernel.triton.int8_gemv import (ROWS_MAX, gemv_int8, gemv_int8_hc_down_mix, gemv_int8_hc_mix,
                                                        rows_max)
@@ -226,4 +240,11 @@ class GatedResidual(BaseOP):
         return self._combine_torch(R, y, s)
 
 
-__all__ = ["GatedResidual", "GroupedPlusOneRMSNorm", "grouped_plus_one_rms_norm"]
+def inject_apart(quant, prefix: str) -> bool:
+    """Whether a layer's HC keeps ``input_mix_weight_down`` and ``block_inject_weight`` as two linears: its quant config gives them schemes one linear cannot hold."""
+    if quant is None:
+        return False
+    return quant.scheme_for(f"{prefix}.input_mix_weight_down") != quant.scheme_for(f"{prefix}.block_inject_weight")
+
+
+__all__ = ["GatedResidual", "GroupedPlusOneRMSNorm", "grouped_plus_one_rms_norm", "inject_apart"]

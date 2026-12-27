@@ -97,15 +97,8 @@ def _hip_cflags(extra: List[str], arch_list: List[str]) -> List[str]:
     return DEFAULT_HIP_CFLAGS + extra + [f"--offload-arch={arch}" for arch in arch_list]
 
 
-@cache
-def _rocm_link_flags() -> List[str]:
-    """Make ROCm's runtime library discoverable to JIT link commands.
-
-    Traditional ROCm installs provide ``libamdhip64.so`` under ``$ROCM_HOME/lib``.
-    ROCm 7.14 Python SDK images only provide the versioned soname, while TVM-FFI
-    still links with ``-lamdhip64``. Supply a cache-local unversioned symlink via
-    an explicit linker search path without modifying the Python environment.
-    """
+def _rocm_homes() -> List[pathlib.Path]:
+    """Candidate ROCm SDK roots, most specific first."""
     candidates: list[pathlib.Path] = []
     if os.getenv("ROCM_HOME"):
         candidates.append(pathlib.Path(os.environ["ROCM_HOME"]))
@@ -120,8 +113,19 @@ def _rocm_link_flags() -> List[str]:
     if spec and spec.submodule_search_locations:
         candidates.append(pathlib.Path(next(iter(spec.submodule_search_locations))))
     candidates.append(pathlib.Path("/opt/rocm"))
+    return list(dict.fromkeys(candidates))
 
-    for rocm_home in dict.fromkeys(candidates):
+
+@cache
+def _rocm_link_flags() -> List[str]:
+    """Make ROCm's runtime library discoverable to JIT link commands.
+
+    Traditional ROCm installs provide ``libamdhip64.so`` under ``$ROCM_HOME/lib``.
+    ROCm 7.14 Python SDK images only provide the versioned soname, while TVM-FFI
+    still links with ``-lamdhip64``. Supply a cache-local unversioned symlink via
+    an explicit linker search path without modifying the Python environment.
+    """
+    for rocm_home in _rocm_homes():
         library_dir = rocm_home / "lib"
         unversioned = library_dir / "libamdhip64.so"
         link_dir = library_dir

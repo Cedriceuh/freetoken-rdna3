@@ -28,6 +28,7 @@ Qwen3.8-Flash-Next (`qwen3_coder`, `qwen3`), picked automatically; `reasoning_ef
 `chat_template_kwargs: {"enable_thinking": false}` work as the checkpoint's chat template defines them. A request
 whose `chat_template_kwargs` already names a thinking setting (`enable_thinking`, as some clients always send) is
 rendered with those alone: its effort then goes inside them, `"reasoning_effort": "low"` beside `enable_thinking`.
+An effort of `none` or `off` turns thinking off, `ultra` means `xhigh`, and any other value is refused with HTTP 400.
 
 ## Contexts and concurrent requests
 

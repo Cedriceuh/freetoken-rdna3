@@ -7,6 +7,7 @@ import freetoken.engine.engine as engine_module
 import freetoken.kernel as kernel_module
 import freetoken.kernel.backend as kernel_backend
 import freetoken.kernel.pynccl as pynccl_module
+from freetoken.distributed import ParallelGroup, parallel_state
 from freetoken.engine.engine import Engine
 
 
@@ -46,11 +47,15 @@ def test_rocm_routes_tensor_parallel_communication_to_rccl(monkeypatch):
         "new_group",
         lambda **kwargs: calls.append(("new", kwargs)) or cpu_group,
     )
-    monkeypatch.setattr(engine_module, "enable_pynccl_distributed", reject_pynccl)
+    monkeypatch.setattr(engine_module, "create_pynccl_impl", reject_pynccl)
+    monkeypatch.setattr(engine_module.DistributedCommunicator, "plugins", [])
 
-    result = Engine._init_communication(SimpleNamespace(), _config())
+    tp = ParallelGroup(0, 2)
+    with parallel_state(tp=tp):
+        result = Engine._init_communication(SimpleNamespace(device=torch.device("cuda", 0)), _config())
 
     assert result is cpu_group
+    assert tp._impl is engine_module.DistributedCommunicator.plugins[-1]
     assert calls[0][1]["backend"] == "nccl"
     assert calls[1] == ("new", {"backend": "gloo"})
 
@@ -70,14 +75,14 @@ def test_cuda_keeps_custom_pynccl_path(monkeypatch):
     )
     monkeypatch.setattr(torch.distributed, "group", SimpleNamespace(WORLD=world_group))
     monkeypatch.setattr(torch.distributed, "new_group", reject_new_group)
-    monkeypatch.setattr(
-        engine_module,
-        "enable_pynccl_distributed",
-        lambda *args: calls.append(("pynccl", args)),
-    )
+    impl = object()
+    monkeypatch.setattr(engine_module, "create_pynccl_impl", lambda *args: calls.append(("pynccl", args)) or impl)
+    monkeypatch.setattr(engine_module.DistributedCommunicator, "plugins", [])
 
-    engine = SimpleNamespace(dtype=torch.float16)
-    result = Engine._init_communication(engine, _config())
+    tp = ParallelGroup(0, 2)
+    with parallel_state(tp=tp):
+        result = Engine._init_communication(SimpleNamespace(dtype=torch.float16), _config())
+    assert tp._impl is impl
 
     assert result is world_group
     assert calls[0][1]["backend"] == "gloo"
@@ -115,30 +120,24 @@ def test_single_rank_keeps_gloo_without_loading_pynccl(monkeypatch):
     assert calls[0][1]["backend"] == "gloo"
 
 
-def test_rocm_pynccl_loader_fails_before_linking_nccl(monkeypatch):
-    def reject_load(*_args, **_kwargs):
-        raise AssertionError("ROCm must fail before attempting to link libnccl")
-
-    monkeypatch.setattr(kernel_backend, "is_rocm", lambda: True)
-    monkeypatch.setattr(pynccl_module, "load_aot", reject_load)
-    pynccl_module._load_nccl_module.cache_clear()
-
-    with pytest.raises(RuntimeError, match="PyNCCL is NVIDIA-only"):
-        pynccl_module._load_nccl_module()
-
-    pynccl_module._load_nccl_module.cache_clear()
+@pytest.mark.skipif(torch.version.hip is None, reason="the prebuilt host module of a ROCm build")
+def test_rocm_build_has_no_pynccl():
+    pynccl_module._get_pynccl_wrapper_cls.cache_clear()
+    with pytest.raises(RuntimeError, match="has no PyNCCL"):
+        pynccl_module._get_pynccl_wrapper_cls()
 
 
 def _run_engine_rccl_rank(rank: int, world_size: int, distributed_addr: str) -> None:
     assert world_size == 2
     torch.cuda.set_device(rank)
-    engine = SimpleNamespace(dtype=torch.float32)
+    engine = SimpleNamespace(dtype=torch.float32, device=torch.device("cuda", rank))
     cpu_group = None
     try:
-        cpu_group = Engine._init_communication(
-            engine,
-            _config(rank=rank, distributed_addr=distributed_addr),
-        )
+        with parallel_state(tp=ParallelGroup(rank, world_size)):
+            cpu_group = Engine._init_communication(
+                engine,
+                _config(rank=rank, distributed_addr=distributed_addr),
+            )
         assert torch.distributed.get_backend() == "nccl"
         assert torch.distributed.get_backend(cpu_group) == "gloo"
 

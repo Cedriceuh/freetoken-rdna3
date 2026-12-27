@@ -44,7 +44,14 @@ def spec_kv_bytes_per_token(spec, config, fmt: KVFormat = NONE) -> int:
         * _local_kv_heads(spec, config)
         * spec.num_layers
     )
-    index_row_bytes = spec.index_row_bytes or spec.index_head_dim * 2
+    from freetoken.attention import AttnType
+
+    index_bytes = 2
+    if spec.attn_type is AttnType.QSA:
+        from .qsa_pool import qsa_index_bytes
+
+        index_bytes = qsa_index_bytes(config)
+    index_row_bytes = spec.index_row_bytes or spec.index_head_dim * index_bytes
     return per_token + index_row_bytes * spec.num_index_layers // spec.index_ratio
 
 

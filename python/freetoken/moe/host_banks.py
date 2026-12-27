@@ -165,7 +165,8 @@ class Prefault:
         self._work: list[tuple[int, int, int]] = []
         for g, banks in enumerate(groups):
             for b in banks:
-                if isinstance(b._buf, mmap.mmap) and not b._pinned:
+                # a bank of a shared arena (moe/shared_banks.py) has no map of its own: the fill faults its pages in
+                if isinstance(getattr(b, "_buf", None), mmap.mmap) and not b._pinned:
                     nbytes = len(b._buf)
                     self._work.extend((g, b.addr + off, min(self._STEP, nbytes - off)) for off in range(0, nbytes, self._STEP))
         if not threads or not self._work or not sys.platform.startswith("linux"):

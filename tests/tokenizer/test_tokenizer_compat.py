@@ -1,6 +1,7 @@
 """A checkpoint whose root tokenizer is a custom class (remote code) and whose conventional tokenizer sits in
 tokenizer-compat/ (Qwen4-35B-A3B) loads that copy; a tokenizer.json at the root wins."""
 
+import dataclasses
 import json
 import os
 
@@ -46,6 +47,15 @@ def test_a_root_tokenizer_wins_over_the_compat_copy(tmp_path):
     assert tok.chat_template == "root-template"
 
 
+def test_a_qwen4_repack_with_only_a_root_tokenizer_loads_it(tmp_path):
+    root = tmp_path / "ckpt"
+    _write_tokenizer(root, {"<unk>": 0, "world": 1, "hello": 2}, "root-template")
+    (root / "config.json").write_text(json.dumps({"model_type": "qwen3", "architectures": ["Qwen4MoeForConditionalGeneration"]}))
+
+    assert load_tokenizer(str(root)).encode("hello world", add_special_tokens=False) == [2, 1]
+
+
 def test_qwen4_moe_is_served_by_the_qwen4_exp_model():
     spec, ref = _MODEL_REGISTRY["Qwen4MoeForConditionalGeneration"], _MODEL_REGISTRY["Qwen4ExpForConditionalGeneration"]
-    assert spec == ref
+    # the release adds where its conventional tokenizer lives; everything else is the same family
+    assert spec == dataclasses.replace(ref, tokenizer_subfolder="tokenizer-compat")

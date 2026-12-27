@@ -146,6 +146,7 @@ def create_kv_pool(config, num_pages: int, device: torch.device, dtype: torch.dt
         num_speculative_tokens=_extra_rows(config),
         kv_format=getattr(config, "kv_format", NONE),
         num_state_rows=num_state_rows,
+        qsa_index_fp8=getattr(config, "indexer_kv_dtype", "auto") == "fp8",
     )
 
 
@@ -168,6 +169,7 @@ def create_kvcache_pool(
     num_speculative_tokens: int = 0,
     kv_format: KVFormat = NONE,
     num_state_rows: Sequence[int] = (),
+    qsa_index_fp8: bool = False,
 ) -> BaseKVCachePool:
     if model_config.has_swa_attention:
         from .hybrid_swa_pool import HybridSWAKVCache, ordered_window_states
@@ -254,6 +256,7 @@ def create_kvcache_pool(
             layer_ids=spec.layer_ids,
             mrope=model_config.model_is_mrope,
             kv_format=kv_format,
+            index_fp8=qsa_index_fp8,
         )
 
     if len(kv_specs) == 1 and kv_specs[0].attn_type == _AttnType.SDSA:

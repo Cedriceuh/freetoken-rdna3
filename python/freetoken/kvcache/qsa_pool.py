@@ -104,9 +104,12 @@ class QSAKVCache(MHAKVCache):
         layer_ids: Sequence[int] | None = None,
         mrope: bool = False,
         kv_format: KVFormat = NONE,
+        index_fp8: bool = False,
     ) -> None:
         if kv_format.name not in self.kv_formats:
             raise ValueError(f"--kv-cache-dtype {kv_format.name}: QSAKVCache only stores {sorted(self.kv_formats)}")
+        if index_fp8:
+            raise ValueError("--indexer-kv-dtype fp8: this fork's QSA kernels read compute-dtype index keys")
         if index_ratio < 1 or page_size % index_ratio != 0:
             # slot // index_ratio only names one group when a group never straddles a page.
             raise ValueError(
@@ -121,11 +124,10 @@ class QSAKVCache(MHAKVCache):
             raise ValueError(
                 f"QSA needs ring_capacity ({ring_capacity}) >= index_ratio ({index_ratio})"
             )
-        # Index keys ride the compute dtype (the model's index_k is engine-dtype). The KV cost
-        # model budgets 2 bytes per token per index layer for the slab
-        # (base.spec_kv_bytes_per_token); keep the two in lockstep.
+        # The pending ring rides the compute dtype (the model's index_k is engine-dtype). The KV cost
+        # model budgets 2 bytes per ring element (kv_cost); keep the two in lockstep.
         assert dtype.itemsize == _INDEX_DTYPE_BYTES, (
-            f"QSA index slab budgets 2 bytes/token (spec_kv_bytes_per_token); got {dtype}"
+            f"QSA pending ring budgets 2 bytes per element (kv_cost); got {dtype}"
         )
         self._index_head_dim = index_head_dim
         self._num_index_layers = num_index_layers
@@ -342,7 +344,7 @@ class QSAKVCache(MHAKVCache):
             self._num_index_layers
             * self._cmp_scratch_base
             * self._index_head_dim
-            * self._index_dtype.itemsize
+            * self._cmp_k_buffer.element_size()
         )
         return kv + slab // tokens + (_ROPE_POS_BYTES if self._mrope else 0), swa
 
@@ -416,4 +418,9 @@ class QSAKVCache(MHAKVCache):
         return self._num_req_slots
 
 
-__all__ = ["QSAKVCache"]
+def qsa_index_bytes(config) -> int:
+    """Bytes per element of the compressed index-key slab."""
+    return 1 if getattr(config, "indexer_kv_dtype", "auto") == "fp8" else _INDEX_DTYPE_BYTES
+
+
+__all__ = ["QSAKVCache", "qsa_index_bytes"]

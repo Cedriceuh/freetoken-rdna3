@@ -8,6 +8,7 @@ import torch
 
 from freetoken.utils import init_logger
 
+from . import jit
 from .utils import load_jit
 
 if TYPE_CHECKING:
@@ -16,18 +17,8 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 # ROCm: "batch" = hipMemcpyBatchAsync (HIP >= 7.1), "loop" = one hipMemcpyAsync per entry;
-# unset tries batch, then loop. The ROCm module has its own name because the AOT cache
-# may hold a "batch_memcpy" built before ROCm support (its panic stub).
+# unset tries batch, then loop. Upstream's ROCm batch copy (csrc/host/batch_memcpy.cpp) has no fallback.
 BATCH_MEMCPY_ROCM_ENV = "FREETOKEN_BATCH_MEMCPY_ROCM"
-
-
-@lru_cache(maxsize=None)
-def _jit_batch_memcpy_module() -> Module:
-    return load_jit(
-        "batch_memcpy",
-        cuda_files=["batch_memcpy.cuh"],
-        cuda_wrappers=[("batch_memcpy", "&BatchMemcpy::run")],
-    )
 
 
 @lru_cache(maxsize=None)
@@ -100,18 +91,18 @@ def _probe(fn) -> None:
 
 
 def load_batch_memcpy():
-    """Build (once), probe, and return the batch-memcpy entry point, or raise.
+    """Probe and return the batch-memcpy entry point, or raise.
 
     The 8-argument cudaMemcpyBatchAsync signature this binding uses is CUDA 13.0's
-    (12.8/12.9 had an extra failIdx parameter); gate on the torch runtime version
-    before paying for the JIT build, then verify with a real copy.
+    (12.8/12.9 had an extra failIdx parameter); gate on the torch runtime version,
+    then verify with a real copy.
     """
     if _hip_version() is not None:
         return _load_rocm()
     cuda = torch.version.cuda
     if cuda is None or tuple(int(x) for x in cuda.split(".")[:2]) < (13, 0):
         raise RuntimeError(f"cudaMemcpyBatchAsync binding requires CUDA >= 13.0 (torch built with {cuda})")
-    fn = _jit_batch_memcpy_module().batch_memcpy
+    fn = jit.host().batch_memcpy
     _probe(fn)
     return fn
 

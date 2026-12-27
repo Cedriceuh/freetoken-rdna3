@@ -1166,7 +1166,10 @@ once and retried after emptying it, with or without the MTP head and with a larg
 `HIP_VISIBLE_DEVICES` (rank 0 first), `--ulimit memlock=-1` (pinned RAM for the experts and the RAM tier) and
 `--ipc=host` (shared memory between the two ranks). `TVM_FFI_CACHE_DIR` (set by the image and `serve.sh`) keeps the JIT
 modules in the per-image cache volume: without it they are rebuilt at every start (first request ~10 s instead of
-1.3-1.9 s).
+1.3-1.9 s). `FREETOKEN_JIT_CACHE_DIR` (set by the image) does the same for the kernels hipcc compiles at run time, and
+`FREETOKEN_HOST_MODULE` (set by the image) names the compiled module that launches them, for a source tree mounted over
+the image. `FREETOKEN_SAMPLING_LAUNCH` stays `single` on ROCm (one program per row); `plain` launches several at once,
+which faulted on gfx1100.
 
 
 ---
@@ -1202,6 +1205,7 @@ on by default because it is bit-exact or validated; the labels (**bit-exact**, *
 
 | Variable | Default | Effect |
 |---|---|---|
+| `FREETOKEN_GFX11_BF16_SPLITK` | `0` | `1`: upstream's rule for small bf16 linears on gfx11 (its split-K kernel up to a row count it measured) instead of the shapes measured here. Not measured on these cards. |
 | `FREETOKEN_INT8_PREFILL_DEQUANT` | `triton` | With `FREETOKEN_INT8_DENSE=1`, a prefill dequantizes each int8 weight for its GEMM in one Triton pass (int8 times the row's fp32 scale, rounded once to bf16) instead of `torch.mul`'s mixed-dtype kernel: the same arithmetic, **bit-exact** (`tests/kernels/test_int8_dequant.py`). The dequant 2-8x faster on the 7900 XT (GDN in_proj 456 -> 58 us); agent turns 0.7-1.6 % shorter on `xtx-xt-4x262k`. `torch`: `torch.mul`. |
 | `FREETOKEN_INT8_COMPACT` | `1` | Compact the device allocator after the conversion; without it the freed VRAM stays fragmented and is lost to the expert cache. Every tensor is then read back against its host copy (under a second a rank). If one differs (reported on two RX 7900 XTX, where most did after every compaction), the differing ones are copied again, all must then read back right twice, a second apart (the load stops if they never do), and the releases of VRAM that follow wait (`FREETOKEN_VRAM_RELEASE_SETTLE`). `0`: no compaction, a smaller expert cache. |
 | `FREETOKEN_INT8_ROWS_MAX` | `8`; `16` for Qwen4-35B-A3B on `xtx-xt-4x262k` | Decode batches up to this many rows (concurrent requests times the rows each verifies) use the row-looped GEMVs (the int8 one and the bf16 Triton one), each row bit-identical to a batch of one; bigger batches dequantize the int8 weight per call (bf16 layers use `F.linear`). Above 8, each weight stops where that one GEMM gets cheaper, since its time does not grow with the rows: 8 rows for a narrow input (512 columns or fewer) and for a small bf16 weight, 12 for a weight of 4 M elements or more, 16 otherwise. Qwen4-35B-A3B, six requests verifying 4 rows each: the step that dequantized every weight past 8 rows cost 6 ms more than the one before it. |
@@ -1265,7 +1269,7 @@ on by default because it is bit-exact or validated; the labels (**bit-exact**, *
 
 | Variable | Default | Effect |
 |---|---|---|
-| `FREETOKEN_QWEN4_SEGMENTS` | `1` | A checkpoint served with the Qwen4 chat template (`tokenizer-compat/`, or the template a GGUF carries): the conversation is encoded as the release's own encoder does, segment by segment, the protocol's scaffolding with its control tokens and every piece of data (message text, reasoning, tool schemas, call bodies, tool results) with none. Encoding the template's flat string instead (`0`) turns a `</think>`, `<tool_call>` or `<\|im_end\|>` written in a message, a file an agent read or a tool result into the control token: asked to search for `<think>\|</think>\|reasoning_content` the model read `\|reasoning_content` (6 answers of 6), with it on the text as written (6 of 6). The joined segments are the template's string (400 random conversations with tools, reasoning and control strings in their text) and the release's published example gives its published token ids; a 249k-token agent conversation without any control string takes 99 more tokens than the flat string (the segments' edges). The leading segments a prompt shares with one of the last `FREETOKEN_TOKENIZE_PREFIX_CACHE` prompts keep their tokens: 0.46 s for that conversation cold, under 0.1 s a turn after. On the answer, a control string the model spells with ordinary tokens (an argument that searches for `</think>`) is marked for the reasoning and tool-call parsers, which read text, and the mark is removed from what the server sends: such a call came back cut, its arguments no longer JSON, and the request after it was refused (HTTP 400). Not bit-exact with the flat string; *agent-validated* on six tool-using agents at once (10-68 steps each, up to 163k tokens of context, temperature 0.6), every one ending with its report. |
+| `FREETOKEN_QWEN4_SEGMENTS` | `1` | A checkpoint served with the Qwen4 chat template (`tokenizer-compat/`, or the template a GGUF carries): the conversation is encoded as the release's own encoder does, segment by segment, the protocol's scaffolding with its control tokens and every piece of data (message text, reasoning, tool schemas, call bodies, tool results) with none. `0`: the same encoder without the reuse of leading tokens and with the answer left unmarked. Encoding the template's flat string instead (`--tokenizer-mode hf`) turns a `</think>`, `<tool_call>` or `<\|im_end\|>` written in a message, a file an agent read or a tool result into the control token: asked to search for `<think>\|</think>\|reasoning_content` the model read `\|reasoning_content` (6 answers of 6), with it on the text as written (6 of 6). The joined segments are the template's string (400 random conversations with tools, reasoning and control strings in their text) and the release's published example gives its published token ids; a 249k-token agent conversation without any control string takes 99 more tokens than the flat string (the segments' edges). The leading segments a prompt shares with one of the last `FREETOKEN_TOKENIZE_PREFIX_CACHE` prompts keep their tokens: 0.46 s for that conversation cold, under 0.1 s a turn after. On the answer, a control string the model spells with ordinary tokens (an argument that searches for `</think>`) is marked for the reasoning and tool-call parsers, which read text, and the mark is removed from what the server sends: such a call came back cut, its arguments no longer JSON, and the request after it was refused (HTTP 400). Not bit-exact with the flat string; *agent-validated* on six tool-using agents at once (10-68 steps each, up to 163k tokens of context, temperature 0.6), every one ending with its report. |
 
 ## Qwen3.8-Flash-Next specifics
 
@@ -5966,7 +5970,37 @@ driver took the queues off the card and put them back.
   meeting a wave it cannot handle; the kernel driver's code was not looked into. The Qwen profiles keep their kernels,
   some of which spill, and have not shown it.
 
-## 66. Still open
+## 66. Upstream up to 7406070 (2026-12-27)
+
+61 commits merged, the authors' kept: releases 0.2.4 and 0.2.5 and what followed. What upstream brought is listed in
+[changes-from-upstream.md](changes-from-upstream.md#on-upstream-up-to-7406070).
+
+- **Found by reading the merge again, not by the suite:** upstream refuses every GGUF above one GPU, which stopped the
+  Q8_0 of Qwen4-35B-A3B on two cards; an EXL3 repack of Qwen4 with its tokenizer at the root no longer loaded; a source
+  tree mounted over the image had no compiled host module. All three work again, with a test each.
+- **Found by the suite:** the early page lock took upstream's shared banks for mappings of its own; four tests had
+  to follow the merged code.
+- **Found by starting each model:** Mistral 5 Nano ended its server at the first long prompt on two cards. The layers
+  now hold upstream's parallel group, which has no exchange between two ranks; that path asks the engine's
+  communicator again, with a test.
+- **Checked:**
+  - The CPU suite: 2,899 pass, none fails, and no test that passed before is skipped. The kernel, layer and attention
+    tests on the cards: 3,192 pass (3,095 before), the same 9 fail before and after (kernels for NVIDIA cards, ggml
+    batch sizes gfx1100 has no kernel for, ties in a top-k, one rounding).
+  - Token ids of 596 rendered conversations a checkpoint: the same, but for `reasoning_effort` on Qwen4.
+  - Qwen4-35B-A3B NVFP4 on `xtx-xt-4x262k`: 12 of 12 greedy answers identical, 242.9 tok/s on average against 243.5; a
+    255,437-token read at 6,659 tok/s against 6,579 and the turn after it, the same texts.
+  - Its Q8_0 GGUF: 12 of 12 identical, 172.4 against 166.0; the read at 6,277 tok/s against 6,201. The answers after that
+    read differ, as they do between two starts of the build before the merge.
+  - Qwen3.8-Flash-Next EXL3 3.05 bpw on `xtx-xt-4x262k`: 14 of 14 identical, a 255,420-token read and the turn after
+    it included, 153.2 tok/s against 152.1.
+  - Mistral 5 Nano on `mistral5-nano-xtx-xt-4x262k`: 12 of 12 identical, 145.9 tok/s against 146.5 and 147.4 (two
+    starts). After a 236,390-token read the two starts of the build before the merge differ from each other; the merge
+    gives the text of the second.
+  - decider-4b (text, a 5,205-token state, an image): the same probabilities to the last digit.
+- **Not started on the merge:** ERNIE 5.5 Flash and the NVFP4 checkpoint of Qwen3.8-Flash-Next; only their tests ran.
+
+## 67. Still open
 
 - Qwen4-35B-A3B: two numerically different runs route 30-40 % of a layer's positions to another set of experts
   (section 56: a flat router, bf16 logits tied between the eighth and the ninth expert), which is where the floor of
@@ -6759,12 +6793,12 @@ How this repository relates to upstream FreeToken and how to keep it current. Fo
 
 ## What this tree is
 
-Upstream [FlashML-org/FreeToken](https://github.com/FlashML-org/FreeToken) at `173469a` ("perf(inkling2): split
-decode attention to fill one wave of the GPU (#972)"), plus the changes listed file by file in
+Upstream [FlashML-org/FreeToken](https://github.com/FlashML-org/FreeToken) at `7406070` ("fix(scheduler): measure
+prefill log throughput on the GPU (#1063)", after its release 0.2.5), plus the changes listed file by file in
 [changes-from-upstream.md](changes-from-upstream.md). The history is upstream's own up to `0d652e7`, then this
 project's commits on top (the first one holds everything up to 0.1.0), a merge of upstream up to `ee9789f`, five
 upstream commits cherry-picked (`74a3877`, `9c635a1`, `7d6490c`, `9b68e00`, `b6193e8`, authors kept), a merge of the
-rest up to `9b68e00`, merges up to `cc56b6b`, `ba31db2`, `e5856ac`, `c84946b` and `173469a`. Once
+rest up to `9b68e00`, merges up to `cc56b6b`, `ba31db2`, `e5856ac`, `c84946b`, `173469a` and `7406070`. Once
 the `upstream` remote is set up (below), `git diff $(git merge-base HEAD upstream/main)` shows every change against the
 upstream version this tree is based on.
 
@@ -6772,11 +6806,10 @@ upstream version this tree is based on.
 
 | Piece | Origin | Leaves the stack when |
 |---|---|---|
-| RCCL for tensor-parallel execution | upstream PR #135 (zihaomu) | #135 merges |
 | LDS clamp of the QSA attend kernel for RDNA's 64 KiB (a fixed 60 KiB budget) | community ROCm port (lukascechovic), upstream issue #349 | beside upstream's clamp (`7d6490c`, #587), which since `27740fe` sizes the tiles with q's itemsize as this one does and reads the device's limit: the same tiles at head_dim 256; can go once checked on both cards |
 | TP>1 relay handshake before the first request | community ROCm port (lukascechovic), upstream issue #364 | beside upstream's own fix since `a15ddda` (rank 0 holds its first send until every rank has subscribed): can go once a two-card server is checked without it |
 | GDN boundary carried across the prefill chunk seam | community ROCm port (lukascechovic) | upstream carries it |
-| qwen4_exp tensor parallelism | rewritten from the community port's | upstream supports qwen4_exp at TP>1 |
+| qwen4_exp tensor parallelism | rewritten from the community port's | upstream's (`fb70e7d`, NVFP4) also splits unevenly, with the MTP head, EXL3, GGUF and the K/V in RAM |
 | unequal cards, uneven split, int8 dense, GEMVs, host all-reduce, sampler, tuned tiles, blocked prefill, multi-request, RAM tier, review fixes | this repository | upstream merges it (to be proposed piece by piece) |
 | MTP head, EXL3 checkpoints, K/V in host RAM, short prefills through the expert cache, `--hybrid` on ROCm | this repository | upstream merges it |
 | this tree's MTP decoding (`spec_decode.py`, `models/qwen4_exp/mtp_head.py`) beside upstream's `--speculative-algorithm mtp` (`c2c3e82`, `dacac5f`) | this repository | upstream's verify runs on two cards with overlap scheduling, at this tree's speed and bits |
@@ -6860,6 +6893,15 @@ this tree's tiles and token blocks; it still returns a new tensor where upstream
 0 now waits for every rank's subscription before its first send (`a15ddda`): this tree's relay handshake stays beside
 it, and its test of a lost first request became a test that the send waits.
 
+At the merge of `7406070`: upstream merged RCCL (#135, `9fa95df`), which left the stack; its communicator is created at
+the start, so the cache plan counts its VRAM (Qwen4-35B-A3B Q8_0 on `xtx-xt-4x262k`: 7,118 expert slots instead of
+7,169). Upstream splits a model over GPUs by shard specs each model opts into (`d25f458`); qwen4_exp, qwen3_5_moe and
+mistral5_nano do not, and keep this tree's readers. Kernels are compiled at run time by hipcc (`d0776c7`) into
+`FREETOKEN_JIT_CACHE_DIR`. Not taken, because this tree's kernels do the same work: the hyper-connection mix
+(`55ac848`), the attention preparation and block selection (`2847e11`, `d624b39`), the trimmed split tiles (`e34e844`),
+fp8 index keys (`0ac4b11`) and NVFP4 / fp8 K/V rows (`d965835`) on Qwen3.8-Flash-Next and Qwen4-35B-A3B. torch's CPU
+operations run on one thread while serving (`f3bc558`) unless `OMP_NUM_THREADS` is set.
+
 ## Keeping current
 
 ```bash
@@ -6918,9 +6960,9 @@ Infinity Cache and promises gains that serving does not see.
 
 This repository is a modified version of [FlashML-org/FreeToken](https://github.com/FlashML-org/FreeToken) (Apache
 License 2.0), taken at `0d652e7` and merged with upstream up to `ee9789f`, then up to `9b68e00` (five of its commits
-cherry-picked first, then the rest merged), then up to `cc56b6b`, then up to `ba31db2`, then up to `e5856ac`, then up to `c84946b`, then up to `173469a`. Every
+cherry-picked first, then the rest merged), then up to `cc56b6b`, then up to `ba31db2`, then up to `e5856ac`, then up to `c84946b`, then up to `173469a`, then up to `7406070`. Every
 file changed or added relative to upstream is listed here with the reason. Line counts are `added/removed`, against the
-upstream commit a section or row names, `0d652e7` otherwise; `git diff 173469a` gives the current ones. Files the merge made
+upstream commit a section or row names, `0d652e7` otherwise; `git diff 7406070` gives the current ones. Files the merge made
 identical to upstream again are gone from the tables ([maintaining.md](maintaining.md#the-stack-on-top-of-upstream-oldest-first)).
 Who wrote what: [credits.md](credits.md).
 
@@ -7482,6 +7524,25 @@ above). Measurements: [mistral5-nano.md](mistral5-nano.md).
 | `python/freetoken/engine/engine.py`, `engine/graph.py`, `engine/spec_protocol.py`, `scheduler/scheduler.py` | 52/23, 5/1, 4/0, 7/2 | the scheduler picks a verify or plain decode phase from the proposer's `use_verify`; the engine captures a second target decode graph family (`decode_graph_runner`, `graph_runner_for`, `GraphRunner(init_attn_capture=False)` sharing the SDSA capture scratch) for the fallback, and tears both down on shutdown/rebuild |
 | `python/freetoken/layers/embedding.py`, `tests/layers/test_lm_head_dump.py` | 4/2, 3/3 | `ParallelLMHead.forward` keeps a verify step's logits local like a decode row under `FREETOKEN_SPARSE_LOGITS` (`phase == "verify"`), so the spec runner gathers once, contiguous, outside the verify graph; a second `gather_full` returned a non-contiguous slice whose row stride made the sampling kernels write past `probs`; test covers the verify phase |
 | `docs/rdna3/mistral5-nano.md`, `docs/rdna3/options.md`, `docs/rdna3/options-internals.md`, `docs/rdna3/README.md`, `docs/rdna3/journey.md`, `llms.txt`, `llms-full.txt`, `progress-mistral5-nano.md` | new (208), 43/1, 2/2, 4/4, 107/1, 8/7, 431/24, new (1,787) | the model page, Mistral options and journey section, index/llms-full and the port's progress/task log (working file); MTP opt-in measurements, verify-logits fix and concurrency fallback |
+
+## On upstream up to `7406070`
+
+Line counts here are each file's whole difference from `7406070` (the sections above included). Upstream added tensor
+parallelism for its GQA models and Qwen3.8-Flash-Next (`d25f458`, `2f018cc`, `fb70e7d`), RCCL (`9fa95df`, PR #135),
+kernels compiled at run time (`d0776c7`), its own Qwen4 loader, encoder and parsers (`c1476c4`, `1df11bf`, `3bb9061`,
+`d4a5be2`) and split-K kernels for small bf16 and int8 linears on RDNA3 and RDNA4 (`7e7d6f6`, `c793afd`).
+
+| File | Lines | Change |
+|---|---:|---|
+| `python/freetoken/distributed/plan.py`, `split.py`, `impl.py`, `__init__.py`, `tests/distributed/test_parallel_plan.py` | 31/1, new, 205/1, 6/0, 10/24 | the uneven split, the host and copy-engine all-reduces beside upstream's parallel groups; qwen4_exp, qwen3_5_moe and mistral5_nano keep their own per-rank readers instead of upstream's shard specs, so upstream's GatedDeltaNet shard test is left out |
+| `python/freetoken/models/register.py`, `tests/distributed/test_parallel_plan.py` | 45/5 | a GGUF on two cards stays allowed for a model whose module reads one per rank (Qwen4-35B-A3B), where upstream refuses every GGUF above one GPU |
+| `python/freetoken/kernel/jit.py`, `Dockerfile.rdna3`, `tests/kernels/test_jit_host_module.py` | 10/1, edited, new | `FREETOKEN_HOST_MODULE`: a source tree mounted over the image takes the image's compiled host module; the run-time kernels are cached in the image's cache volume |
+| `python/freetoken/kernel/triton/sampling.py` | 71/8 | on ROCm the sampling launches stay one program per row; upstream's plain launch of several (`7c46229`) is `FREETOKEN_SAMPLING_LAUNCH=plain` |
+| `python/freetoken/kernel/triton/bf16_linear.py` | 5/1 | upstream's gfx11 split-K rule (`7e7d6f6`) behind `FREETOKEN_GFX11_BF16_SPLITK`, off: this tree's own measured GEMVs stay |
+| `python/freetoken/utils/hf.py`, `tokenizer/qwen4_chat.py`, `tokenizer/tokenize.py` | 61/1, 335/0, 44/23 | an EXL3 Qwen4 repack with its tokenizer at the root loads; Qwen4 prompts go through upstream's renderer, with this tree's reuse of a prompt's leading tokens and its guard on the answer |
+| `python/freetoken/moe/host_banks.py` | 138/1 | the early page lock skips upstream's shared banks (`--moe-host-pool numa`) |
+| `python/freetoken/engine/engine.py` | 888/64 | `--indexer-kv-dtype fp8` refused at the start with a message: the sparse attention kernels here read bf16 index keys |
+| `python/freetoken/kernel/triton/hc_mix.py`, `kernel/triton/qsa/prepare.py` | absent | upstream's one-kernel hyper-connection mix (`55ac848`) and attention preparation (`2847e11`): this tree's fused kernels do that work |
 
 ## Tooling and documentation
 
@@ -8203,6 +8264,7 @@ Qwen3.8-Flash-Next (`qwen3_coder`, `qwen3`), picked automatically; `reasoning_ef
 `chat_template_kwargs: {"enable_thinking": false}` work as the checkpoint's chat template defines them. A request
 whose `chat_template_kwargs` already names a thinking setting (`enable_thinking`, as some clients always send) is
 rendered with those alone: its effort then goes inside them, `"reasoning_effort": "low"` beside `enable_thinking`.
+An effort of `none` or `off` turns thinking off, `ultra` means `xhigh`, and any other value is refused with HTTP 400.
 
 ## Contexts and concurrent requests
 

@@ -319,4 +319,7 @@ once and retried after emptying it, with or without the MTP head and with a larg
 `HIP_VISIBLE_DEVICES` (rank 0 first), `--ulimit memlock=-1` (pinned RAM for the experts and the RAM tier) and
 `--ipc=host` (shared memory between the two ranks). `TVM_FFI_CACHE_DIR` (set by the image and `serve.sh`) keeps the JIT
 modules in the per-image cache volume: without it they are rebuilt at every start (first request ~10 s instead of
-1.3-1.9 s).
+1.3-1.9 s). `FREETOKEN_JIT_CACHE_DIR` (set by the image) does the same for the kernels hipcc compiles at run time, and
+`FREETOKEN_HOST_MODULE` (set by the image) names the compiled module that launches them, for a source tree mounted over
+the image. `FREETOKEN_SAMPLING_LAUNCH` stays `single` on ROCm (one program per row); `plain` launches several at once,
+which faulted on gfx1100.

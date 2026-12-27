@@ -2,7 +2,7 @@
 
 Separate paths, because the checkpoint's weight classes live in different places:
 
-* :func:`iter_weights` -- every dense (non-expert) tensor, with the ``model.language_model.`` prefix stripped and fused where the model expects one buffer. See ``_DenseReader``.
+* :func:`iter_weights` -- every dense (non-expert) tensor, with the ``model.language_model.`` prefix stripped and fused where the model expects one buffer. See ``_DenseReader``. With ``include_moe_experts`` it yields a bf16 checkpoint's stacked routed experts instead, for the expert-bank reader.
 * :func:`load_ple_table` -- the n-gram table (47.7 GiB fp8 or 95.4 GiB bf16), 128 checkpoint shards concatenated into one pinned :class:`HostBank`.
 * :func:`nvfp4_expert_spec` -- how the routed NVFP4 experts are named under the checkpoint's dialect, for the offload cache's expert reader.
 * :func:`iter_expert_pieces` -- with the MTP head (``FREETOKEN_MTP=1``), those experts followed by the head's 512, quantized to NVFP4 from its stacked bf16 ``mtp.layers.0.mlp.experts.*``.
@@ -26,6 +26,7 @@ import torch
 from freetoken.distributed import get_tp_info
 from freetoken.distributed.split import attn_owner, gdn_head_partition, shared_intermediate_partition
 from freetoken.models.qwen3_vl.weight import rename_vl_prefix
+from freetoken.models.qwen4_exp.hc import inject_apart
 
 from freetoken.models.config import VISION_KEY_PREFIXES
 from freetoken.models.loader import drop_page_cache, iter_weight_files, shard_tensor
@@ -39,6 +40,8 @@ from freetoken.utils import cached_load_hf_config, div_ceil, div_even, download_
 from freetoken.utils.progress import byte_bar
 from tqdm import tqdm
 
+from .config import parse_config
+
 if TYPE_CHECKING:
     from freetoken.models.config import LinearGatedDeltaGroupConfig, ModelConfig
 
@@ -49,6 +52,8 @@ _EXPERT_KEY_RE = (
     r"(?P<proj>gate_proj|up_proj|down_proj)\.(?P<kind>{kinds})$"
 )
 _EXPERT_RE = re.compile(r"\.mlp\.experts\.\d+\.")
+# bf16 checkpoints store each layer's routed experts as two stacked tensors (renamed key)
+_STACKED_EXPERT_RE = re.compile(r"^model\.layers\.\d+\.mlp\.experts\.(gate_up_proj|down_proj)$")
 # role -> the expert bank reader's canonical (ModelOpt) tensor kind
 _BANK_KINDS = {"weight": "weight", "weight_scale": "weight_scale", "weight_global": "weight_scale_2"}
 
@@ -62,7 +67,7 @@ _LINEAR_LEAVES = frozenset({
 })
 # activation scales of modules whose scheme carries no input_scale role
 _DROPPED_SUFFIXES = frozenset({"input_scale", "input_global_scale"})
-_ELEM_DTYPES = {"e4m3": torch.float8_e4m3fn, "e2m1": torch.uint8}
+_ELEM_DTYPES = {"e4m3": torch.float8_e4m3fn, "e2m1": torch.uint8, "int8": torch.int8}
 _QUANT_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2, torch.uint8, torch.int8)
 _FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
 # per-tensor quant scales of the MTP head's tensors: never read (the head's dense tensors load bf16)
@@ -195,7 +200,7 @@ class _DenseReader:
             keep = {"in_proj_qkvz", "in_proj_ba"} if split else {"in_proj"}
             candidates = [c for c in candidates if c[0] in keep]
         fused, idx = candidates[0]
-        if fused in _PAD_TO and not parent.endswith(_HC_WITH_INJECT):
+        if fused in _PAD_TO and (not parent.endswith(_HC_WITH_INJECT) or inject_apart(self.quant, parent)):
             return module, 0, 1
         return f"{parent}.{fused}", idx, len(self.groups[fused])
 
@@ -285,8 +290,8 @@ class _DenseReader:
     @staticmethod
     def _emit(target: str, parts: list[dict[str, torch.Tensor]], scheme: QuantScheme | None) -> list[tuple[str, torch.Tensor]]:
         pad_to = _PAD_TO.get(target.rpartition(".")[2], 0)
-        if pad_to and scheme is not None:
-            raise ValueError(f"{target}: qwen4_exp pads this fusion to {pad_to} rows and reads it bf16 only, the checkpoint's quant config declares {scheme}")
+        if pad_to and scheme is not None and scheme.kind is not QuantKind.INT8_GROUP:
+            raise ValueError(f"{target}: qwen4_exp pads this fusion to {pad_to} rows and reads it bf16 or int8-group only, the checkpoint's quant config declares {scheme}")
         out = []
         for role in parts[0]:
             tensors = [part[role] for part in parts]
@@ -495,17 +500,12 @@ def iter_weights(
 
     Keys keep the checkpoint's module names below the stripped prefix, so the emitted set is the model's state dict minus the routed experts.
     Each Linear is read under the scheme the checkpoint's QuantConfig gives it, the same answer the model built its buffers from, so bf16, per-channel / per-tensor fp8, block-fp8, MXFP8 and NVFP4 projections in any mix land as the model's state dict.
-    Fusions, per role: attention q|k|v -> ``qkv_proj``; GDN ``in_proj_{qkv,z,b,a}`` -> ``in_proj``, or ``in_proj_qkvz`` + ``in_proj_ba`` when qkv|z is quantized; shared-expert gate|up -> ``gate_up_proj``; each per-layer HC's ``input_mix_weight_down`` | ``block_inject_weight`` -> a zero-padded ``input_mix_weight_down_block_inject``.
-    ``include_moe_experts`` is accepted for the loader contract but never yields anything: the routed experts are NVFP4 and always come from the offload cache's expert reader.
+    Fusions, per role: attention q|k|v -> ``qkv_proj``; GDN ``in_proj_{qkv,z,b,a}`` -> ``in_proj``, or ``in_proj_qkvz`` + ``in_proj_ba`` when qkv|z is quantized; shared-expert gate|up -> ``gate_up_proj``; each per-layer HC's ``input_mix_weight_down`` | ``block_inject_weight`` -> a zero-padded ``input_mix_weight_down_block_inject``, unless their schemes differ.
+    ``include_moe_experts`` yields a bf16 checkpoint's stacked ``experts.{gate_up_proj,down_proj}`` as stored; block-fp8 and NVFP4 experts come from the expert-bank reader.
     """
     # TP: the modules shard their own head counts, so the tensors backing them arrive rank-local;
     # ``_shard_for_rank`` runs before ``reader.add`` so the fusion parts are cut on their own axes.
-    if not include_non_moe:
-        return
-
     from freetoken.models.gguf.reader import gguf_config_source
-
-    from .config import parse_config
 
     hf_config = cached_load_hf_config(model_path)
     gguf_src = gguf_config_source(model_path)
@@ -516,6 +516,10 @@ def iter_weights(
         config = parse_gguf_config(hf_config)
     else:
         config = parse_config(hf_config)
+    stacked = include_moe_experts and config.expert_quant == "none"
+    if not include_non_moe and not stacked:
+        return
+
     spec = get_model_spec(hf_config.architectures[0])
     quant = get_quant_config()
     # EXL3: every dense linear is a trellis, served bf16 (only the routed experts stay EXL3)
@@ -557,7 +561,11 @@ def iter_weights(
                 name = _rename(raw_name)
                 if name is None:
                     continue
-                if not include_vision and name.startswith(VISION_KEY_PREFIXES):
+                if _STACKED_EXPERT_RE.match(name):
+                    if stacked:
+                        yield name, f.get_tensor(raw_name)
+                    continue
+                if not include_non_moe or not include_vision and name.startswith(VISION_KEY_PREFIXES):
                     continue
                 tensor = f.get_tensor(raw_name)
                 rebuilt = exl3.feed(name, tensor) if exl3 is not None else None

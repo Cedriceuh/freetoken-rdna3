@@ -26,6 +26,7 @@ from freetoken.utils import init_logger
 from ..registry import LayerKind, register_method
 from ..scheme import NVFP4_GROUP as GROUP, QuantKind
 from .base import BankSpec, ExpertView, copy_fused, fused_global, fused_piece, gated_epilogue_reason, global_rows, limit_or_inf, MoEConfig, MoEKernel, MoEMethod
+from .shard import COLS, GATE_UP_ROWS, REPLICATE, IntermediateAxis
 
 logger = init_logger(__name__)
 
@@ -89,6 +90,7 @@ class TritonNvfp4MoEKernel(MoEKernel):
 
     name = "triton"
     cpu_format = "nvfp4"
+    shards = True
     supports_prefill_slot_map = True
     # its experts weigh more than EXL3 3.05 bpw's, so a full-layer stream costs more: chunks of 1.3-2.4k tokens are
     # 13-19 % shorter through the slot cache on xtx-xt-4x262k (docs/rdna3/options.md, FREETOKEN_PREFILL_CACHED_MAX)
@@ -121,6 +123,12 @@ class TritonNvfp4MoEKernel(MoEKernel):
                 return f"triton nvfp4 MoE kernel: {reason}"
         reason = gated_epilogue_reason(cfg)
         return f"triton nvfp4 MoE kernel: {reason}" if reason else None
+
+    def bank_axes(self, cfg: MoEConfig) -> dict[str, IntermediateAxis]:
+        return {
+            "gate_up": GATE_UP_ROWS, "gate_up_scale": GATE_UP_ROWS, "gate_up_global": GATE_UP_ROWS,
+            "down": COLS, "down_scale": COLS, "down_global": REPLICATE,
+        }
 
     def layout(self, cfg: MoEConfig) -> dict[str, BankSpec]:
         # TP: every rank keeps all experts and every routing decision, and holds its own slice of the
@@ -180,6 +188,9 @@ class W4a4Nvfp4MoEKernel(TritonNvfp4MoEKernel):
         from freetoken.kernel import nvfp4_moe
 
         return not backend.is_rocm() and torch.cuda.is_available() and nvfp4_moe.w4a4_available(torch.cuda.current_device())
+
+    def bank_axes(self, cfg: MoEConfig) -> dict[str, IntermediateAxis]:
+        return {**super().bank_axes(cfg), "gate_up_alpha": REPLICATE, "down_alpha": REPLICATE}
 
     def layout(self, cfg: MoEConfig) -> dict[str, BankSpec]:
         return {

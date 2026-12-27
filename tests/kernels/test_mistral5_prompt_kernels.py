@@ -185,3 +185,11 @@ def test_gdp_output_from_both_ranks_heads_is_the_whole_projection(rank, monkeypa
     layer.o_proj = SimpleNamespace(weight=w[rank].contiguous())
     layer._peer_o = w[1 - rank].contiguous()
     assert torch.equal(layer.finish(x[rank], x[1 - rank]), F.linear(heads, weight))
+
+    # the same through the engine's communicator, the layer holding the ParallelGroup its projection was built with
+    from freetoken.distributed import DistributedCommunicator, ParallelGroup
+
+    plugin = SimpleNamespace(ar=SimpleNamespace(mid_bytes=1), exchange=lambda mine, theirs: theirs.copy_(x[1 - rank]))
+    monkeypatch.setattr(DistributedCommunicator, "plugins", [plugin])
+    layer.o_proj._comm, layer.o_proj.defer_all_reduce = ParallelGroup(rank, 2), False
+    assert torch.equal(layer._output(x[rank]), F.linear(heads, weight))

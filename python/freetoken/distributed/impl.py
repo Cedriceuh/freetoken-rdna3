@@ -9,8 +9,9 @@ import torch
 import torch.distributed as dist
 
 if TYPE_CHECKING:
-    from freetoken.distributed import DistributedInfo
     from freetoken.kernel import PyNCCLCommunicator
+
+    from .info import DistributedInfo
 
 
 # FREETOKEN_NO_RCCL=1 (two ranks, with FREETOKEN_HOST_ALLREDUCE; default 0): the engine never creates the RCCL
@@ -57,11 +58,13 @@ class DistributedImpl(ABC):
 
 @dataclass
 class TorchDistributedImpl(DistributedImpl):
+    group: dist.ProcessGroup | None = None
+
     def all_reduce(self, x: torch.Tensor) -> torch.Tensor:
-        tp_size = dist.get_world_size()
+        tp_size = dist.get_world_size(self.group)
         if tp_size == 1:
             return x
-        dist.all_reduce(x, op=dist.ReduceOp.SUM)
+        dist.all_reduce(x, op=dist.ReduceOp.SUM, group=self.group)
         return x
 
     def all_reduce_async(self, x: torch.Tensor):
@@ -70,13 +73,13 @@ class TorchDistributedImpl(DistributedImpl):
         return dist.all_reduce(x, op=dist.ReduceOp.SUM, async_op=True)
 
     def all_gather(self, x: torch.Tensor) -> torch.Tensor:
-        tp_size = dist.get_world_size()
+        tp_size = dist.get_world_size(self.group)
         if tp_size == 1:
             return x
         shape = list(x.shape)
         shape[0] = shape[0] * tp_size
         out = torch.empty(shape, dtype=x.dtype, device=x.device)
-        dist.all_gather_into_tensor(out, x)
+        dist.all_gather_into_tensor(out, x, group=self.group)
         return out
 
 
@@ -110,15 +113,18 @@ class CpuStagedDistributedImpl(DistributedImpl):
 @dataclass
 class PyNCCLDistributedImpl(DistributedImpl):
     comm: PyNCCLCommunicator
+    size: int | None = None
 
     def all_reduce(self, x: torch.Tensor) -> torch.Tensor:
         self.comm.all_reduce(x, "sum")
         return x
 
     def all_gather(self, x: torch.Tensor) -> torch.Tensor:
-        from .info import get_tp_info
+        world_size = self.size
+        if world_size is None:
+            from .info import get_tp_info
 
-        world_size = get_tp_info().size
+            world_size = get_tp_info().size
         output_shape = list(x.shape)
         output_shape[0] *= world_size
         result = x.new_empty(output_shape)
@@ -227,24 +233,19 @@ class DistributedCommunicator:
         self.plugins[-1].exchange(mine, theirs)
 
 
-def enable_pynccl_distributed(
-    tp_info: DistributedInfo, tp_cpu_group: torch.distributed.ProcessGroup, max_bytes: int
-) -> None:
-    """
-    Enable PyNCCL-based distributed communication for tensor parallelism.
-    """
-    if tp_info.size == 1:
-        return
+def create_pynccl_impl(
+    rank: int, size: int, tp_cpu_group: torch.distributed.ProcessGroup, max_bytes: int
+) -> PyNCCLDistributedImpl:
+    """Create a PyNCCL communicator for a group of ``size`` ranks."""
     from freetoken.kernel import init_pynccl
 
     comm = init_pynccl(
-        tp_rank=tp_info.rank,
-        tp_size=tp_info.size,
+        tp_rank=rank,
+        tp_size=size,
         tp_cpu_group=tp_cpu_group,
         max_size_bytes=max_bytes,
     )
-
-    DistributedCommunicator.plugins.append(PyNCCLDistributedImpl(comm))
+    return PyNCCLDistributedImpl(comm=comm, size=size)
 
 
 def enable_host_allreduce(tp_info: DistributedInfo, tp_cpu_group: torch.distributed.ProcessGroup) -> bool:

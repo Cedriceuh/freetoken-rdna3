@@ -11,7 +11,7 @@ for them; other checkpoints of the same architectures work too.
 | GLM-5.2 | [nvidia/GLM-5.2-NVFP4](https://huggingface.co/nvidia/GLM-5.2-NVFP4) |
 | GLM-4.7 | [nvidia/GLM-4.7-NVFP4](https://huggingface.co/nvidia/GLM-4.7-NVFP4) |
 | Mistral 5 Nano | [mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) (MXFP4 experts; [mistral5-nano.md](rdna3/mistral5-nano.md)) |
-| Qwen4-35B-A3B | [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) ([qwen4-35b.md](rdna3/qwen4-35b.md)) |
+| Qwen4-35B-A3B | [Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8), [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4), [FlashML/Qwen4-35B-A3B-NVFP4](https://huggingface.co/FlashML/Qwen4-35B-A3B-NVFP4) ([qwen4-35b.md](rdna3/qwen4-35b.md)) |
 | Qwen3.8-Flash-Next | [Qwen/Qwen3.8-Flash-Next-FP8](https://huggingface.co/Qwen/Qwen3.8-Flash-Next-FP8), [RadixArk/Qwen3.8-Flash-Next-NVFP4](https://huggingface.co/RadixArk/Qwen3.8-Flash-Next-NVFP4), [nvidia/Qwen3.8-Flash-Next-NVFP4](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4) |
 | Qwen3.6 / Qwen3.5 MoE | [Qwen/Qwen3.6-35B-A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B) ([-FP8](https://huggingface.co/Qwen/Qwen3.6-35B-A3B-FP8)), [nvidia/Qwen3.6-35B-A3B-NVFP4](https://huggingface.co/nvidia/Qwen3.6-35B-A3B-NVFP4), [Qwen/Qwen3.5-35B-A3B](https://huggingface.co/Qwen/Qwen3.5-35B-A3B) ([-FP8](https://huggingface.co/Qwen/Qwen3.5-35B-A3B-FP8)) |
 | Qwen3.8 / Qwen3.6 dense | [Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) ([-FP8](https://huggingface.co/Qwen/Qwen3.8-27B-FP8)), [RadixArk/Qwen3.8-27B-NVFP4](https://huggingface.co/RadixArk/Qwen3.8-27B-NVFP4), [Qwen/Qwen3.6-27B](https://huggingface.co/Qwen/Qwen3.6-27B) ([-FP8](https://huggingface.co/Qwen/Qwen3.6-27B-FP8)), [nvidia/Qwen3.6-27B-NVFP4](https://huggingface.co/nvidia/Qwen3.6-27B-NVFP4) |
@@ -35,7 +35,7 @@ These llama.cpp architectures (`general.architecture`) are served:
 | GGUF architecture | Models |
 |---|---|
 | `qwen35moe`, `qwen35` | Qwen3.5 / Qwen3.6 MoE and dense, Qwen3.8 dense |
-| `qwen4exp` | Qwen3.8-Flash-Next |
+| `qwen4exp` | Qwen3.8-Flash-Next, Qwen4-35B-A3B |
 | `ernie5_5` | ERNIE-5.5-Flash-Preview |
 | `qwen3moe`, `qwen3` | Qwen3 MoE and dense |
 | `qwen3vlmoe`, `qwen3vl` | Qwen3-VL |
@@ -59,7 +59,7 @@ These families accept image input by default; pass `--text-model-only` to skip t
 | Family | Image tokens | `--image-min-tokens` / `--image-max-tokens` | `--mm-processor-kwargs` example |
 | --- | --- | --- | --- |
 | DeepSeek-V4.1-Flash (ViT tower, streamed under `--mm-encoder-weights host`) | one feature per 42x42 pixels, plus a learned row break per row and two delimiters; checkpoint cap 1024 total span tokens | maximum caps the entire span; minimum maps to a pixel-area floor before the cap; checkpoint minimum area is 544x544 | `{"max_image_tokens": 512, "min_pixels": 295936}` |
-| Qwen3.6 (both variants, every listed weight format), Qwen3.8-Flash-Next, Qwen3-VL | one token per 32x32 pixels of the resized image, dynamic resolution | pixel areas in `size.shortest_edge` / `longest_edge`; checkpoint defaults 64 to 16384 tokens | `{"size": {"longest_edge": 1048576}}` |
+| Qwen3.6 (both variants, every listed weight format), Qwen3.8-Flash-Next, Qwen4-35B-A3B, Qwen3-VL | one token per 32x32 pixels of the resized image, dynamic resolution | pixel areas in `size.shortest_edge` / `longest_edge`; checkpoint defaults 64 to 16384 tokens | `{"size": {"longest_edge": 1048576}}` |
 | Gemma-4 26B-A4B, 31B (`gemma4`: ViT tower, streamed under `--mm-encoder-weights host`) | one of the soft-token budgets 70 / 140 / 280 / 560 / 1120, every image scaled to its budget as far as the aspect ratio allows | the maximum picks the largest budget within it, below 70 is refused at start-up; the minimum has no effect | `{"max_soft_tokens": 1120}` |
 | Gemma-4 12B (`gemma4_unified`: linear patch embedder, resident under either placement) | same budgets, one 48x48 super-patch per soft token | same as the tower releases | same |
 | GLM-5.3-Flash (`glm5_next`: ViT tower, streamed under `--mm-encoder-weights host`) | one token per 28x28 pixels of the resized image, dynamic resolution on a canvas zero-padded to a 28-multiple | token counts, passed through as the processor's `min_image_tokens` / `max_image_tokens`; checkpoint defaults 16 to 8000 tokens | `{"max_image_tokens": 2048}` |
@@ -161,8 +161,8 @@ unset on PCIe GPUs: wider grids add no bandwidth there.
   authoritative model args are read from there.
 - A DeepSeek-V4 GGUF takes image input from the Vision-Exp text file paired with its
   `deepseek4v` mmproj; the text-only 0731 release has no image token and refuses the
-  mmproj. ggml-org's Vision-Exp text GGUF ships a chat template that renders no image
-  placeholder; serve unsloth's release for image requests.
+  mmproj. DeepSeek-V4 and V4.1 GGUFs render prompts with the family's chat encoder, not the
+  chat template in the file.
 - A DeepSeek-V4.1 GGUF (llama.cpp's `deepseek41` layout, such as
   [unsloth/DeepSeek-V4.1-Flash-1017-GGUF](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF))
   serves text; its `deepseek41v` mmproj and DSpark draft are not read. The Engram tables
@@ -217,5 +217,5 @@ unset on PCIe GPUs: wider grids add no bandwidth there.
   (`mtp.safetensors`). On an RTX PRO 6000 with `--moe-strategy fused`, GSM8K decodes 1.60x faster
   at one request (3.4 tokens per step) and 1.30x at four, but 0.82x at sixteen, where the 8-row
   verify steps cost more than they save.
-- Qwen3.8-Flash-Next keeps a 47.7 GiB PLE n-gram table pinned in host RAM.
+- Qwen3.8-Flash-Next and Qwen4-35B-A3B carry a PLE n-gram table (47.7 GiB and 19 GiB). By default (`--ple-backend disk`) its rows are read from the checkpoint files per request; `--ple-backend pinned` keeps the table in host RAM (Qwen4-35B-A3B NVFP4 on an RTX PRO 6000, checkpoint on NVMe: 8K prefill 9.8K -> 18.8K tok/s).
 - Gemma-4 serves MTP speculative decoding from an assistant sidecar: unsloth's GGUF repos ship `mtp-*.gguf` files for it; upstream's `google/gemma-4-*-it-assistant` HF release must first go through llama.cpp's `convert_hf_to_gguf.py`, then pass the resulting GGUF with `--spec-draft-model`, see [CLI reference](cli.md#speculative-decoding).

@@ -26,8 +26,9 @@ from . import request_ring
 from freetoken.core import SamplingParams
 from freetoken.message import TokenizeMsg
 from freetoken.mm.media import collect_image_refs, fetch_image_bytes, image_reject_reason
-from freetoken.tokenizer.tokenize import resolve_thinking_mode
+from freetoken.tokenizer.effort import resolve_thinking_mode
 from freetoken.tokenizer.inline_system import InlineSystemError
+from freetoken.tokenizer.renderers import ChatRenderError, join_text_parts
 from freetoken.utils import init_logger
 
 try:
@@ -284,9 +285,11 @@ def resolve_sampling(
 
 
 def render_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Normalize OpenAI-shaped message dicts for the chat template: flatten text
-    content parts to a string and decode tool-call arguments from JSON. Raises
-    ValueError on a non-text content part (text-only server). Shared by all adapters."""
+    """Normalize OpenAI-shaped message dicts for the renderer: content parts to text and
+    image parts, tool-call arguments decoded from JSON. Text parts stay separate, since
+    the Qwen4 encoder tokenizes each one on its own and the DeepSeek encoders join them
+    with a blank line; the Jinja renderer joins them. Raises ValueError on an unsupported
+    content part. Shared by all adapters."""
     return [_render_message(m) for m in messages]
 
 
@@ -294,7 +297,7 @@ def _render_message(message: dict[str, Any]) -> dict[str, Any]:
     m = dict(message)
     content = m.get("content")
     if isinstance(content, list):
-        m["content"] = _flatten_text_parts(content)
+        m["content"] = _content_parts(content)
     # Templates read different reasoning keys (reasoning_content: most; reasoning:
     # gemma4; thinking: gpt-oss) — accept any, emit both.
     reasoning = m.get("reasoning_content") or m.get("reasoning") or m.get("thinking")
@@ -303,7 +306,7 @@ def _render_message(message: dict[str, Any]) -> dict[str, Any]:
         # gpt-oss's template raises when a tool-call assistant turn carries BOTH content and
         # thinking -- it renders one or the other. Visible text wins: dropping it would lose
         # what the user saw, and every other family reads `content` too.
-        if not (m.get("tool_calls") and m.get("content")):
+        if not (m.get("tool_calls") and join_text_parts([m])[0].get("content")):
             m.setdefault("thinking", reasoning)
         if m.get("role") == "assistant" and m.get("content") is None:
             # gpt-oss templates concatenate message.content unconditionally.
@@ -326,10 +329,9 @@ def _render_message(message: dict[str, Any]) -> dict[str, Any]:
     return m
 
 
-def _flatten_text_parts(parts: list[Any]) -> str | list[dict[str, Any]]:
-    """Plain string for text-only parts; a template-ready part list with {"type": "image"} entries (source kept under freetoken_ref) when images are present."""
+def _content_parts(parts: list[Any]) -> list[dict[str, Any]]:
+    """Text parts and {"type": "image"} parts (source kept under freetoken_ref)."""
     out: list[dict[str, Any]] = []
-    has_image = False
     for part in parts:
         ptype = part.get("type") if isinstance(part, dict) else None
         if ptype == "text":
@@ -342,14 +344,10 @@ def _flatten_text_parts(parts: list[Any]) -> str | list[dict[str, Any]]:
             if not url:
                 raise ValueError("image content part carries no url")
             out.append({"type": "image", "freetoken_ref": {"kind": "url", "data": url}})
-            has_image = True
         elif ptype == "image" and isinstance(part.get("freetoken_ref"), dict):
             out.append(part)
-            has_image = True
         else:
             raise ValueError(f"Unsupported content part type: {ptype}")
-    if not has_image:
-        return "".join(p["text"] for p in out)
     return out
 
 
@@ -380,9 +378,24 @@ def split_tool_lists(
 # --------------------------------------------------------------------------- #
 # The primitive: submit + generate (consume a GenSpec, drive the engine waist).
 # --------------------------------------------------------------------------- #
+def _prepare_request(
+    messages: list[dict[str, Any]], chat_template_kwargs: dict[str, Any] | None, state: Any
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    renderer_class = getattr(state, "renderer_class", None)
+    if renderer_class is None:
+        return messages, chat_template_kwargs
+    try:
+        return renderer_class.prepare_request(messages, chat_template_kwargs)
+    except ChatRenderError as exc:
+        raise GenerationError(str(exc)) from exc
+
+
 async def submit_generation(spec: GenSpec, state: Any) -> int:
     """Enqueue one generation from a GenSpec; return its uid. Every protocol adapter
-    calls this — it takes the neutral spec, not a wire request type."""
+    calls this — it takes the neutral spec, not a wire request type. The renderer's
+    prepare_request rewrites ``spec`` first, so the parsers built from it later see
+    the request as rendered."""
+    spec.messages, spec.chat_template_kwargs = _prepare_request(spec.messages, spec.chat_template_kwargs, state)
     refs = collect_image_refs(spec.messages)
     images = await _resolve_images(refs, state) if refs else None
     uid = state.new_user()
@@ -420,6 +433,7 @@ async def count_prompt_tokens(
     class the generation path maps to a 400. A tokenizer *initialization* failure (missing
     template, load error) propagates as its original exception, a server fault. Load + tokenize
     run in a worker thread so the event loop is never blocked."""
+    messages, chat_template_kwargs = _prepare_request(messages, chat_template_kwargs, state)
     refs = collect_image_refs(messages)
     images = await _resolve_images(refs, state) if refs else None
     msg = TokenizeMsg(
@@ -437,6 +451,8 @@ async def count_prompt_tokens(
     except InlineSystemError as exc:
         raise GenerationError(str(exc)) from exc
     except _TemplateError as exc:
+        raise GenerationError(str(exc)) from exc
+    except ChatRenderError as exc:
         raise GenerationError(str(exc)) from exc
     return int(user_msg.input_ids.numel())
 
@@ -477,8 +493,12 @@ def _make_reasoning_parser(spec: GenSpec, state: Any) -> ReasoningParser | None:
     reasoning parser configured. ``force_reasoning`` matches the encode-side
     thinking mode so chat-mode content is never mislabeled as reasoning."""
     parser_name = getattr(state.config, "reasoning_parser", None)
-    if parser_name == "qwen3":
-        # The qwen3 chat template opens an implicit <think> (thinking on) unless
+    renderer_class = getattr(state, "renderer_class", None)
+    if renderer_class is not None and renderer_class.resolves_effort:
+        # prepare_request already settled enable_thinking, and the prompt was built from it
+        force_reasoning = (spec.chat_template_kwargs or {}).get("enable_thinking") is not False
+    elif parser_name in ("qwen3", "qwen4"):
+        # The qwen3 / qwen4 chat template opens an implicit <think> (thinking on) unless
         # enable_thinking is explicitly false, so the model emits only the closing
         # </think>. Mirror that default here, else the chain-of-thought leaks into content.
         force_reasoning = (spec.chat_template_kwargs or {}).get("enable_thinking") is not False

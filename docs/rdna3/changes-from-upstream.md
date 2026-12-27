@@ -2,9 +2,9 @@
 
 This repository is a modified version of [FlashML-org/FreeToken](https://github.com/FlashML-org/FreeToken) (Apache
 License 2.0), taken at `0d652e7` and merged with upstream up to `ee9789f`, then up to `9b68e00` (five of its commits
-cherry-picked first, then the rest merged), then up to `cc56b6b`, then up to `ba31db2`, then up to `e5856ac`, then up to `c84946b`, then up to `173469a`. Every
+cherry-picked first, then the rest merged), then up to `cc56b6b`, then up to `ba31db2`, then up to `e5856ac`, then up to `c84946b`, then up to `173469a`, then up to `7406070`. Every
 file changed or added relative to upstream is listed here with the reason. Line counts are `added/removed`, against the
-upstream commit a section or row names, `0d652e7` otherwise; `git diff 173469a` gives the current ones. Files the merge made
+upstream commit a section or row names, `0d652e7` otherwise; `git diff 7406070` gives the current ones. Files the merge made
 identical to upstream again are gone from the tables ([maintaining.md](maintaining.md#the-stack-on-top-of-upstream-oldest-first)).
 Who wrote what: [credits.md](credits.md).
 
@@ -566,6 +566,25 @@ above). Measurements: [mistral5-nano.md](mistral5-nano.md).
 | `python/freetoken/engine/engine.py`, `engine/graph.py`, `engine/spec_protocol.py`, `scheduler/scheduler.py` | 52/23, 5/1, 4/0, 7/2 | the scheduler picks a verify or plain decode phase from the proposer's `use_verify`; the engine captures a second target decode graph family (`decode_graph_runner`, `graph_runner_for`, `GraphRunner(init_attn_capture=False)` sharing the SDSA capture scratch) for the fallback, and tears both down on shutdown/rebuild |
 | `python/freetoken/layers/embedding.py`, `tests/layers/test_lm_head_dump.py` | 4/2, 3/3 | `ParallelLMHead.forward` keeps a verify step's logits local like a decode row under `FREETOKEN_SPARSE_LOGITS` (`phase == "verify"`), so the spec runner gathers once, contiguous, outside the verify graph; a second `gather_full` returned a non-contiguous slice whose row stride made the sampling kernels write past `probs`; test covers the verify phase |
 | `docs/rdna3/mistral5-nano.md`, `docs/rdna3/options.md`, `docs/rdna3/options-internals.md`, `docs/rdna3/README.md`, `docs/rdna3/journey.md`, `llms.txt`, `llms-full.txt`, `progress-mistral5-nano.md` | new (208), 43/1, 2/2, 4/4, 107/1, 8/7, 431/24, new (1,787) | the model page, Mistral options and journey section, index/llms-full and the port's progress/task log (working file); MTP opt-in measurements, verify-logits fix and concurrency fallback |
+
+## On upstream up to `7406070`
+
+Line counts here are each file's whole difference from `7406070` (the sections above included). Upstream added tensor
+parallelism for its GQA models and Qwen3.8-Flash-Next (`d25f458`, `2f018cc`, `fb70e7d`), RCCL (`9fa95df`, PR #135),
+kernels compiled at run time (`d0776c7`), its own Qwen4 loader, encoder and parsers (`c1476c4`, `1df11bf`, `3bb9061`,
+`d4a5be2`) and split-K kernels for small bf16 and int8 linears on RDNA3 and RDNA4 (`7e7d6f6`, `c793afd`).
+
+| File | Lines | Change |
+|---|---:|---|
+| `python/freetoken/distributed/plan.py`, `split.py`, `impl.py`, `__init__.py`, `tests/distributed/test_parallel_plan.py` | 31/1, new, 205/1, 6/0, 10/24 | the uneven split, the host and copy-engine all-reduces beside upstream's parallel groups; qwen4_exp, qwen3_5_moe and mistral5_nano keep their own per-rank readers instead of upstream's shard specs, so upstream's GatedDeltaNet shard test is left out |
+| `python/freetoken/models/register.py`, `tests/distributed/test_parallel_plan.py` | 45/5 | a GGUF on two cards stays allowed for a model whose module reads one per rank (Qwen4-35B-A3B), where upstream refuses every GGUF above one GPU |
+| `python/freetoken/kernel/jit.py`, `Dockerfile.rdna3`, `tests/kernels/test_jit_host_module.py` | 10/1, edited, new | `FREETOKEN_HOST_MODULE`: a source tree mounted over the image takes the image's compiled host module; the run-time kernels are cached in the image's cache volume |
+| `python/freetoken/kernel/triton/sampling.py` | 71/8 | on ROCm the sampling launches stay one program per row; upstream's plain launch of several (`7c46229`) is `FREETOKEN_SAMPLING_LAUNCH=plain` |
+| `python/freetoken/kernel/triton/bf16_linear.py` | 5/1 | upstream's gfx11 split-K rule (`7e7d6f6`) behind `FREETOKEN_GFX11_BF16_SPLITK`, off: this tree's own measured GEMVs stay |
+| `python/freetoken/utils/hf.py`, `tokenizer/qwen4_chat.py`, `tokenizer/tokenize.py` | 61/1, 335/0, 44/23 | an EXL3 Qwen4 repack with its tokenizer at the root loads; Qwen4 prompts go through upstream's renderer, with this tree's reuse of a prompt's leading tokens and its guard on the answer |
+| `python/freetoken/moe/host_banks.py` | 138/1 | the early page lock skips upstream's shared banks (`--moe-host-pool numa`) |
+| `python/freetoken/engine/engine.py` | 888/64 | `--indexer-kv-dtype fp8` refused at the start with a message: the sparse attention kernels here read bf16 index keys |
+| `python/freetoken/kernel/triton/hc_mix.py`, `kernel/triton/qsa/prepare.py` | absent | upstream's one-kernel hyper-connection mix (`55ac848`) and attention preparation (`2847e11`): this tree's fused kernels do that work |
 
 ## Tooling and documentation
 

@@ -72,6 +72,24 @@ THINKING_ON_KWARGS = {"enable_thinking": True, "thinking_mode": "enabled"}
 THINKING_ADAPTIVE_KWARGS = {"thinking_mode": "adaptive"}
 
 
+def resolve_thinking_mode(chat_template_kwargs: dict[str, Any] | None, tools: Any | None) -> str:
+    """Resolve the thinking mode (``"thinking"`` or ``"chat"``) for a chat request.
+
+    The parse side's default (``server/generation.py``) for reasoning parsers
+    without a rule of their own, on chat-template rendering; encoder renderers
+    settle ``enable_thinking`` in ``prepare_request`` instead. Thinking is on
+    when tools are offered or when the caller requests it via
+    ``chat_template_kwargs``.
+    """
+    ctk = chat_template_kwargs or {}
+    mode = str(ctk.get("thinking_mode") or "chat")
+    if tools or ctk.get("enable_thinking") or ctk.get("thinking"):
+        mode = "thinking"
+    if mode not in ("chat", "thinking"):
+        mode = "chat"
+    return mode
+
+
 @dataclass(frozen=True)
 class EffortProfile:
     """What one checkpoint's template/encoder accepts, learned by probing it.
@@ -114,10 +132,8 @@ class ThinkingProfile:
 
 
 #: A gear farther than this on the scale misrepresents the request; drop the
-#: value and let the template default apply. Keeps OpenAI's "medium" from
-#: escalating to the DSV4 encoder's absolute-maximum "high" gear (0.2 away),
-#: matching vLLM's DSV4 mapping, while "high" still reaches Qwen's "xhigh"
-#: (0.09 away).
+#: value and let the template default apply. Keeps "medium" from escalating to
+#: a gear 0.2 away, while "high" still reaches Qwen's "xhigh" (0.09 away).
 _MAX_QUANTIZE_DISTANCE = 0.15
 
 
@@ -153,8 +169,8 @@ def quantize_effort(value: Any, profile: EffortProfile) -> str | int | None:
     return None
 
 
-#: One tool flips tool-conditional paths (the DSV4 encoder grades effort only
-#: in thinking mode, which tools force).
+#: One tool flips tool-conditional paths (a template may grade effort only
+#: when tools are offered).
 _PROBE_TOOLS = [
     {
         "type": "function",

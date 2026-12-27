@@ -4,12 +4,12 @@ How this repository relates to upstream FreeToken and how to keep it current. Fo
 
 ## What this tree is
 
-Upstream [FlashML-org/FreeToken](https://github.com/FlashML-org/FreeToken) at `173469a` ("perf(inkling2): split
-decode attention to fill one wave of the GPU (#972)"), plus the changes listed file by file in
+Upstream [FlashML-org/FreeToken](https://github.com/FlashML-org/FreeToken) at `7406070` ("fix(scheduler): measure
+prefill log throughput on the GPU (#1063)", after its release 0.2.5), plus the changes listed file by file in
 [changes-from-upstream.md](changes-from-upstream.md). The history is upstream's own up to `0d652e7`, then this
 project's commits on top (the first one holds everything up to 0.1.0), a merge of upstream up to `ee9789f`, five
 upstream commits cherry-picked (`74a3877`, `9c635a1`, `7d6490c`, `9b68e00`, `b6193e8`, authors kept), a merge of the
-rest up to `9b68e00`, merges up to `cc56b6b`, `ba31db2`, `e5856ac`, `c84946b` and `173469a`. Once
+rest up to `9b68e00`, merges up to `cc56b6b`, `ba31db2`, `e5856ac`, `c84946b`, `173469a` and `7406070`. Once
 the `upstream` remote is set up (below), `git diff $(git merge-base HEAD upstream/main)` shows every change against the
 upstream version this tree is based on.
 
@@ -17,11 +17,10 @@ upstream version this tree is based on.
 
 | Piece | Origin | Leaves the stack when |
 |---|---|---|
-| RCCL for tensor-parallel execution | upstream PR #135 (zihaomu) | #135 merges |
 | LDS clamp of the QSA attend kernel for RDNA's 64 KiB (a fixed 60 KiB budget) | community ROCm port (lukascechovic), upstream issue #349 | beside upstream's clamp (`7d6490c`, #587), which since `27740fe` sizes the tiles with q's itemsize as this one does and reads the device's limit: the same tiles at head_dim 256; can go once checked on both cards |
 | TP>1 relay handshake before the first request | community ROCm port (lukascechovic), upstream issue #364 | beside upstream's own fix since `a15ddda` (rank 0 holds its first send until every rank has subscribed): can go once a two-card server is checked without it |
 | GDN boundary carried across the prefill chunk seam | community ROCm port (lukascechovic) | upstream carries it |
-| qwen4_exp tensor parallelism | rewritten from the community port's | upstream supports qwen4_exp at TP>1 |
+| qwen4_exp tensor parallelism | rewritten from the community port's | upstream's (`fb70e7d`, NVFP4) also splits unevenly, with the MTP head, EXL3, GGUF and the K/V in RAM |
 | unequal cards, uneven split, int8 dense, GEMVs, host all-reduce, sampler, tuned tiles, blocked prefill, multi-request, RAM tier, review fixes | this repository | upstream merges it (to be proposed piece by piece) |
 | MTP head, EXL3 checkpoints, K/V in host RAM, short prefills through the expert cache, `--hybrid` on ROCm | this repository | upstream merges it |
 | this tree's MTP decoding (`spec_decode.py`, `models/qwen4_exp/mtp_head.py`) beside upstream's `--speculative-algorithm mtp` (`c2c3e82`, `dacac5f`) | this repository | upstream's verify runs on two cards with overlap scheduling, at this tree's speed and bits |
@@ -104,6 +103,15 @@ when a fetch happens). The NVFP4 prefill's down output reuses the gate_up buffer
 this tree's tiles and token blocks; it still returns a new tensor where upstream overwrites its input. Upstream's rank
 0 now waits for every rank's subscription before its first send (`a15ddda`): this tree's relay handshake stays beside
 it, and its test of a lost first request became a test that the send waits.
+
+At the merge of `7406070`: upstream merged RCCL (#135, `9fa95df`), which left the stack; its communicator is created at
+the start, so the cache plan counts its VRAM (Qwen4-35B-A3B Q8_0 on `xtx-xt-4x262k`: 7,118 expert slots instead of
+7,169). Upstream splits a model over GPUs by shard specs each model opts into (`d25f458`); qwen4_exp, qwen3_5_moe and
+mistral5_nano do not, and keep this tree's readers. Kernels are compiled at run time by hipcc (`d0776c7`) into
+`FREETOKEN_JIT_CACHE_DIR`. Not taken, because this tree's kernels do the same work: the hyper-connection mix
+(`55ac848`), the attention preparation and block selection (`2847e11`, `d624b39`), the trimmed split tiles (`e34e844`),
+fp8 index keys (`0ac4b11`) and NVFP4 / fp8 K/V rows (`d965835`) on Qwen3.8-Flash-Next and Qwen4-35B-A3B. torch's CPU
+operations run on one thread while serving (`f3bc558`) unless `OMP_NUM_THREADS` is set.
 
 ## Keeping current
 

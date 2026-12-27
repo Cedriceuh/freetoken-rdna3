@@ -19,6 +19,7 @@ def test_server_start_warms_the_frontend_tokenizer(monkeypatch):
     monkeypatch.setattr(api.FrontendManager, "warm_frontend_tokenizer", lambda self: order.append("tokenizer"))
     monkeypatch.setattr(api.uvicorn, "run", lambda *a, **k: order.append("serve"))
     config = SimpleNamespace(server_host="127.0.0.1", server_port=0, api_key=None, cors_origins=None, use_dummy_weight=False,
-                             zmq_frontend_addr="", zmq_tokenizer_addr="", frontend_create_tokenizer_link=False)
+                             zmq_frontend_addr="", zmq_tokenizer_addr="", frontend_create_tokenizer_link=False,
+                             tokenizer_mode="auto")
     api.run_api_server(config, lambda: SimpleNamespace(processes=[]), run_shell=False)
     assert order == ["tokenizer", "serve"]

@@ -24,6 +24,10 @@ from freetoken.moe.fused import moe_align_block_size
 _TL_DTYPE = None
 
 
+# packed bytes per decode K tile; every K the decode GEMM sees (H, and I or its shard) is a multiple of twice this
+DECODE_BLOCK_KB = 128
+
+
 def _compute_type(dtype: torch.dtype):
     import triton.language as tl
 
@@ -43,7 +47,7 @@ def _grouped_decode(
     *,
     a_row_is_route: bool,
     mul_routed_weight: bool,
-    block_size_kb: int = 128,
+    block_size_kb: int = DECODE_BLOCK_KB,
     miss_kwargs: dict | None = None,
 ) -> torch.Tensor:
     """Grouped per-route GEMM ``c[t,r,:] = a[row] @ dequant(W[slot])^T``.
