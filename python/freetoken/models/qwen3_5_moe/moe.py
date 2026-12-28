@@ -49,11 +49,13 @@ class _SharedExpert(BaseOP):
         """Int8 decode rows: the gate | up GEMV applies silu_and_mul as it stores (FREETOKEN_SHARED_ACT_IN_GEMV), the
         same bits as the Triton activation after it, one kernel less; None otherwise (flashinfer's activation is
         another reference)."""
-        if not self._act_int8_ok(x):
+        from freetoken.kernel import int8_gemm_wmma
+
+        gu = self.gate_up_proj
+        if not self._act_int8_ok(x) or int8_gemm_wmma.takes(x, gu.weight):  # FREETOKEN_INT8_WMMA: its own launch
             return None
         from freetoken.kernel.triton.int8_gemv import gemv_int8_act_mul
 
-        gu = self.gate_up_proj
         return gemv_int8_act_mul(x, gu.weight, gu.weight_scale)
 
     def _act_int8_ok(self, x: torch.Tensor) -> bool:

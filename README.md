@@ -41,7 +41,7 @@ running together share the cards, and each one is slower.
 
 | Model | RAM locked | Writing | Reading | Agent turn |
 |---|---:|---:|---:|---:|
-| Qwen4-35B-A3B, NVFP4 | 32 GiB | 181-281 tok/s | 6000-7000 tok/s | 0.20-0.24 s |
+| Qwen4-35B-A3B, NVFP4 | 32 GiB | 296-498 tok/s | 6900-8900 tok/s | 0.17-0.20 s |
 | Mistral 5 Nano, MXFP4 experts | 54 GiB | 138-150 tok/s | 5870-8220 tok/s | 0.31-1.26 s |
 | Qwen3.8-Flash-Next, EXL3 3.05 bpw | 63 GiB | 135-172 tok/s | 3490-3770 tok/s | 0.45-0.46 s |
 | Qwen3.8-Flash-Next, NVFP4 | 85 GiB | 115-142 tok/s | 3160-4030 tok/s | 0.55-0.65 s |
@@ -50,7 +50,7 @@ running together share the cards, and each one is slower.
 
 | Model | RAM locked | Writing | Reading | Agent turn |
 |---|---:|---:|---:|---:|
-| Qwen4-35B-A3B, NVFP4 | 26 GiB | 156-179 tok/s | 4800-5200 tok/s | 0.26-0.28 s |
+| Qwen4-35B-A3B, NVFP4 | 26 GiB | 155-184 tok/s | 4900-6600 tok/s | 0.22-0.24 s |
 | Mistral 5 Nano, MXFP4 experts | 52 GiB | 86-92 tok/s | 3640-4160 tok/s | 0.76-1.17 s |
 | Qwen3.8-Flash-Next, EXL3 3.05 bpw | 53 GiB | 68-75 tok/s | 2380-2680 tok/s | 0.79-0.91 s |
 | Qwen3.8-Flash-Next, NVFP4 | 74 GiB | 46-55 tok/s | 2350-2900 tok/s | 1.18-1.28 s |
@@ -59,7 +59,7 @@ running together share the cards, and each one is slower.
 
 | Model | RAM locked | Writing | Reading | Agent turn |
 |---|---:|---:|---:|---:|
-| Qwen4-35B-A3B, NVFP4 | 26 GiB | 138-157 tok/s | 4400-4700 tok/s | 0.31-0.34 s |
+| Qwen4-35B-A3B, NVFP4 | 26 GiB | 143-168 tok/s | 4600-6100 tok/s | 0.27-0.29 s |
 | Mistral 5 Nano, MXFP4 experts | 52 GiB | 73-81 tok/s | 3380-3830 tok/s | 0.84-1.28 s |
 | Qwen3.8-Flash-Next, EXL3 3.05 bpw | 53 GiB | 54-60 tok/s | 2160-2420 tok/s | 0.90-1.03 s |
 | Qwen3.8-Flash-Next, NVFP4 | 74 GiB | 37-43 tok/s | 2180-2630 tok/s | 1.30-1.39 s |
@@ -162,7 +162,7 @@ time. Past 262,144 tokens in all, the attention data moves from VRAM to system R
 | [Mistral 5 Nano](docs/rdna3/mistral5-nano.md#contexts-prefix-cache-and-memory), MXFP4 experts | 1 of 131k, or of 262k with `--ctx 262144` | 4 sharing 262k | 4 of 262k in 63 GiB | 1M, as trained (63 GiB) |
 
 With four agents at 257-260k tokens each, Qwen3.8-Flash-Next EXL3 3.05 bpw writes 29.6-31.6 tok/s for each of them
-(an earlier build); with four conversations of 223-240k tokens, Qwen4-35B-A3B writes 88-98 tok/s for each. How it works:
+and, with four conversations of 223-240k tokens, Qwen4-35B-A3B 88-98 (both on earlier builds). How it works:
 [long context](docs/rdna3/long-context.md).
 
 The settings were measured on an RX 7900 XTX, an RX 7900 XT and the two together. Two identical cards or a 16 GB card

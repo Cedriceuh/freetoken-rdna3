@@ -161,7 +161,7 @@ only (more ranks would use RCCL). Nothing beyond two GPUs has been run.
 ## Other models?
 
 The settings are tuned for Qwen3.8-Flash-Next NVFP4 (the tuned kernel tiles, the chunk sizes and the memory ratios are
-this model's). Qwen4-35B-A3B NVFP4, the 35B model of the same family, runs on the same ones: 173-180 tok/s with room for
+this model's). Qwen4-35B-A3B NVFP4, the 35B model of the same family, runs on them with kernels of its own: 240-264 tok/s with room for
 four requests of 262k in ~47 GiB of RAM on two cards ([qwen4-35b.md](qwen4-35b.md)). Mistral 5 Nano (95B, text only)
 runs on one card or two with settings of its own ([mistral5-nano.md](mistral5-nano.md)). ERNIE 5.5 Flash Preview has a server
 of its own ([ernie55.md](ernie55.md)). Other models FreeToken supports ([models.md](../models.md)) should load with upstream's behavior plus

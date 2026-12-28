@@ -32,6 +32,7 @@ if _STRIPES < 0 or _STRIPES & (_STRIPES - 1):
 # the clock, so that an expert used again outlives one admitted once (0: plain LRU, flashlib's stamps)
 _HIT_BONUS = max(0, int(os.environ.get("FREETOKEN_MOE_HIT_BONUS", "480")))
 _BLOCKS_PER_BANK = 2
+_MAX_ROUTES = 256
 _CHUNK = 2048  # int32 words a program copies per iteration (8 KiB)
 
 
@@ -69,59 +70,72 @@ def _ensure_copy_kernel(query_ptr, slot_of_id_ptr, id_of_slot_ptr, lru_usage_ptr
         # flashlib's _lru_ensure_kernel (sequential victims), statistics compiled out, or the striped victims
         step = tl.load(lru_step_ptr) + 1
         tl.store(lru_step_ptr, step)
-        q, kmask, miss, first, first_miss, rank, num_missing, out = _phase1(
-            query_ptr, slot_of_id_ptr, lru_usage_ptr, num_copy_ptr, step, K, BLOCK_K, id_base, HIT_BONUS)
-        if num_missing > 0:
-            tl.debug_barrier()
-            striped = num_missing * 0
-            if STRIPES > 0:
-                if num_missing <= STRIPES:
-                    # slot r * STRIPES + j is in stripe j; each stripe's oldest by (usage, slot), flashlib's packed key;
-                    # this call's hits are stamped step + HIT_BONUS (step when 0): never victims
-                    c2 = tl.arange(0, BLOCK_C // STRIPES)[:, None] * STRIPES + tl.arange(0, STRIPES)[None, :]
-                    m2 = c2 < num_cached
-                    u2 = tl.load(lru_usage_ptr + c2, mask=m2, other=USAGE_MAX)
-                    key = tl.where(m2 & (u2 != step + HIT_BONUS), (u2.to(tl.int64) << SLOT_BITS) | c2.to(tl.int64),
-                                   0x7FFFFFFFFFFFFFFF)
-                    smin = tl.min(key, axis=0)
-                    j = tl.arange(0, STRIPES)
-                    # stripe j serves the miss of rank (j - step * 79) mod STRIPES
-                    si = ((j - step * 79) % STRIPES + STRIPES) % STRIPES
-                    take = si < num_missing
-                    if tl.sum((take & (smin == 0x7FFFFFFFFFFFFFFF)).to(tl.int32)) == 0:
-                        striped = num_missing
-                        sv = (smin & ((1 << SLOT_BITS) - 1)).to(tl.int32)
-                        # the plan in rank order, then each side reads the other's half of it back
-                        tl.store(src_ptr + rank, q - id_base, mask=first_miss)
-                        tl.store(dst_ptr + si, sv, mask=take)
-                        tl.debug_barrier()
-                        e = tl.load(src_ptr + si, mask=take, other=0) + id_base
-                        old = tl.load(id_of_slot_ptr + sv, mask=take, other=-1)
-                        tl.store(slot_of_id_ptr + old, -1, mask=take & (old >= 0))
-                        tl.store(id_of_slot_ptr + sv, e, mask=take)
-                        tl.store(slot_of_id_ptr + e, sv, mask=take)
-                        tl.store(lru_usage_ptr + sv, step, mask=take)
-                        out = tl.where(miss, tl.load(dst_ptr + rank, mask=miss, other=-1), out)
-            if striped == 0:
-                c = tl.arange(0, BLOCK_C)
-                cmask = c < num_cached
-                u = tl.load(lru_usage_ptr + c, mask=cmask, other=USAGE_MAX)
-                umax = tl.full([BLOCK_C], USAGE_MAX, u.dtype)
-                u = tl.where((u == step + HIT_BONUS) | (~cmask), umax, u)
-                for i in tl.range(num_missing):
-                    victim = tl.argmin(u, axis=0).to(tl.int32)
-                    old = tl.load(id_of_slot_ptr + victim)
-                    if old >= 0:
-                        tl.store(slot_of_id_ptr + old, -1)
-                    e = tl.sum(tl.where((rank == i) & first_miss, q, 0))
-                    tl.store(id_of_slot_ptr + victim, e)
-                    tl.store(slot_of_id_ptr + e, victim)
-                    tl.store(lru_usage_ptr + victim, step)
-                    tl.store(dst_ptr + i, victim)
-                    tl.store(src_ptr + i, e - id_base)
-                    out = tl.where((rank == i) & miss, victim, out)
-                    u = tl.where(c == victim, umax, u)
-        tl.store(out_ptr + tl.arange(0, BLOCK_K), out, mask=kmask)
+        # every route a hit (the usual step where the cache holds every expert): no dedup, whose [K, K] block is most of
+        # the time of a wide step (192 routes: ~75 us a layer)
+        k0 = tl.arange(0, BLOCK_K)
+        m0 = k0 < K
+        s0 = tl.load(slot_of_id_ptr + tl.load(query_ptr + k0, mask=m0, other=-1) + id_base, mask=m0, other=-1)
+        # query_ptr may be out_ptr: every warp has read the experts before one stores a slot over them (few routes: each warp
+        # computes the sum below alone, nothing else holds them together)
+        tl.debug_barrier()
+        if tl.sum((m0 & (s0 < 0)).to(tl.int32)) == 0:
+            tl.store(num_copy_ptr, 0)
+            tl.store(lru_usage_ptr + s0, step + HIT_BONUS, mask=m0)
+            tl.store(out_ptr + k0, s0, mask=m0)
+        else:
+            q, kmask, miss, first, first_miss, rank, num_missing, out = _phase1(
+                query_ptr, slot_of_id_ptr, lru_usage_ptr, num_copy_ptr, step, K, BLOCK_K, id_base, HIT_BONUS)
+            if num_missing > 0:
+                tl.debug_barrier()
+                striped = num_missing * 0
+                if STRIPES > 0:
+                    if num_missing <= STRIPES:
+                        # slot r * STRIPES + j is in stripe j; each stripe's oldest by (usage, slot), flashlib's packed key;
+                        # this call's hits are stamped step + HIT_BONUS (step when 0): never victims
+                        c2 = tl.arange(0, BLOCK_C // STRIPES)[:, None] * STRIPES + tl.arange(0, STRIPES)[None, :]
+                        m2 = c2 < num_cached
+                        u2 = tl.load(lru_usage_ptr + c2, mask=m2, other=USAGE_MAX)
+                        key = tl.where(m2 & (u2 != step + HIT_BONUS), (u2.to(tl.int64) << SLOT_BITS) | c2.to(tl.int64),
+                                       0x7FFFFFFFFFFFFFFF)
+                        smin = tl.min(key, axis=0)
+                        j = tl.arange(0, STRIPES)
+                        # stripe j serves the miss of rank (j - step * 79) mod STRIPES
+                        si = ((j - step * 79) % STRIPES + STRIPES) % STRIPES
+                        take = si < num_missing
+                        if tl.sum((take & (smin == 0x7FFFFFFFFFFFFFFF)).to(tl.int32)) == 0:
+                            striped = num_missing
+                            sv = (smin & ((1 << SLOT_BITS) - 1)).to(tl.int32)
+                            # the plan in rank order, then each side reads the other's half of it back
+                            tl.store(src_ptr + rank, q - id_base, mask=first_miss)
+                            tl.store(dst_ptr + si, sv, mask=take)
+                            tl.debug_barrier()
+                            e = tl.load(src_ptr + si, mask=take, other=0) + id_base
+                            old = tl.load(id_of_slot_ptr + sv, mask=take, other=-1)
+                            tl.store(slot_of_id_ptr + old, -1, mask=take & (old >= 0))
+                            tl.store(id_of_slot_ptr + sv, e, mask=take)
+                            tl.store(slot_of_id_ptr + e, sv, mask=take)
+                            tl.store(lru_usage_ptr + sv, step, mask=take)
+                            out = tl.where(miss, tl.load(dst_ptr + rank, mask=miss, other=-1), out)
+                if striped == 0:
+                    c = tl.arange(0, BLOCK_C)
+                    cmask = c < num_cached
+                    u = tl.load(lru_usage_ptr + c, mask=cmask, other=USAGE_MAX)
+                    umax = tl.full([BLOCK_C], USAGE_MAX, u.dtype)
+                    u = tl.where((u == step + HIT_BONUS) | (~cmask), umax, u)
+                    for i in tl.range(num_missing):
+                        victim = tl.argmin(u, axis=0).to(tl.int32)
+                        old = tl.load(id_of_slot_ptr + victim)
+                        if old >= 0:
+                            tl.store(slot_of_id_ptr + old, -1)
+                        e = tl.sum(tl.where((rank == i) & first_miss, q, 0))
+                        tl.store(id_of_slot_ptr + victim, e)
+                        tl.store(slot_of_id_ptr + e, victim)
+                        tl.store(lru_usage_ptr + victim, step)
+                        tl.store(dst_ptr + i, victim)
+                        tl.store(src_ptr + i, e - id_base)
+                        out = tl.where((rank == i) & miss, victim, out)
+                        u = tl.where(c == victim, umax, u)
+            tl.store(out_ptr + tl.arange(0, BLOCK_K), out, mask=kmask)
         if COPIERS > 0:
             # every thread releases its own stores of the plan once the whole program has made them
             tl.debug_barrier()
@@ -157,7 +171,7 @@ def _ensure_copy_kernel(query_ptr, slot_of_id_ptr, id_of_slot_ptr, lru_usage_ptr
 def supported(query: torch.Tensor, id_of_slot: torch.Tensor) -> bool:
     """Shapes lru_ensure serves with its sequential strategy (the one this kernel carries)."""
     k, num_cached = query.numel(), id_of_slot.numel()
-    return (ENABLED and query.dtype == torch.int32 and query.is_contiguous() and k <= 128
+    return (ENABLED and query.dtype == torch.int32 and query.is_contiguous() and k <= _MAX_ROUTES
             and not (num_cached >= _STREAMING_THRESHOLD and k <= _STREAMING_MAX_K))
 
 

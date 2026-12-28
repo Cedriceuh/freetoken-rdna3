@@ -40,6 +40,12 @@ _HC_MIX_IN_GEMV = os.environ.get("FREETOKEN_HC_MIX_IN_GEMV", "1") != "0"
 # launch (kernel/int8_gemv_exact.py, the same bits)
 _HC_DOWN_MIX = os.environ.get("FREETOKEN_HC_DOWN_MIX", "1") == "1"
 
+# FREETOKEN_HC_CHAIN (default 0): with the host all-reduce, a decode step of up to 32 rows runs a block's closing
+# all-reduce, the combine, the norm and the next hyper-connection's two int8 projections with the mix in one launch
+# (kernel/csrc/jit/hc_chain.cuh): two to three launches less a block; up to 4 rows the bits of the separate GEMVs, past
+# them the projections' sums are taken in an order of their own (a rounding change)
+_HC_CHAIN = os.environ.get("FREETOKEN_HC_CHAIN", "0") == "1"
+
 
 def grouped_plus_one_rms_norm(
     x: torch.Tensor, weight: torch.Tensor, eps: float, num_groups: int
@@ -155,6 +161,8 @@ class GatedResidual(BaseOP):
 
     def mix_normed(self, rn: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor | None]:
         """``mix`` from the already normed streams (``combine_norm`` of the block before computed them)."""
+        if isinstance(rn, tuple):  # FREETOKEN_HC_CHAIN: the launch before mixed them too
+            return rn
         fused = self._mix_int8(rn)
         if fused is not None:
             return fused
@@ -169,6 +177,7 @@ class GatedResidual(BaseOP):
         if not (_HC_SILU_EPILOGUE and rn.is_cuda and rn.dim() == 2 and rn.dtype is torch.bfloat16
                 and rn.stride(-1) == 1 and not self.inject_apart):
             return None
+        from freetoken.kernel import int8_gemm_wmma
         from freetoken.kernel.triton.int8_gemv import (ROWS_MAX, gemv_int8, gemv_int8_hc_down_mix, gemv_int8_hc_mix,
                                                        rows_max)
         from freetoken.layers.quantization.int8_weight_only import Int8WeightOnlyLinearMethod
@@ -178,10 +187,14 @@ class GatedResidual(BaseOP):
         if not all(isinstance(op.quant_method, Int8WeightOnlyLinearMethod) and op.bias is None for op in (down, up)):
             return None
         m = rn.shape[0]
-        if not (m == 1 or (1 < m <= ROWS_MAX and rn.is_contiguous())):  # the rows Int8WeightOnlyLinearMethod takes
+        wide = int8_gemm_wmma.takes(rn, down.weight)  # FREETOKEN_INT8_WMMA
+        if not wide and not (m == 1 or (1 < m <= ROWS_MAX and rn.is_contiguous())):  # the rows Int8WeightOnlyLinearMethod takes
             return None
         out = mixed = None
-        if _HC_DOWN_MIX and _HC_MIX_IN_GEMV:
+        if wide:
+            out = int8_gemm_wmma.gemm_int8_wmma(rn, down.weight, down.weight_scale, silu_hc=self.hc_count,
+                                                silu_cols=self.lowrank)
+        elif _HC_DOWN_MIX and _HC_MIX_IN_GEMV:
             sync = self._down_mix_sync(rn.device)
             if sync is not None:
                 fused = gemv_int8_hc_down_mix(rn, down.weight, down.weight_scale, up.weight, up.weight_scale,
@@ -192,13 +205,32 @@ class GatedResidual(BaseOP):
             out = gemv_int8(rn, down.weight, down.weight_scale, silu_hc=self.hc_count, silu_cols=self.lowrank)
         s = out[:, self.lowrank : self.lowrank + self.hc_count] if self.use_combine else None
         lora = out[:, : self.lowrank]
-        if mixed is None and _HC_MIX_IN_GEMV:
+        if mixed is None and _HC_MIX_IN_GEMV and not wide:
             mixed = gemv_int8_hc_mix(lora, up.weight, up.weight_scale, rn, self.hc_count)
+        if mixed is None and int8_gemm_wmma.hc_mix_takes(lora, up.weight, rn, self.hc_count):
+            mixed = int8_gemm_wmma.hc_mix_int8_wmma(lora, up.weight, up.weight_scale, rn)
         if mixed is None:
             # past the up projection's own row limit (its weight is cheaper dequantized for one GEMM): its forward
             gate = gemv_int8(lora, up.weight, up.weight_scale) if m <= rows_max(*up.weight.shape) else up.forward(lora)
             mixed = hc_gate_mix(rn, gate, self.hc_count)
         return mixed, s
+
+    def chain_operands(self):
+        """FREETOKEN_HC_CHAIN: the (weight, scale) of the down and up projections, for the all-reduce before this mix to
+        run it in its own launch (kernel/host_allreduce.py HostAllReduce.hc_chain); None when they are not int8."""
+        if not _HC_CHAIN or self.inject_apart or self.hc_count != 4 or self.lowrank % 256 or self.hidden_size % 512:
+            return None
+        from freetoken.layers.quantization.int8_weight_only import Int8WeightOnlyLinearMethod
+
+        ops = (self.input_mix_weight_down_block_inject if self.use_combine else self.input_mix_weight_down,
+               self.input_mix_weight_up)
+        if not all(isinstance(op.quant_method, Int8WeightOnlyLinearMethod) and op.bias is None for op in ops):
+            return None
+        return tuple((op.weight, op.weight_scale) for op in ops)
+
+    def chained(self, mixed: torch.Tensor, cols: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor | None]:
+        """What ``mix`` returns, from ``hc_chain``'s mixed streams and down columns."""
+        return mixed, cols[:, self.lowrank : self.lowrank + self.hc_count] if self.use_combine else None
 
     def _down_mix_sync(self, device: torch.device) -> torch.Tensor | None:
         """The two counters of this hyper-connection's fused down + mix launch (FREETOKEN_HC_DOWN_MIX), allocated at

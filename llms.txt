@@ -34,8 +34,8 @@ build).
   262k conversations and one of 1M measured, quality to 988k.
 
 - [Qwen4-35B-A3B](docs/rdna3/qwen4-35b.md): the 35B model of the same family from its NVFP4 checkpoint, with the same
-  settings -- how to run it, the measured speeds (greedy decode 181-281 tok/s from 9k to 260k tokens on two cards,
-  156-179 on an XTX and 138-157 on an XT up to 124k; reading at 6.0-7.0k, 4.8-5.2k and 4.4-4.7k tok/s) and memory
+  settings -- how to run it, the measured speeds (greedy decode 296-498 tok/s from 9k to 260k tokens on two cards,
+  155-184 on an XTX and 143-168 on an XT up to 124k; reading at 6.9-8.9k, 4.9-6.6k and 4.6-6.1k tok/s) and memory
   (four 262k conversations in ~47 GiB of RAM, six in 58, six of 500k or three of 1M in 88; 26 GiB on one card).
 
 - [Mistral 5 Nano](docs/rdna3/mistral5-nano.md): the 95B MoE from its MXFP4 checkpoint, text only, on the two cards or on

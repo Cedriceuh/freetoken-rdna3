@@ -12,7 +12,7 @@ from datetime import timedelta
 from typing import Any, Callable, Dict, Iterable, NamedTuple, Tuple
 
 import torch
-from freetoken.spec_decode import MTP_ENABLED, SPEC_GLUE_KERNELS, SPEC_M, apply_rollback
+from freetoken.spec_decode import MTP_ENABLED, SPEC_GLUE_KERNELS, SPEC_M, apply_rollback, commit_single_rows
 from freetoken.attention import AttnType, attention_backend_info, create_attention_backend
 from freetoken.attention.linear import LinearAttnBackend, gdn_slot
 from freetoken.core import Batch, Context, Req, set_global_ctx
@@ -801,6 +801,7 @@ class Engine:
                 logger.info(f"GDN snapshots in host memory: {self.linear_state_pool.num_snap_slots} slots, "
                             f"{self.linear_state_pool.snap_bytes() / 2**20:.0f} MiB mapped; the device pool keeps "
                             f"{self.linear_state_pool.num_slots} working slots")
+            self.linear_state_pool.max_requests = config.max_running_req
             self.ctx.linear_state_pool = self.linear_state_pool
         else:
             self.linear_state_pool = None
@@ -1973,11 +1974,15 @@ class Engine:
 
     def forward_batch(self, batch: Batch, args: BatchSamplingArgs) -> ForwardOutput:
         assert torch.cuda.current_stream() == self.stream
+        if self.linear_state_pool is not None:
+            self.linear_state_pool.before_forward([gdn_slot(r) for r in batch.reqs], batch.is_decode)
         if batch.is_decode and prefill_hooks.ASYNC_AR[0]:
             # a prefill made the compute stream wait for RCCL's on the GPU: the decode graphs replayed after it ran a
             # third slower at four requests until the host synchronized (journey.md section 33)
             prefill_hooks.ASYNC_AR[0] = False
             torch.cuda.synchronize()
+        if not batch.is_prefill and self.moe_offload_cache is not None:
+            self.moe_offload_cache.before_decode()
         if batch.is_prefill:
             batch.prefill_started = next(self.prefill_started_events)
             batch.prefill_started.record(self.stream)
@@ -1999,6 +2004,8 @@ class Engine:
         for req in batch.reqs:
             req.complete_one()
 
+        if batch.is_decode and batch.spec_m == 1 and self.linear_state_pool is not None:
+            commit_single_rows(batch.linear_table_idx, self._spec_pad_slot())
         if batch.is_decode and self.__dict__.get("_logits_local"):
             logits = self.model.lm_head.gather_full(logits)
         if batch.is_decode and batch.spec_m > 1:

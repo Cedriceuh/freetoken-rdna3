@@ -165,9 +165,11 @@ little faster than with the K/V in VRAM (more expert slots). How it works and wh
 
 **On one card** the K/V moves to RAM the same way (`--gpus 1 --agents 4`): not measured.
 
-**Qwen4-35B-A3B on an uneven pair** (`[uneven ram 35b]`): every running request verifies drafts at full depth, the rows of
-a step chosen from its measured times (`FREETOKEN_SPEC_STEP_COSTS`), and a long read leaves decode steps to the requests
-that write (`FREETOKEN_DECODE_INTERLEAVE`): [qwen4-35b.md](qwen4-35b.md#several-requests-at-once).
+**Qwen4-35B-A3B on an uneven pair** (`[uneven 35b]`): every running request verifies drafts at full depth, the rows of
+a step chosen from its measured times (`FREETOKEN_SPEC_STEP_COSTS`), a long read leaves decode steps to the requests
+that write (`FREETOKEN_DECODE_INTERLEAVE`), and its decode steps and prompts run in fused kernels written for gfx11
+(`FREETOKEN_INT8_WMMA`, `_NVFP4_GROUPED`, `_MOE_FRONT`, `_HC_CHAIN`, `_GDN_STEP`, `_QSA_NATIVE`, `_NVFP4_PROMPT`:
+[options.md](options.md)): [qwen4-35b.md](qwen4-35b.md#several-requests-at-once).
 
 ## One card (`one-card.env`)
 
@@ -188,6 +190,10 @@ verify steps mostly stay at 2 rows, the extra rows' missing experts crossing PCI
 | context | 131,072 | the faster setting, not a limit: `--ctx 262144` serves the full context on either card, its K/V taking VRAM from the expert cache (decode 18-28 % slower with Qwen3.8-Flash-Next, 5-9 % with Qwen4-35B-A3B: [benchmarks.md](benchmarks.md#one-card-with-the-full-262144-tokens---ctx-262144)) |
 
 RAM: ~74 GiB while serving, locked (EXL3 3.05 bpw: ~53 GiB).
+
+**Qwen4-35B-A3B on one card** (`[35b]`): the prompts' sparse attention and experts and a decode step's attention in
+those kernels too (`FREETOKEN_QSA_NATIVE=2`, `FREETOKEN_NVFP4_PROMPT=1`), and `FREETOKEN_INT8_WMMA=5`, which serves
+several requests; the others are written for two cards' shares of the layers.
 
 The one-card settings were measured for speed, not run on the agentic benchmark.
 

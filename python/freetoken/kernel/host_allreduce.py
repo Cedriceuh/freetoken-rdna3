@@ -14,14 +14,16 @@ Env:
   FREETOKEN_HOST_ALLREDUCE_TIMEOUT_S  a peer missing for this long traps the kernel (default 300; 0 = never).
                                       Generous on purpose: on a cold kernel cache the two ranks (different
                                       shapes under an uneven split) JIT-compile at different times.
-  FREETOKEN_HOST_ALLREDUCE_AHEAD      1 (default): a thread loads 4 of the peer's 16-byte chunks before it sums any (a
-                                      message of up to 32 KB in one round of PCIe reads), each in one 16-byte load when
-                                      the pages are registered uncached; 0: one chunk at a time, two 8-byte atomic
-                                      loads each. The same bits
+  FREETOKEN_HOST_ALLREDUCE_AHEAD      1 (default): with uncached pages a message of up to 128 KB goes in 16 parts, each
+                                      with its flag, so that a rank reads the first while it writes the last (4 / 12 /
+                                      24 rows of 2048 bf16, both cards in step: 9.0 / 13.2 / 21.3 -> 7.7 / 10.4 / 15.0
+                                      us a call in a graph); others 4 of the peer's 16-byte chunks at a time; 0: one
+                                      chunk at a time, two 8-byte atomic loads each. The same bits
   FREETOKEN_HOST_ALLREDUCE_WAITLOG    debug, 1: every call stores how long it waited for the peer (100 MHz
                                       ticks) in the shared region, which then stays in /dev/shm
                                       (freetoken-hostar-*-waitlog) for a reader: int64 [rank][seq % 65536]
-                                      after the four slots; each rank's last seq is its flag (offset rank * 64)
+                                      after the four slots; each rank's last seq is the larger of its flags (offset
+                                      rank * 64, and 4096 + rank * 4096 for the messages that go in 16 parts)
 """
 from __future__ import annotations
 
@@ -41,7 +43,7 @@ MAX_ENV = "FREETOKEN_HOST_ALLREDUCE_MAX"
 # prefill's, which RCCL carries otherwise), through four more slots of that size in the shared region, in three
 # launches (copy, handshake, add: csrc/jit/host_allreduce.cuh); the same a + b as the small ones
 MID_ENV = "FREETOKEN_HOST_ALLREDUCE_MID_MB"
-_DATA_OFFSET = 4096
+_DATA_OFFSET = 12288
 _WAIT_LOG_LEN = 1 << 16
 _HIP_REGISTER_MAPPED = 0x2
 _HIP_REGISTER_UNCACHED = 0x80000000
@@ -64,12 +66,20 @@ def max_bytes() -> int:
 def _module():
     return load_jit(
         "host_allreduce",
-        "v22",  # v22: hc combine for stream widths from 1032; v2: alignas(16) out buffer; v3: optional wait log; v6: the peer's chunks loaded ahead; v11: all-gather, hc combine; v15: mid-size
+        "v37",  # v33: streamed, hc combine up to 32 rows; v22: hc combine for stream widths from 1032; v2: alignas(16) out buffer; v3: optional wait log; v6: the peer's chunks loaded ahead; v11: all-gather, hc combine; v15: mid-size
         cuda_files=["host_allreduce.cuh"],
         cuda_wrappers=[("run", "&HostAllReduce::run"), ("gather", "&HostAllGather::run"),
                        ("hc_combine", "&HostAllReduceHcCombine::run"), ("mid", "&HostAllReduceMid::run"),
                        ("mid_bytes", "&HostMidBytes::run")],
     )
+
+
+@lru_cache(maxsize=None)
+def _chain():
+    return load_jit("hc_chain", "v12",
+                    cuda_files=["host_allreduce.cuh", "int8_gemm_wmma.cuh", "int8_gemv_exact.cuh", "code_warm.cuh",
+                                "hc_chain.cuh"],
+                    cuda_wrappers=[("run", "&HostAllReduceHcChain::run")])
 
 
 def _hip_library_path() -> str:
@@ -158,9 +168,11 @@ class HostAllReduce:
         self._gather = _module().gather
         self._hc = _module().hc_combine
         self._flags = None
+        self._sync = torch.zeros(4, dtype=torch.int32, device=self.counter.device)  # hc_chain's, before any capture
         # 16-byte plain loads only on uncached pages (no cached copy of the peer's bytes to read)
         uncached = bool(flags & _HIP_REGISTER_UNCACHED)
         self._ahead = (2 if uncached else 1) if os.environ.get("FREETOKEN_HOST_ALLREDUCE_AHEAD", "1") == "1" else 0
+        self.chains = self._ahead == 2  # hc_chain reads the peer with plain loads: uncached pages only
         dist.barrier(group=cpu_group)
 
     def close(self) -> None:
@@ -267,6 +279,22 @@ class HostAllReduce:
         self._hc(x, self.counter, self.base, self.rank, self.slot_bytes, self.timeout_ticks, self.wait_log, self._ahead,
                  residual, inj, norm_weight, rn, float(eps), self._flags)
         return rn
+
+    def hc_chain(self, x: torch.Tensor, residual: torch.Tensor, inj: torch.Tensor, norm_weight: torch.Tensor,
+                 eps: float, down: tuple[torch.Tensor, torch.Tensor], up: tuple[torch.Tensor, torch.Tensor],
+                 exact: bool | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+        """FREETOKEN_HC_CHAIN: ``hc_combine``, then the next hyper-connection's int8 projections (weight, scale) of the
+        normed streams in one launch: the mixed streams [rows, hidden] and the down projection's columns [rows, down
+        rows]. ``exact`` (default: up to 4 rows): the bits of kernel/int8_gemv_exact.py's down and mix; past them those of
+        kernel/int8_gemm_wmma.py's down, and its mix at shape (4, 1, 4)."""
+        m = x.shape[0]
+        exact = m <= 4 if exact is None else exact
+        out = torch.empty_like(x)
+        cols = torch.empty((m, down[0].shape[0]), dtype=torch.bfloat16, device=x.device)
+        _chain().run(x, self.counter, self.base, self.rank, self.slot_bytes, self.timeout_ticks, self.wait_log, residual,
+                     inj, norm_weight, torch.empty_like(residual), float(eps), *down, cols, *up, out, self._sync,
+                     int(exact))
+        return out, cols
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         self._run(x.view(-1), self.counter, self.base, self.rank, self.slot_bytes, self.timeout_ticks, self.wait_log,

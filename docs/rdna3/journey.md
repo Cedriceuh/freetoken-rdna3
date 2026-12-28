@@ -3791,7 +3791,57 @@ driver took the queues off the card and put them back.
   - decider-4b (text, a 5,205-token state, an image): the same probabilities to the last digit.
 - **Not started on the merge:** ERNIE 5.5 Flash and the NVFP4 checkpoint of Qwen3.8-Flash-Next; only their tests ran.
 
-## 67. Still open
+## 67. Qwen4-35B-A3B up to twice as fast at six requests: fused decode steps, native prompt kernels (2026-12-28)
+
+Two cards (7900 XTX + XT), NVFP4, six requests of room, temperature 0.6. The build before (0a37e0e) and this one on the same
+loads:
+
+| | before | after |
+|---|---|---|
+| six requests writing, together | 515 tok/s | 1,017 |
+| three requests | 371 tok/s | 689 |
+| one request, greedy | 261 tok/s | 348 |
+| first token, prompts of 600 / 1,336 / 3,965 tokens | 151 / 222 / 615 ms | 130 / 190 / 516 |
+| six clients, 1,386-token prompts, 64 tokens written | 2.63 requests/s | 3.64 |
+| a cold prompt of 198,941 tokens | 29.6 s | 23.8 |
+
+The released image against that build with `--agents 6`, 600 tokens each on eight prompts hard to predict: one request 233 ->
+316 tok/s, two together 268 -> 383, three 310 -> 491, four 383 -> 610, six 422 -> 751. The default two-card setup and one
+card got the same kernels where they apply ([qwen4-35b.md](qwen4-35b.md#depth-sweep-two-cards-and-one)); on one card the
+decode's own (written for each card's share of a layer) do not, and one request gains little.
+
+- **Decode.** A step of six requests spent its time re-reading the same weights once a row, and a step of one request in the
+  gaps between ~1,000 launches. The int8 projections on the matrix cores (six requests 484 -> 673 tok/s), the routed experts
+  decoded once for the rows that share them (-> 750), the router with the shared expert in one launch (-> 824), each waiting
+  program reading its kernel's code ahead (-> 855: after the experts of a wide step the code itself came from VRAM a line at
+  a time), the linear-attention layer in one launch without a copy of its state after every row (-> 940), both expert
+  projections in one launch (-> ~1,000). Up to 5 drafts a request instead of 3: code rewrites 342 -> 387 tok/s at one
+  request, 181 -> 200 each at six; hard text unchanged within the drift; 380-440 MiB more VRAM a card.
+- **Prompts.** The server's log showed that with six requests about half of the active time goes to reading prompts, most of
+  them 400 to 4,200 new tokens. The sparse attention in one native kernel (3x faster, no scratch memory) and the experts'
+  prompt GEMMs in another. A 600-token read is paced by Python, ~1,400 Triton launches: the fast launch path rewritten,
+  14.5 -> 9.5 us a launch.
+- **Answers.** The bits of a row now depend on how many rows its step has (matrix cores from 5 rows, the recurrent state's
+  terms folded every few steps), so a greedy answer written with drafts is no longer the same from one run to the next: the
+  build before repeated 8 long-prompt answers of 8, this one 0 or 1 of 8. Without drafts (`FREETOKEN_SPEC_VERIFY_M=1`) it
+  repeats 8 of 8, over three passes. On 18 conversations of four turns, six at once, with codes hidden in 30k tokens, both
+  builds gave 284 right answers of 284 at temperature 0.6. On two recorded histories where the model tends to repeat its
+  previous answer instead, this build was wrong 64 times of 120, the one before 66.
+- **Not kept: the exchange between the cards through a coarse-grained mapping.** A kernel writes to host memory at 11-12.6 GB/s
+  through an uncached mapping and at 27 through a coarse-grained one, but gfx11 has no instruction to write its L2 cache back:
+  an event with a system-scope release has to do it. 40 results of 40 were right in a bench, none wrong in ~4,700 calls of a
+  stress test, alone, beside other streams, with pauses before the release; yet in a Mistral 5 Nano server 1 long-prompt
+  answer of 32 changed, and the two 236k-token reads tried gave two texts, where the uncached mapping changed none of 32. The
+  cause was not found. It gained 3-7 % of a prompt's first token; the code is removed.
+- **Read again before the release.** Three reviews of the diff found what the tests had not: the decode admission's new
+  shortcut (every model) tested its hits without waiting for the counters written before it, the prompt attention read the
+  values of empty entries (masked, but a NaN there would have passed), and a decode reading the experts by the slot map
+  relied on none having lost its slot. None had given a wrong answer in the runs; each is fixed, with a test.
+- **Not kept either.** Stopping a draft chain on the head's own probability (+3 % at most in a replay of 4,390 acceptances);
+  the matrix cores for a prompt's dense layers (rocBLAS already does 68-95 TFLOPS); an all-reduce of a prompt in one launch;
+  the launching thread tied to one L3 cache (the forward -5 %, the first token unchanged).
+
+## 68. Still open
 
 - Qwen4-35B-A3B: two numerically different runs route 30-40 % of a layer's positions to another set of experts
   (section 56: a flat router, bf16 logits tied between the eighth and the ninth expert), which is where the floor of

@@ -300,10 +300,27 @@ def register(name: str, target: RollbackTarget) -> None:
     _TARGETS[name] = target
 
 
+# states a step leaves as the terms of its rows (kernel/gdn_step.py) and not as copies: told which rows are kept
+_COMMITS: Dict[str, Callable[[torch.Tensor, torch.Tensor | None, int, int], None]] = {}
+
+
+def register_commit(name: str, commit: Callable[[torch.Tensor, torch.Tensor | None, int, int], None]) -> None:
+    """``commit(slots, n, padding slot, rows a request)``, called once after every decode step (n None: one row each)."""
+    _COMMITS[name] = commit
+
+
+def commit_single_rows(slots: torch.Tensor, padding_slot: int) -> None:
+    """After a decode step of one row a request, which has no rollback."""
+    for commit in _COMMITS.values():
+        commit(slots, None, padding_slot, 1)
+
+
 def apply_rollback(slots: torch.Tensor, n_acc: torch.Tensor, padding_slot: int | None = None,
                    m: int | None = None) -> None:
     """Put every registered state of the ``B`` requests (state rows ``slots``) where row ``n_acc - 1`` left it.
     ``padding_slot``: the slot padded rows use (the engine's dummy request), overriding the targets' own."""
+    for commit in _COMMITS.values():
+        commit(slots, n_acc, -1 if padding_slot is None else padding_slot, SPEC_M if m is None else m)
     if not _TARGETS:
         return
     if SPEC_GLUE_KERNELS and all(t.copy is not None for t in _TARGETS.values()):
@@ -393,4 +410,4 @@ class SpecTimer:
 
 __all__ = ["SHALLOW_M", "SPEC_BATCH_ROWS", "SPEC_BS_DEEP", "SPEC_BS_MAX", "SPEC_DYNAMIC", "SPEC_GLUE_KERNELS", "SPEC_M",
            "SPEC_MS", "STEP_COSTS", "DepthStats", "RollbackTarget", "SpecTimer", "StepCosts", "apply_rollback",
-           "block_contiguous", "draft_depth", "register", "rows_for", "rows_of"]
+           "block_contiguous", "commit_single_rows", "draft_depth", "register", "register_commit", "rows_for", "rows_of"]

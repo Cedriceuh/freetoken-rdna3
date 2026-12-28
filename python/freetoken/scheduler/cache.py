@@ -321,6 +321,7 @@ class CacheManager:
         stream like the anchor's and the restore's: after the forwards issued so far, before the next one."""
         pool = self.linear_state_pool
         if not getattr(pool, "host_snapshots", False) or slot >= pool.num_slots:
+            pool.settle([slot])
             return slot
         if not self.ensure_snap_slots(1):
             return None

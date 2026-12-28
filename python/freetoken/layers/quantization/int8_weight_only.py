@@ -55,7 +55,11 @@ class Int8WeightOnlyLinearMethod:
 
     def apply(self, layer: Any, x: torch.Tensor) -> torch.Tensor:
         if layer.bias is None and x.is_cuda and x.dim() == 2 and x.dtype is torch.bfloat16 and x.stride(-1) == 1:
+            from freetoken.kernel import int8_gemm_wmma
             from freetoken.kernel.triton.int8_gemv import gemv_int8, rows_max
+
+            if int8_gemm_wmma.takes(x, layer.weight):  # FREETOKEN_INT8_WMMA
+                return int8_gemm_wmma.gemm_int8_wmma(x, layer.weight, layer.weight_scale)
 
             # one row per decoding request; beyond rows_max rows (prefill) the dequantized GEMM below is cheaper
             if x.shape[0] == 1 or (1 < x.shape[0] <= rows_max(*layer.weight.shape) and x.is_contiguous()):
@@ -142,7 +146,13 @@ def convert_model(root: Any) -> tuple[int, int]:
     logger.info_rank0(f"INT8 weight-only: {converted} dense linears converted, {freed / 2**30:.2f} GiB freed per rank; "
                       f"kinds: {', '.join(kinds)} (kept bf16: {', '.join(skip)})")
     if on_gpu:
+        from freetoken.kernel import int8_gemm_wmma
         from freetoken.kernel.triton import int8_gemv
+
+        if int8_gemm_wmma.available():
+            int8_gemm_wmma._module()  # as below
+            logger.info_rank0(f"INT8 weight-only: {int8_gemm_wmma.MIN_ROWS}-{int8_gemm_wmma.MAX_ROWS} rows on the matrix "
+                              "cores (FREETOKEN_INT8_WMMA)")
 
         if int8_gemv._EXACT_HIP:
             from freetoken.kernel.int8_gemv_exact import _module

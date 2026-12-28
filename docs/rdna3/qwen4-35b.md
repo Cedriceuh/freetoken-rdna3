@@ -52,8 +52,8 @@ On the 128 GB reference machine; RAM is what the server locks after its start, w
 machine's RAM holds; room for 262,144 tokens costs 5.5 GiB, one of 1,000,000 21 GiB. Six is the most run
 together, and the two 88 GiB rows leave a 128 GB machine little room (below).
 
-Measured (the runs of several conversations with `--vision`), each conversation grown by blocks of this repository's
-source and documentation, with a value planted in each block and asked back at every step:
+Measured on an earlier build (the runs of several conversations with `--vision`), each conversation grown by blocks of
+this repository's source and documentation, with a value planted in each block and asked back at every step:
 
 | `xtx-xt-4x262k` with | RAM locked | VRAM peak, XTX / XT | Run | Result |
 |---|---:|---:|---|---|
@@ -76,22 +76,23 @@ One request at a time, `xtx-xt-4x262k`:
 
 | | |
 |---|---|
-| decode, 512 tokens on a short prompt (`rdna3/bench/quick_bench.py`, four runs) | 173-180 tok/s |
-| cold read of 8,352 tokens | 1.24-1.30 s (6,430-6,750 tok/s) |
-| agent turn, ~1.5k new tokens on a cached conversation | 0.22-0.23 s to the first token (0.8-1.1 s the first time after a start) |
-| cold read of 253,124 tokens of source code and documentation | 40.5 s (6,255 tok/s) |
-| decode after those 253k tokens | 174 tok/s (greedy, and at temperature 0.6) |
-| next turn on a cached conversation of 239k-253k tokens | 0.2-1.3 s to the first token |
+| decode, 512 tokens on a short prompt (`rdna3/bench/quick_bench.py`, four runs) | 240-264 tok/s |
+| cold read of 8,354 tokens | 0.96-1.02 s (8,180-8,670 tok/s) |
+| agent turn, ~1.5k new tokens on a cached conversation | 0.17-0.19 s to the first token |
+| cold read of 238,160 tokens of source code and documentation | 28.6 s (8,337 tok/s) |
+| decode after those 238k tokens, 512 tokens | 284 tok/s greedy, 252-306 at temperature 0.6 |
+| next turn on that conversation | 0.18-0.19 s to the first token |
 
 Four conversations of 223k to 240k tokens started at the same moment (917k tokens in all, real text, `--vision` on):
 all four were read within 147 s, the twelve values asked for at different depths of the four prompts were all
 returned exactly, the following turns started in 0.2-2.1 s and wrote 88-98 tok/s each while the other conversations
-were still being read or answered. No error in the server's log.
+were still being read or answered (an earlier build). No error in the server's log.
 
-Decode is greedy unless said; the same prompt gives the same text from one run to the next when the server reads it
-alone. Read in one batch with other new prompts, its values round differently (a relative difference of a few 1e-3
-after the first layer, as a noise of 5e-4 on the embeddings gives) and a greedy text can branch after a few tokens;
-decoding beside other requests changes nothing.
+Decode is greedy unless said. On two cards a greedy text written with drafts can change from one run to the next: past
+four rows a step's sums are taken in another order, and how many rows a step has follows the drafts kept
+(`FREETOKEN_SPEC_VERIFY_M=1`, no drafts, repeats its text). Read in one batch with other new prompts, a prompt's values
+round differently (a relative difference of a few 1e-3 after the first layer, as a noise of 5e-4 on the embeddings
+gives) and a greedy text can branch after a few tokens.
 
 ### Several requests at once
 
@@ -100,28 +101,30 @@ prose), requests sent together:
 
 | Requests at once | Each | Together |
 |---:|---:|---:|
-| 1 | 248 tok/s | 248 tok/s |
-| 2 | 181-184 | 337-345 |
-| 3 | 132-135 | 344-358 |
-| 4 | 111-113 | 402-413 |
-| 6 | 89-91 | 460-462 |
+| 1 | 309-316 tok/s | 309-316 tok/s |
+| 2 | 188-191 | 376-383 |
+| 3 | 164-166 | 491-497 |
+| 4 | 150-153 | 600-610 |
+| 6 | 125-126 | 751-755 |
+
+(Medians of three rounds, two servers; one request alone goes from 222 to 347 tok/s with its prompt.)
 
 With this checkpoint `rdna3/serve.sh` lets every running request verify drafts at full depth and picks each step's rows
 from the step times measured here (`FREETOKEN_SPEC_STEP_COSTS`, `FREETOKEN_INT8_ROWS_MAX=16`:
 [options-internals.md](options-internals.md)): a step of this model costs ~8 ms plus ~1 ms a row.
 
-Six tool-using agents at once (thinking on, temperature 0.6, up to 60 turns each, conversations grown to 59k-149k
-tokens): all six ended, no repeated tool call, no error; a turn's first token came after 0.48 s (median; 0.97 s for one
+Six tool-using agents at once (an earlier build; thinking on, temperature 0.6, up to 60 turns each, conversations grown
+to 59k-149k tokens): all six ended, no repeated tool call, no error; a turn's first token came after 0.48 s (median; 0.97 s for one
 turn in ten), turns of 200 tokens or more wrote 74 tok/s each (median). Eight agents on the same six conversations'
 server: all eight ended; a turn then waits for a free slot (first token 2.4 s median, 4.4 s for one in ten, 20 s at
 worst) and no conversation is read again from its start.
 
 While one conversation reads a long prompt the others keep writing, eight steps after each chunk of the read
-(`FREETOKEN_DECODE_INTERLEAVE`, [options.md](options.md)): three requests writing beside a cold read of 105k tokens
-went silent for 2.7 s at most, and the read took 16.6 s instead of 15.7.
+(`FREETOKEN_DECODE_INTERLEAVE`, [options.md](options.md)): three requests writing beside a cold read of 99k tokens
+went silent for 2.0 s at most, and the read went at 8,150 tok/s instead of 8,530.
 
-A turn's first token on one conversation of 100k tokens, by what the turn adds (a tool result): ~100 tokens 0.13-0.16 s,
-~300 0.14-0.17 s, ~1,000 0.21-0.25 s, ~3,000 0.52-0.61 s, ~8,000 1.43-1.48 s.
+A turn's first token on one conversation of 109k tokens, by what the turn adds (a tool result): 150-180 tokens
+0.12-0.13 s, 330-410 0.13-0.16 s, 1,200-1,420 0.25-0.27 s, 2,870-4,500 0.49-0.72 s, 8,230-11,350 1.14-1.45 s.
 
 ## Thoughts that never end, tool calls that repeat
 
@@ -194,43 +197,45 @@ decode over 256 tokens, PP the speed of reading the new block, the turn the time
 
 | Depth | `xtx-xt` TG | PP new | turn | `xtx` TG | PP new | turn | `xt` TG | PP new | turn |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 8.8k | 222.4 | 6772 | 0.20 s | 156.3 | 4843 | 0.26 s | 137.7 | 4376 | 0.31 s |
-| 16.0k | 237.2 | 6475 | 0.20 s | 162.7 | 5132 | 0.26 s | 143.3 | 4627 | 0.31 s |
-| 25.0k | 246.8 | 6676 | 0.21 s | 168.4 | 5202 | 0.27 s | 151.3 | 4735 | 0.31 s |
-| 40.0k | 180.7 | 6998 | 0.21 s | 158.1 | 5098 | 0.27 s | 138.8 | 4595 | 0.33 s |
-| 59.9k | 236.7 | 6680 | 0.22 s | 179.3 | 4978 | 0.27 s | 157.4 | 4510 | 0.33 s |
-| 86.9k | 218.2 | 6529 | 0.22 s | 178.5 | 4887 | 0.28 s | 156.2 | 4419 | 0.34 s |
-| 122.9k / 123.9k | 270.9 | 6638 | 0.22 s | 179.3 | 4804 | 0.28 s | 157.0 | 4358 | 0.34 s |
-| 164.8k | 269.1 | 6301 | 0.23 s | | | | | | |
-| 206.8k | 267.8 | 6129 | 0.24 s | | | | | | |
-| 259.8k | 280.9 | 5990 | 0.24 s | | | | | | |
+| 8.8k | 296.0 | 6915 | 0.18 s | 161.9 | 4923 | 0.24 s | 143.4 | 4579 | 0.27 s |
+| 16.0k | 425.6 | 8191 | 0.18 s | 168.6 | 6423 | 0.23 s | 168.4 | 5887 | 0.27 s |
+| 25.0k | 473.3 | 8514 | 0.17 s | 155.2 | 6565 | 0.23 s | 166.5 | 6087 | 0.27 s |
+| 40.0k | 444.8 | 8934 | 0.18 s | 170.2 | 6527 | 0.23 s | 150.1 | 6030 | 0.28 s |
+| 59.9k | 405.0 | 8451 | 0.18 s | 168.4 | 6479 | 0.22 s | 154.8 | 5951 | 0.28 s |
+| 86.9k | 432.2 | 8385 | 0.18 s | 175.8 | 6418 | 0.22 s | 152.0 | 5860 | 0.29 s |
+| 122.9k / 123.9k | 498.1 | 8497 | 0.19 s | 183.8 | 6357 | 0.22 s | 147.9 | 5801 | 0.28 s |
+| 164.8k | 465.6 | 8008 | 0.19 s | | | | | | |
+| 206.8k | 452.3 | 7754 | 0.20 s | | | | | | |
+| 259.8k | 461.6 | 7558 | 0.19 s | | | | | | |
 
 TG and PP in tok/s. Decode does not slow down with depth on any of the three; on two cards it follows how many of
-the head's drafts each step's text lets it keep (181 tok/s on the 40k step, 281 on the last). On the same servers,
+the head's drafts each step's text lets it keep (296 tok/s on the first step, 498 at 123k). On the same servers,
 `rdna3/bench/quick_bench.py` (three runs each: 512 tokens on a short prompt, a cold 8.35k-token read, an agent turn)
-gave 155-172 tok/s, 1.28-1.58 s and 0.21-0.22 s on `xtx-xt`; 128-134 tok/s, 1.76-1.80 s (and one read
-of 3.89 s, not seen again in eight more runs: 1.69-1.82 s) and 0.27-0.30 s on `xtx`; 115-117 tok/s, 1.92-1.95 s
-and 0.32-0.33 s on `xt`. No error in the servers' logs.
+gave 238-241 tok/s, 0.92-0.93 s and 0.17 s on `xtx-xt`; 143-150 tok/s, 1.32-1.62 s and 0.22 s on `xtx`;
+129-132 tok/s, 1.43-1.44 s and 0.27 s on `xt`. No error in the servers' logs.
 
 ## Memory
 
 | | VRAM, XTX (24 GiB) | VRAM, XT (20 GiB) | RAM locked |
 |---|---:|---:|---:|
-| after the start, `xtx-xt-4x262k` | 15.4 GiB | 12.4 GiB | 47.0 GiB |
-| after the start, with `--vision` | 15.8 GiB | 12.4 GiB | 49.1 GiB |
-| after four 223k-240k conversations, with `--vision` | 17.0 GiB | 13.7 GiB | 49.5 GiB |
-| after the start, `xtx-xt` (K/V in VRAM) | 20.2 GiB | 17.0 GiB | 32.3 GiB |
-| after a depth sweep to 260k, `xtx-xt` | 21.7 GiB | 18.6 GiB | 32.6 GiB |
-| after the start, `xtx` | 20.6 GiB | | 25.6 GiB |
-| after a depth sweep to 124k, `xtx` | 21.8 GiB | | 25.7 GiB |
-| after the start, `xt` | | 16.8 GiB | 25.6 GiB |
-| after a depth sweep to 124k, `xt` | | 18.0 GiB | 25.8 GiB |
+| after the start, `xtx-xt-4x262k` | 17.1 GiB | 13.9 GiB | 46.7 GiB |
+| after a 240k-token conversation, `xtx-xt-4x262k` | 17.4 GiB | 14.2 GiB | |
+| after the start, `--agents 6` | 18.2 GiB | 15.0 GiB | 58.5 GiB |
+| after the start, `xtx-xt` (K/V in VRAM) | 21.6 GiB | 18.3 GiB | 32.0 GiB |
+| after a depth sweep to 260k, `xtx-xt` | 21.8 GiB | 18.5 GiB | |
+| after the start, `xtx` | 21.4 GiB | | 25.1 GiB |
+| after a depth sweep to 124k, `xtx` | 21.7 GiB | | |
+| after the start, `xt` | | 18.0 GiB | 25.1 GiB |
+| after a depth sweep to 124k, `xt` | | 18.4 GiB | |
+
+The XTX's figures include the 0.8-0.9 GiB the desktop of the machine takes on it. `--vision` adds 2 GiB of RAM and
+0.4 GiB on the XTX.
 
 On two cards every expert of the model stays in VRAM (the expert cache holds all 10,240 of them), so a decode step
 waits for none.
 The K/V of this model takes 11,267 bytes per token and card: a 262,144-token conversation costs 5.5 GiB of RAM with
 the K/V in host RAM, and `rdna3/serve.sh --check --model DIR` computes what your machine holds from these figures.
-With `xtx-xt-4x262k` the XTX keeps about 7 GiB free for a desktop.
+With `xtx-xt-4x262k` the XTX keeps about 6.5 GiB free beside that desktop.
 
 ## What the checkpoint needs from the engine
 

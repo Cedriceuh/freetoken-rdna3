@@ -12,7 +12,7 @@ from typing import Any, Dict
 
 import torch
 
-from freetoken.kernel import moe_sum_reduce_triton, nvfp4_moe
+from freetoken.kernel import moe_sum_reduce_triton, nvfp4_grouped, nvfp4_moe, nvfp4_prompt
 from freetoken.kernel.backend import is_flashinfer_installed
 from freetoken.kernel.triton.nvfp4_act_quant import quantize_nvfp4
 from freetoken.layers import gated_act_and_mul
@@ -132,8 +132,30 @@ def fused_experts_decode_nvfp4_marlin(
     act_alpha: float = 1.702,
     act_limit: float = 7.0,
     misses: tuple | None = None,
+    slot_map: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Decode inline-NVFP4 MoE using the Marlin-style int32 wide-load GEMV."""
+    """Decode inline-NVFP4 MoE using the Marlin-style int32 wide-load GEMV; with ``slot_map`` (expert id -> slot, a
+    cache that holds every expert, ``topk_ids`` still expert ids) the kernels of FREETOKEN_NVFP4_GROUPED."""
+    if slot_map is not None:
+        assert misses is None and activation == "silu" and not apply_router_weight_on_input
+        epi, DECODE_EPILOGUE[0] = DECODE_EPILOGUE[0], None
+        if epi is not None and PER_EXPERT_OUTPUT[0]:
+            out = nvfp4_grouped.experts(hidden_states, (gate_up_packed, gate_up_scale, gate_up_global),
+                                        (down_packed, down_scale, down_global), topk_ids, topk_weights, slot_map, epi)
+            if out is not None:
+                EPILOGUE_APPLIED[0] = True
+                return out
+        ic2 = nvfp4_grouped.gate_up_act(hidden_states, gate_up_packed, gate_up_scale, gate_up_global, topk_ids, slot_map)
+        ic3 = nvfp4_grouped.down(ic2, down_packed, down_scale, down_global, topk_ids, topk_weights, slot_map,
+                                 epilogue=epi if PER_EXPERT_OUTPUT[0] else None)
+        if ic3.dim() == 2:
+            EPILOGUE_APPLIED[0] = True
+            return ic3
+        if PER_EXPERT_OUTPUT[0]:  # the caller sums them in its own epilogue (FREETOKEN_FUSED_MOE_EPILOGUE)
+            return ic3
+        out = torch.empty_like(hidden_states)
+        moe_sum_reduce_triton(ic3, out)
+        return out
     return _fused_experts_decode_nvfp4(
         nvfp4_moe.decode_gemm_marlin,
         hidden_states, gate_up_packed, gate_up_scale, gate_up_global,
@@ -217,6 +239,26 @@ def _prefill_configs(M: int, top_k: int, num_experts: int, device_index: int) ->
     return _TUNED_MID, _TUNED_MID
 
 
+# The same for models of up to 256 experts, on the rows per expert of a Qwen4-35B-A3B (hidden 2048, top-8, intermediate
+# 288 / 224 per rank) recorded in the server: real routing is far from even (1,079 tokens: half the experts get 20 rows or
+# fewer, one in a hundred 286 or more), so past 1536 tokens full 128-row tiles take the crowded experts and small tiles the
+# rest. The two GEMMs, ms a layer, 7900 XTX / XT: 233 tokens 0.92 -> 0.56 / 0.81 -> 0.46, 468 1.51 -> 0.83 / 1.18 -> 0.64,
+# 1754 1.47 -> 1.42 / 1.35 -> 1.28, 4674 2.77 -> 2.63 / 2.59 -> 2.40. The same bits.
+_TUNED_FEW_GATE_UP = dict(BLOCK_SIZE_M=32, BLOCK_SIZE_N=32, BLOCK_SIZE_KB=32, GROUP_SIZE_M=8, num_warps=4, num_stages=2)
+_TUNED_FEW_FULL = dict(BLOCK_SIZE_M=128, BLOCK_SIZE_N=64, BLOCK_SIZE_KB=32, GROUP_SIZE_M=8, num_warps=4, num_stages=2)
+
+
+def _few_experts_tiles(M: int) -> tuple[tuple[int, ...], tuple[Dict[str, Any], ...], tuple[Dict[str, Any], ...]]:
+    """(rows a tile of each launch, gate_up configs, down configs) for M tokens over at most 256 experts."""
+    if M <= 1000:
+        return (32,), (_TUNED_FEW_GATE_UP,), (_TUNED_SHORT_DOWN,)
+    if M <= 1536:
+        return (32,), (_TUNED_SHORT_GATE_UP,), (_TUNED_SHORT_DOWN,)
+    if M <= 3072:
+        return (128, 32), (_TUNED_FEW_FULL, _TUNED_FEW_GATE_UP), (_TUNED_BIG_GATE_UP, _TUNED_SHORT_DOWN)
+    return (128, 64), (_TUNED_FEW_FULL, _TUNED_MID), (_TUNED_BIG_GATE_UP, _TUNED_MID)
+
+
 # token block of the prefill MoE GEMMs (0 = the whole chunk at once); see fused_experts_nvfp4
 NVFP4_PREFILL_BLOCK = int(os.environ.get("FREETOKEN_NVFP4_PREFILL_BLOCK", "4096"))
 
@@ -266,7 +308,16 @@ def fused_experts_nvfp4(
     cfg_up, cfg_down = _prefill_configs(M, top_k, num_experts, hidden_states.device.index)
 
     slots = (lambda al: al) if slot_map is None else (lambda al: (al[0], blocks_to_slots(al[1], slot_map), al[2]))
-    if _TAIL_TILES and cfg_up is _TUNED_BIG_GATE_UP:
+    native = (nvfp4_prompt.ENABLED and nvfp4_prompt.supports(hidden_states, gate_up_packed, gate_up_scale)
+              and nvfp4_prompt.supports(hidden_states, down_packed, down_scale))
+    if native:
+        parts_up = parts_down = ((slots(moe_align_block_size(topk_ids, nvfp4_prompt.BLOCK, num_experts)), None),)
+    elif NVFP4_PREFILL_TUNED and num_experts <= 256:
+        rows, ups, downs = _few_experts_tiles(M)
+        aligned = ([slots(moe_align_block_size(topk_ids, rows[0], num_experts))] if len(rows) == 1
+                   else [slots(al) for al in moe_align_split(topk_ids, *rows, num_experts)])
+        parts_up, parts_down = tuple(zip(aligned, ups)), tuple(zip(aligned, downs))
+    elif _TAIL_TILES and cfg_up is _TUNED_BIG_GATE_UP:
         full, rest = (slots(al) for al in moe_align_split(topk_ids, 128, 32, num_experts))
         parts_up = ((full, _TUNED_BIG_GATE_UP), (rest, _TAIL_GATE_UP))
         parts_down = ((full, _TUNED_BIG_GATE_UP), (rest, _TAIL_DOWN))
@@ -282,8 +333,9 @@ def fused_experts_nvfp4(
 
     cache = torch.empty(M * top_k * max(two_i, H), device=dev, dtype=dt)
     ic1 = cache[: M * top_k * two_i].view(M, top_k, two_i)
+    prefill_gemm = nvfp4_prompt.gemm if native else nvfp4_moe.prefill_gemm
     for align, cfg in parts_up:
-        nvfp4_moe.prefill_gemm(
+        prefill_gemm(
             hidden_states, gate_up_packed, gate_up_scale, gate_up_global, ic1,
             tw, *align, num_valid, top_k,
             apply_router_weight_on_input, cfg,
@@ -293,7 +345,7 @@ def fused_experts_nvfp4(
     # the gate_up output is dead after the activation, so the down output reuses its storage
     ic3 = cache[: M * top_k * H].view(M, top_k, H)
     for align, cfg in parts_down:
-        nvfp4_moe.prefill_gemm(
+        prefill_gemm(
             ic2, down_packed, down_scale, down_global, ic3,
             tw, *align, num_valid, 1,
             not apply_router_weight_on_input, cfg,

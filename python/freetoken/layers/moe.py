@@ -460,6 +460,17 @@ class OffloadMoELayer(MoELayer):
             _HYBRID_MIN_REQS <= 1 or len(get_global_ctx().batch.reqs) >= _HYBRID_MIN_REQS
         ):
             return self._decode_hybrid(cache, hidden_states, topk_weights, topk_ids)
+        by_map = getattr(getattr(self.quant_method, "kernel", None), "decodes_by_slot_map", None)
+        if by_map is not None and cache.can_decode_by_map():
+            from freetoken.moe.legacy_format import canonical_role
+
+            views = cache.pool_bank_views(self.layer_id)
+            if by_map(self, hidden_states, topk_ids, dict(zip(map(canonical_role, cache.bank_schema), views))):
+                # every expert holds a slot (the engine calls cache.before_decode): the kernels look it up themselves
+                return self._expert_gemm(
+                    cache, hidden_states, topk_weights, topk_ids, views=views, n=None, alphas=None, is_prefill=False,
+                    slot_map=cache.slot_for_id[self.layer_id],
+                )
         # a kernel that reads the slots being filled from host memory itself: the cache copies only the other banks
         reads = getattr(getattr(self.quant_method, "kernel", None), "decode_reads_misses", ())
         misses = cache.miss_reads(self.layer_id, reads) if reads else None

@@ -110,6 +110,37 @@ def test_without_banks_to_copy(monkeypatch):
 
 
 @requires_cuda
+@pytest.mark.parametrize("routes", [1, 2, 8, 10, 16, 32, 40, 192, 256])
+@pytest.mark.parametrize("bonus", [0, 50])
+def test_every_route_a_hit(monkeypatch, routes, bonus):
+    """A layer whose experts all hold a slot: only the clock and the hits' stamps move, up to the widest query."""
+    import freetoken.kernel.triton.ensure_copy as ec
+
+    monkeypatch.setattr(ec, "_HIT_BONUS", bonus)
+    dev = torch.device("cuda")
+    g = torch.Generator().manual_seed(routes)
+    st = _state(LAYERS * E, dev)
+    slots = torch.randperm(LAYERS * E, generator=g).to(torch.int32)
+    st["slot_of_id"].copy_(slots)
+    st["id_of_slot"].copy_(torch.argsort(slots).to(torch.int32))
+    st["usage"].copy_(torch.randint(0, 90, (LAYERS * E,), generator=g))
+    st["step"].fill_(100)
+    st["num"].fill_(7)
+    sync = torch.zeros((2,), dtype=torch.int32, device=dev)
+    use0, ios0 = st["usage"].cpu(), st["id_of_slot"].cpu()
+    ids = torch.randint(0, E, (routes,), generator=g).to(torch.int32)
+    q = ids.clone().to(dev)
+    assert ec.supported(q, st["id_of_slot"])
+    ec.ensure_copy(q, st["slot_of_id"], st["id_of_slot"], st["usage"], st["step"], st["src"], st["dst"], st["num"], E,
+                   None, sync)
+    want = slots[ids.long() + E]
+    use0[want.long()] = 101 + bonus
+    assert torch.equal(q.cpu(), want) and torch.equal(st["usage"].cpu(), use0)
+    assert int(st["num"]) == 0 and int(st["step"]) == 101
+    assert torch.equal(st["slot_of_id"].cpu(), slots) and torch.equal(st["id_of_slot"].cpu(), ios0)
+
+
+@requires_cuda
 @pytest.mark.parametrize("cache_size", [300, 700, 11675])  # 300: stripes of 4 slots, some without a victim
 @pytest.mark.parametrize("rows", [1, 4, 12])
 @pytest.mark.parametrize("stripes", [0, 64, 128])

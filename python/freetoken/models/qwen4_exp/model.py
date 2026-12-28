@@ -73,18 +73,19 @@ _AR_HC_COMBINE = os.environ.get("FREETOKEN_HOST_AR_HC_COMBINE", "1") == "1"
 
 
 def _block_then_combine_norm(block, x: torch.Tensor, hidden: torch.Tensor, inject: torch.Tensor,
-                             hc: GatedResidual, nxt: GatedResidual):
+                             hc: GatedResidual, nxt: GatedResidual, chain: bool = True):
     """``block(x)``, then ``hc.combine_norm(hidden, out, inject, nxt)``: ``(hidden', normed)``. Under
     FREETOKEN_HOST_AR_HC_COMBINE the block's closing all-reduce applies the combine and the norm; any other case runs
-    combine_norm after it."""
+    combine_norm after it. Under FREETOKEN_HC_CHAIN (and ``chain``) it runs ``nxt``'s mix too, and ``normed`` is what
+    ``nxt.mix_normed`` returns, which hands it on."""
     from freetoken.distributed import impl
 
     rows = x.shape[0]
     ctx = None
-    if (_AR_HC_COMBINE and _HC_INPLACE and 1 <= rows <= 16 and hidden.dtype is torch.bfloat16 and hidden.is_contiguous()
+    if (_AR_HC_COMBINE and _HC_INPLACE and 1 <= rows <= 32 and hidden.dtype is torch.bfloat16 and hidden.is_contiguous()
             and inject is not None and nxt.hc_norm.weight.dtype is torch.bfloat16):
         ctx = {"res": hidden, "inj": inject, "w": nxt.hc_norm.weight, "eps": nxt.hc_norm.eps, "rows": rows,
-               "hidden": hidden.shape[1] // hc.hc_count}
+               "hidden": hidden.shape[1] // hc.hc_count, "next": nxt.chain_operands() if chain else None}
         impl.HC_COMBINE[0] = ctx
     try:
         out = block(x)
@@ -93,7 +94,7 @@ def _block_then_combine_norm(block, x: torch.Tensor, hidden: torch.Tensor, injec
     if ctx is not None and "rn" in ctx:
         assert ctx["x"].data_ptr() == out.data_ptr() and ctx["x"].shape == out.shape, \
             "the combine went to an all-reduce that is not the block's output"
-        return hidden, ctx["rn"]
+        return hidden, nxt.chained(*ctx["rn"]) if isinstance(ctx["rn"], tuple) else ctx["rn"]
     return hc.combine_norm(hidden, out, inject, nxt)
 
 

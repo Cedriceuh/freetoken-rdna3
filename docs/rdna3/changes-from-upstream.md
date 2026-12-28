@@ -586,6 +586,23 @@ kernels compiled at run time (`d0776c7`), its own Qwen4 loader, encoder and pars
 | `python/freetoken/engine/engine.py` | 888/64 | `--indexer-kv-dtype fp8` refused at the start with a message: the sparse attention kernels here read bf16 index keys |
 | `python/freetoken/kernel/triton/hc_mix.py`, `kernel/triton/qsa/prepare.py` | absent | upstream's one-kernel hyper-connection mix (`55ac848`) and attention preparation (`2847e11`): this tree's fused kernels do that work |
 
+## Qwen4-35B-A3B's decode steps and prompts in kernels written for gfx11 (sums in another order)
+
+Line counts against this repository's `0a37e0e`.
+
+| File | Lines | Change |
+|---|---:|---|
+| `python/freetoken/kernel/int8_gemm_wmma.py`, `kernel/csrc/jit/int8_gemm_wmma.cuh`, `layers/quantization/int8_weight_only.py` | new, new, 10/0 | `FREETOKEN_INT8_WMMA`: the int8 projections of a step of several rows on the matrix cores, the weight decoded once |
+| `python/freetoken/kernel/nvfp4_grouped.py`, `kernel/csrc/jit/nvfp4_grouped.cuh`, `moe/fused_nvfp4.py`, `layers/quantization/moe/nvfp4.py` | new, new, 57/5, 10/1 | `FREETOKEN_NVFP4_GROUPED`: a decode step's routed experts, each decoded once for the rows that share it |
+| `python/freetoken/kernel/nvfp4_prompt.py`, `kernel/csrc/jit/nvfp4_prompt.cuh` | new, new | `FREETOKEN_NVFP4_PROMPT`: a prompt's routed experts without scratch memory |
+| `python/freetoken/kernel/moe_front.py`, `kernel/csrc/jit/moe_front.cuh`, `models/qwen4_exp/moe.py`, `models/qwen3_5_moe/moe.py` | new, new, 29/4, 4/2 | `FREETOKEN_MOE_FRONT`: the router, its top-k, the shared expert and its gate in one launch |
+| `python/freetoken/kernel/gdn_step.py`, `kernel/csrc/jit/gdn_step.cuh`, `layers/linear_attn/gdn.py`, `kvcache/linear_state_pool.py` | new, new, 47/1, 31/0 | `FREETOKEN_GDN_STEP`: a linear-attention layer in one launch, the rows' terms kept beside the state |
+| `python/freetoken/kernel/csrc/jit/hc_chain.cuh`, `kernel/host_allreduce.py`, `kernel/csrc/jit/host_allreduce.cuh`, `models/qwen4_exp/hc.py` | new, 35/7, 112/8, 35/3 | `FREETOKEN_HC_CHAIN`: the small all-reduce, the combine and the next two projections in one launch; every small all-reduce streamed in parts (the same bits) |
+| `python/freetoken/kernel/qsa_prefill.py`, `kernel/csrc/jit/qsa_prefill.cuh`, `kernel/triton/qsa/attend.py` | new, new, 9/0 | `FREETOKEN_QSA_NATIVE`: the sparse attention of prompts, and of decode steps with the K/V in VRAM |
+| `python/freetoken/kernel/csrc/jit/code_warm.cuh` | new | those kernels read their own code ahead |
+| `python/freetoken/kernel/triton/ensure_copy.py`, `moe/offload_cache.py`, `layers/moe.py` | 68/54, 33/3, 11/0 | a step whose experts all hold a slot skips the deduplication; experts that lost their slot are back before a decode that reads the slot map |
+| `python/freetoken/kernel/triton/fast_launch.py` | 88/42 | a Triton launch in 9.5 us of host time instead of 14.5 (the same bits) |
+
 ## Tooling and documentation
 
 | File | Change |

@@ -163,7 +163,16 @@ class TritonNvfp4MoEKernel(MoEKernel):
             return fused_experts_nvfp4(x, *banks, topk_weights, topk_ids, view.n, layer.activation, layer.apply_router_weight_on_input, alpha, limit,
                                        slot_map=view.slot_map)
         return fused_experts_decode_nvfp4_marlin(x, *banks, topk_weights, topk_ids, layer.activation, layer.apply_router_weight_on_input, alpha, limit,
-                                                 misses=view.misses)
+                                                 misses=view.misses, slot_map=view.slot_map)
+
+    def decodes_by_slot_map(self, layer, x, topk_ids, views) -> bool:
+        """FREETOKEN_NVFP4_GROUPED: whether ``apply`` serves this decode call from the expert ids and
+        ``ExpertView.slot_map``, on banks that hold every expert."""
+        from freetoken.kernel import nvfp4_grouped
+
+        return (nvfp4_grouped.available() and x.dtype is torch.bfloat16 and layer.activation == "silu"
+                and not layer.apply_router_weight_on_input
+                and nvfp4_grouped.takes(topk_ids.numel(), views["gate_up"], views["down"]))
 
 
 class W4a4Nvfp4MoEKernel(TritonNvfp4MoEKernel):

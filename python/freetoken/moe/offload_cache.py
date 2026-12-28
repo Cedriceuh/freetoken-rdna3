@@ -874,6 +874,7 @@ class OffloadMoeCache:
         self._alloc_banks()
         # 4. Reallocate cache_size-shaped bookkeeping; reset the slot map (cold start).
         self.slot_for_id.fill_(-1)
+        self.slots_lost = True
         self.id_of_slot = torch.full((cache_size,), -1, dtype=torch.int32, device=self.device)
         self.usage = torch.zeros((cache_size,), dtype=torch.int64, device=self.device)
         self._slice_pools()
@@ -1000,6 +1001,7 @@ class OffloadMoeCache:
 
     def _invalidate_prefill_buffer(self, buffer_id: int, layer_id: int) -> None:
         """Take buffer ``buffer_id``'s slots for staging ``layer_id``."""
+        self.slots_lost = True
         slots = self._inval[buffer_id]
         if _HOST_AHEAD and isinstance(slots, slice) and len(self.pool_sizes) == 1:
             held = self.slot_for_id
@@ -1347,7 +1349,8 @@ class OffloadMoeCache:
                 self.copy_missing()
         finally:
             self.collect_decode_freq = freq
-        return bool((self.slot_for_id >= 0).all())
+        self.slots_lost = not bool((self.slot_for_id >= 0).all())
+        return not self.slots_lost
 
     def _fill_evenly(self, group: int = 32) -> None:
         """Fill a cache smaller than the model with the same number of experts of every layer, ``group`` at a time around the
@@ -1383,6 +1386,28 @@ class OffloadMoeCache:
 
     # set by begin_cached_chunk for the forward that follows
     prefill_all_resident = False
+    # an expert may be without its slot (a full-layer prefill chunk staged over it, a reset); decode kernels read this
+    # cache's slot map themselves (FREETOKEN_NVFP4_GROUPED), so that before_decode must bring such experts back
+    slots_lost = True
+
+    def can_decode_by_map(self) -> bool:
+        """Whether decode may read every expert where ``slot_for_id`` says, without asking for it (``ensure_experts``)
+        first: the cache holds them all (FREETOKEN_MOE_WARM_ALL) and nothing counts the misses."""
+        return (_WARM_ALL and self._holds_every_expert() and self.gate_up_alpha is None
+                and not self.collect_stats and not self.collect_decode_freq)
+
+    def before_decode(self) -> None:
+        """The host's step ahead of a decode forward whose kernels read the slot map: the experts a prefill chunk staged
+        over come back to a slot (one host sync, on the first step after such a chunk)."""
+        from freetoken.kernel import nvfp4_grouped
+
+        if not (self.slots_lost and nvfp4_grouped.available() and self.can_decode_by_map()):
+            return
+        self.drain_prefill_prefetch()
+        self._wait_side_copies()
+        if not (self._fill_absent() or self._fill_absent()):  # a second pass for those the first one pushed out
+            raise RuntimeError("MoE slot cache: experts without a slot before a decode step that reads the slot map")
+        self._wait_side_copies()
 
     def begin_cached_chunk(self, cached: bool) -> None:
         """Layer 0 of a prefill chunk, once its path is decided (``cached``: through the slot cache): whether every
@@ -1399,12 +1424,15 @@ class OffloadMoeCache:
             self.drain_prefill_prefetch()
             if not self._fill_absent():
                 return
-        # the copies a decode step or an earlier chunk queued on the side streams, before the first GEMM reads
+        self._wait_side_copies()
+        self.prefill_all_resident = True
+
+    def _wait_side_copies(self) -> None:
+        """The copies a decode step or an earlier chunk queued on the side streams, before the next GEMM reads."""
         cur = torch.cuda.current_stream(self.device)
         for stream in (getattr(self, "_copy_side_stream", None), self.prefill_copy_stream):
             if stream is not None:
                 cur.wait_stream(stream)
-        self.prefill_all_resident = True
 
     def prefill_cached_all_ok(self) -> bool:
         """``prefill_cached_ok`` for every layer (the MTP head's included): the path is taken by all of them or none."""
@@ -1624,11 +1652,13 @@ class OffloadMoeCache:
 
         self._pending_src_layer = layer_id
         self._pending_whole_layer = True
+        self.slots_lost = True  # it takes slots of other experts
         materialize_layer(self, layer_id)
 
     def reset(self) -> None:
         from freetoken.moe.offload_kernels import reset_cache
 
+        self.slots_lost = True
         reset_cache(self)
         # Per-expert recency is not cache_size-shaped, so reset_cache leaves it alone; wipe
         # it here so a new sequence starts with cold hybrid fetch priorities.

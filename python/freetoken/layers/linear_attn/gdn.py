@@ -12,7 +12,7 @@ from freetoken.distributed.split import gdn_head_partition
 from freetoken.layers import BaseOP, GatedRMSNorm, LinearColParallelMerged, LinearRowParallel
 from freetoken.layers.quantization import QuantConfig
 from freetoken.moe import prefill_hooks
-from freetoken.spec_decode import SPEC_M, RollbackTarget, block_contiguous, register, rows_of
+from freetoken.spec_decode import SPEC_M, RollbackTarget, block_contiguous, register, register_commit, rows_of
 
 
 def gdn_prefill_chunk_fla(
@@ -349,6 +349,9 @@ class GatedDeltaNet(BaseOP):
                 and total % _GDN_PREFILL_BLOCK == 0
                 and type(self.out_proj.quant_method).__name__ in _CHECKED_METHODS):
             self._check_split(total)
+        step = self._step(hidden_states, batch, pool, fla)
+        if step is not None:
+            return step
         if self._split_in_proj:
             qkvz = self.in_proj_qkvz.forward(hidden_states)
             conv_in, z = torch.split(qkvz, [self.conv_dim, self.value_dim], dim=-1)
@@ -453,6 +456,49 @@ class GatedDeltaNet(BaseOP):
             out = out.view(total, self.num_k_heads, r, self.head_v_dim).transpose(1, 2).reshape(total, -1)
         return self.out_proj.forward(out)
 
+
+    def _step(self, x: torch.Tensor, batch, pool, fla) -> torch.Tensor | None:
+        """FREETOKEN_GDN_STEP, a decode step: the whole layer in one launch, its rows' terms kept in the pool's
+        StepTerms (kernel/gdn_step.py); else None."""
+        from freetoken.kernel import gdn_step
+
+        if not gdn_step.available() or batch.is_prefill or batch.phase == "verify":
+            return None
+        if self.__dict__.get("_step_ok") is None:
+            self._step_ok = self._step_fits(x, pool, fla.cache_indices.shape[0])
+        if not self._step_ok:
+            assert pool.step_terms is None, "FREETOKEN_GDN_STEP: every GDN layer or none"
+            return None
+        if pool.step_terms is None:
+            assert not torch.cuda.is_current_stream_capturing(), "the kept terms must exist before the capture"
+            pool.step_terms = gdn_step.StepTerms(pool.recurrent_states, pool.conv_states)
+            register_commit("gdn.step", lambda *step: pool.step_terms.commit(*step))
+            # without a graph capture before it this is a request's own step, past the engine's pool.before_forward
+            from freetoken.attention.linear import gdn_slot
+
+            pool.step_terms.before_step([gdn_slot(r) for r in batch.reqs])
+        y = gdn_step.run(
+            pool.step_terms, pool.local_index(self.layer_id), x, fla.cache_indices, rows_of(batch),
+            (self.in_proj.weight, self.in_proj.weight_scale), (self.out_proj.weight, self.out_proj.weight_scale),
+            self._conv_weight(), self.A_log, self.dt_bias, self.norm.weight,
+            silu_gate=self.norm.activation == "silu", eps=self.norm.eps)
+        return y if self.out_proj.defer_all_reduce else self.out_proj._group.all_reduce(y)
+
+    def _step_fits(self, x: torch.Tensor, pool, requests: int) -> bool:
+        """The first decode forward decides (the widest graph, captured first)."""
+        from freetoken.kernel import gdn_step
+        from freetoken.layers.quantization.int8_weight_only import Int8WeightOnlyLinearMethod
+
+        return (not self._split_in_proj and not self._out_heads_tiled and pool.verify_scratch is None
+                and pool.max_requests is not None and max(pool.max_requests, requests) <= gdn_step.REQUESTS
+                and SPEC_M <= gdn_step.ROWS and pool.num_slots <= 256  # StepTerms.settle packs a slot in 8 bits
+                and all(isinstance(p.quant_method, Int8WeightOnlyLinearMethod) and p.bias is None
+                        for p in (self.in_proj, self.out_proj))
+                and self.norm.activation in ("silu", "sigmoid") and self.norm.norm_before_gate and self.norm.group_size is None
+                and self.norm.weight.dtype is torch.bfloat16 and self.conv1d.weight.dtype is torch.bfloat16
+                and x.is_cuda and x.dtype is torch.bfloat16 and x.shape[1] == 2048 and self.conv_kernel_size == 4
+                and self.num_k_heads in (9, 7) and self.num_v_heads == 2 * self.num_k_heads and self.head_k_dim == 128
+                and pool.recurrent_states.dtype is torch.float32 and pool.conv_states.dtype is torch.bfloat16)
 
     def _overlap_out(self, total: int, fla, dtype: torch.dtype) -> bool:
         """FREETOKEN_GDN_AR_OVERLAP applies to this prefill chunk."""

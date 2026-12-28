@@ -30,6 +30,10 @@
   and that this build also has, in code of its own written after reading those notes: a decode step in fused kernels, the
   GDP recurrence of a prompt taken several tokens at a time (Strata), the experts copied while the GPU computes, two
   drafts a step from the MTP head. No code of theirs is used, and their sources were not consulted.
+- **Carnelian** ([android-imdad/Carnelian](https://github.com/android-imdad/Carnelian), a fork of Strata, MIT License,
+  copyright Niko1221 and contributors): its sources and notes on Qwen4-35B-A3B were read before this build's fused decode was
+  written. From there: the idea of running a wide decode step's dense layers on the matrix cores, whole blocks in one launch,
+  and more drafts a step. The kernels here are written for this engine's formats and its two cards; none of its code is used.
 - **llama.cpp** ([ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp), MIT License): the GGUF format and its
   quantized rows, and the ERNIE 5.5 architecture as its pull request #31925 implements it, which the port here follows.
 - **ERNIE 5.5 Flash Preview** by Baidu (part of its tokenizer's constants, Apache License 2.0) and its Q3_K_M GGUF by

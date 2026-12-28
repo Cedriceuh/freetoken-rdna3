@@ -85,7 +85,23 @@ What each change measured, and how it was found: [docs/rdna3/journey.md](docs/rd
   expert slots planned for a pair of XTX (each role measured on the XTX of the XTX + XT). Reported from two RX 7900 XTX: the slots gained,
   but cold reads 11 % slower and decode no faster; slower on the XTX + XT too.
 
+### Faster, the sums in another order
+
+- Qwen4-35B-A3B NVFP4 on an XTX + XT: 296-498 tok/s of decode and 6,900-8,900 tok/s of prompt from 9k to 260k tokens
+  (181-281 and 6,000-7,000 before), agent turns in 0.17-0.20 s. With `--agents 6`, 600 tokens each on hard prompts: one
+  request 233 -> 316 tok/s, four together 383 -> 610, six 422 -> 751. Decode steps and prompts run in fused kernels
+  written for gfx11, the int8 projections and the experts on the GPU's matrix cores (`FREETOKEN_INT8_WMMA`,
+  `_NVFP4_GROUPED`, `_MOE_FRONT`, `_HC_CHAIN`, `_GDN_STEP`, `_QSA_NATIVE`, `_NVFP4_PROMPT`:
+  [options.md](docs/rdna3/options.md)), up to 5 drafts a request instead of 3. Every value asked back from long texts was
+  right on both builds; a greedy text written with drafts can now change from one run to the next
+  ([journey.md](docs/rdna3/journey.md)).
+- The same model on one card: prompts read at 4,900-6,600 tok/s on the XTX (4,800-5,200 before) and 4,600-6,100 on the XT
+  (4,400-4,700), decode within a few percent for one request; four together on the XTX 289 -> 355 tok/s.
+
 ### Faster, the same bits
+
+- A Triton launch costs 9.5 us of host time instead of 14.5; the small all-reduces between two cards go through host
+  memory in parts, the second card reading the first while the last is still written.
 
 - Qwen3.8-Flash-Next NVFP4 starts in 92-99 s instead of 115-116 s (`xtx-xt-4x262k`): the expert banks' pages are
   asked from the kernel ahead of the load by four threads (`FREETOKEN_BANK_PREFAULT`) and the reader's buffers are

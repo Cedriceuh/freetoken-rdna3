@@ -19,7 +19,7 @@
 namespace {
 
 constexpr int kWarps = 4;
-constexpr int kThreads = 32 * kWarps;
+constexpr int kGemvThreads = 32 * kWarps;
 constexpr int kWarps8 = 8;
 
 __device__ __forceinline__ float bf16_to_f32(uint16_t b) { return __uint_as_float(static_cast<uint32_t>(b) << 16); }
@@ -144,7 +144,7 @@ __device__ __forceinline__ void one_pass_rows(const uint16_t* __restrict__ a, co
 }
 
 template <int ROWS>
-__global__ void __launch_bounds__(kThreads) int8_gemv_exact_kernel(
+__global__ void __launch_bounds__(kGemvThreads) int8_gemv_exact_kernel(
     const uint16_t* __restrict__ a, const int8_t* __restrict__ w, const float* __restrict__ scale,
     uint16_t* __restrict__ out, int N, int K, int64_t stride_wn, int64_t stride_am, int64_t stride_om) {
     __shared__ float red[kWarps][ROWS * 2];
@@ -222,7 +222,7 @@ __global__ void __launch_bounds__(kThreads) int8_gemv_exact_kernel(
 // 5-8 rows (two to four requests decoding): four rows a pass, the weight tile read again from the caches; the
 // same sums for each row
 template <int ROWS>
-__global__ void __launch_bounds__(kThreads) int8_gemv_exact_rows8_kernel(
+__global__ void __launch_bounds__(kGemvThreads) int8_gemv_exact_rows8_kernel(
     const uint16_t* __restrict__ a, const int8_t* __restrict__ w, const float* __restrict__ scale,
     uint16_t* __restrict__ out, int N, int K, int64_t stride_wn, int64_t stride_am, int64_t stride_om) {
     __shared__ float red[kWarps][16];
@@ -851,7 +851,7 @@ struct Int8GemvExact {
         const int m = static_cast<int>(M.unwrap()), n = static_cast<int>(N.unwrap()), k = static_cast<int>(K.unwrap());
         RuntimeCheck(m >= 1 && m <= 8, "int8 exact GEMV: 1-8 rows");
         RuntimeCheck(k % 16 == 0 && k <= 4096, "int8 exact GEMV: K a multiple of 16, at most 4096");
-        auto launch = LaunchKernel((n + 1) / 2, kThreads, device.unwrap());
+        auto launch = LaunchKernel((n + 1) / 2, kGemvThreads, device.unwrap());
         auto* xa = static_cast<const uint16_t*>(x.data_ptr());
         auto* wa = static_cast<const int8_t*>(w.data_ptr());
         auto* sa = static_cast<const float*>(scale.data_ptr());

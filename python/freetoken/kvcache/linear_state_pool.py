@@ -111,6 +111,10 @@ class LinearStatePool:
         # FREETOKEN_GDN_SNAP_HOST: ``snap_slots`` slots in host memory the GPU maps, ids num_slots.. : a prefill
         # writes its track snapshots there (track_*), a finished request's live slot is copied there, a prefix hit
         # copies one back (copy_from); no decode kernel indexes them
+        # FREETOKEN_GDN_STEP (kernel/gdn_step.py StepTerms), made by the first decode step that uses it: a live slot's
+        # state is then up to date only together with its kept terms, so every other reader settles the slot first
+        self.step_terms = None
+        self.max_requests: int | None = None  # requests a decode step may have, once the engine has said so
         self._num_snaps = snap_slots
         self._snap: dict[str, torch.Tensor] = {}
         self._free_snaps: list[int] = []
@@ -224,6 +228,7 @@ class LinearStatePool:
         running request holds a slot, otherwise live state would be handed out twice."""
         self._free_slots = list(range(1, self._num_slots))
         self._free_snaps = list(range(self._num_slots, self._num_slots + self._num_snaps))
+        self.forget(self._free_slots)
 
     def rebuild(self, num_slots: int) -> None:
         """Reallocate the conv + recurrent state tensors for ``num_slots`` slots IN PLACE.
@@ -240,6 +245,7 @@ class LinearStatePool:
         device = self._device
         self.conv_states = None
         self.recurrent_states = None
+        self.step_terms = None
         self.slot_states = {}
         if device.type == "cuda":
             torch.cuda.synchronize(device)
@@ -263,11 +269,13 @@ class LinearStatePool:
             slots = slots.flatten().tolist()
         elif isinstance(slots, int):
             slots = [slots]
+        self.forget(slots)
         for s in slots:
             (self._free_slots if int(s) < self._num_slots else self._free_snaps).append(int(s))
 
     def clear_slots(self, slots) -> None:
         """Zero conv + recurrent state at ``slots`` across all linear layers (fresh sequence)."""
+        self.forget(slots.tolist() if isinstance(slots, torch.Tensor) else slots)
         if isinstance(slots, (list, tuple)):
             slots = torch.as_tensor(slots, dtype=torch.long, device=self._device)
         self.conv_states[:, slots] = 0
@@ -278,8 +286,30 @@ class LinearStatePool:
     def copy_from(self, src: int, dst: int) -> None:
         """Copy a whole-sequence snapshot (conv + recurrent, all layers) from slot ``src`` to
         ``dst``. Used for COW-on-restore (donated snapshot -> fresh live slot)."""
+        self.settle([src])
+        self.forget([dst])
         for name, _ in self._slot_tensors():
             self.slot_rows(name, dst).copy_(self.slot_rows(name, src))
+
+    def settle(self, slots) -> None:
+        """Before anything but a decode step reads ``slots``: their state and conv context as the tensors say."""
+        if self.step_terms is not None:
+            self.step_terms.settle(slots)
+
+    def forget(self, slots) -> None:
+        """Before ``slots`` are overwritten, or once they are nobody's."""
+        if self.step_terms is not None:
+            self.step_terms.forget(slots)
+
+    def before_forward(self, slots: list[int], decode: bool) -> None:
+        """The engine is about to run a decode step, or a prefill, on these requests' slots."""
+        if self.step_terms is None:
+            return
+        if decode:
+            self.step_terms.before_step(slots)
+        else:  # a prompt's next piece reads and writes the tensors
+            self.step_terms.settle(slots)
+            self.step_terms.clear_stale(slots)
 
     def is_linear_layer(self, layer_id: int) -> bool:
         return layer_id in self._local_index
@@ -295,6 +325,7 @@ class LinearStatePool:
 
     def reset(self, table_idx: int) -> None:
         """Zero a slot across all linear layers (new request takes this table_idx)."""
+        self.forget([table_idx])
         self.conv_states[:, table_idx].zero_()
         self.recurrent_states[:, table_idx].zero_()
         for spec in self._slot_specs:

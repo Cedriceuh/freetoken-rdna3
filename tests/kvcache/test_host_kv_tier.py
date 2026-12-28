@@ -90,6 +90,9 @@ class FakeLinear:
             slots = [slots]
         self._free.extend(int(s) for s in slots)
 
+    def settle(self, slots) -> None:
+        """The real pool folds the slots' pending terms (FREETOKEN_GDN_STEP): none here."""
+
     def write(self, slot: int, ids) -> None:
         v = _prefix_hash(ids)
         self.conv_states[:, slot] = v

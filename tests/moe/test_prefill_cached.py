@@ -234,6 +234,51 @@ def test_a_cache_that_holds_every_expert_is_filled_and_skips_the_plan():
 
 
 @cuda
+def test_a_decode_that_reads_the_slot_map_gets_every_expert_back(monkeypatch):
+    """FREETOKEN_NVFP4_GROUPED: experts that lost their slot (a full-layer chunk staged over them, a layer read whole) are
+    back before the next decode step, the first one included; without those kernels the step brings nothing."""
+    from freetoken.kernel import nvfp4_grouped
+    from freetoken.moe.offload_cache import OffloadMoeCache
+
+    dev = torch.device("cuda")
+    L, E = 3, 8
+    g = torch.Generator().manual_seed(4)
+    sources = {
+        "gate_up": [torch.randn(E, 32, 8, generator=g).bfloat16().pin_memory() for _ in range(L)],
+        "down": [torch.randn(E, 8, 16, generator=g).bfloat16().pin_memory() for _ in range(L)],
+    }
+    cache = OffloadMoeCache(num_layers=L, num_experts=E, cache_size=L * E, device=dev, prefill_overlap=False)
+    cache.set_bank_sources(sources)
+    cache.reset()
+    assert cache.warm_all() and not cache.slots_lost and cache.can_decode_by_map()
+
+    def lose():
+        s = int(cache.slot_for_id[1, 2])
+        cache.slot_for_id[1, 2] = -1
+        cache.id_of_slot[s] = -1
+        cache.usage[s] = 0
+        for name in sources:
+            cache.bank_caches[name][s].zero_()
+        cache.slots_lost = True
+
+    lose()
+    monkeypatch.setattr(nvfp4_grouped, "available", lambda: False)
+    cache.before_decode()
+    assert int(cache.slot_for_id[1, 2]) == -1
+    monkeypatch.setattr(nvfp4_grouped, "available", lambda: True)
+    cache.before_decode()
+    torch.cuda.synchronize()
+    assert not cache.slots_lost
+    for layer in range(L):
+        for e in range(E):
+            s = int(cache.slot_for_id[layer, e])
+            assert s >= 0 and int(cache.id_of_slot[s]) == layer * E + e
+            assert all(torch.equal(cache.bank_caches[n][s].cpu(), per[layer][e]) for n, per in sources.items())
+    cache.materialize_layer(0)  # a whole layer read through the cache may push others out
+    assert cache.slots_lost
+
+
+@cuda
 def test_prefill_split_copy_matches_sources():
     """The hit/miss-split prefetch of a full layer into the double buffer (the small banks as whole layers, the misses of
     the big ones through the batched copy engine): every buffer row equals its source, including an expert left in a

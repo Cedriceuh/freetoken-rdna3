@@ -128,8 +128,9 @@ class Qwen4ExpMoE(Qwen3_5MoE):
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         num_tokens, hidden_dim = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_dim)
-        both = self._router_shared(hidden_states)
-        router_logits = self.gate.forward(hidden_states) if both is None else both[0]
+        front = self._front(hidden_states)  # (the shared expert's output, its gate, the routing weights, the expert ids)
+        both = self._router_shared(hidden_states) if front is None else None
+        router_logits = None if front is not None else self.gate.forward(hidden_states) if both is None else both[0]
         cached = getattr(self.experts, "prefill_cached", None)  # offload experts only
         if cached is not None and get_global_ctx().batch.is_prefill:
             nxt = _BLOCKS.get(self.experts.layer_id + 1) if _PREDICT else None
@@ -157,7 +158,9 @@ class Qwen4ExpMoE(Qwen3_5MoE):
         blocks = (_AR_OVERLAP and self._comm is not None and get_global_ctx().batch.is_prefill and block > 0
                   and num_tokens > max(block, _cached_limit(self.experts)) and self._ranks_agree_on_blocks())
         topk = self._down_topk(both) if both is not None and not split and not split_pf else None
-        if topk is not None:  # FREETOKEN_ROUTER_SHARED: the down projection and the top-k in one launch
+        if front is not None:
+            shared, topk = front[0], front[2:]
+        elif topk is not None:  # FREETOKEN_ROUTER_SHARED: the down projection and the top-k in one launch
             shared, topk = topk[0], topk[1:]
         elif both is not None:
             shared = self.shared_expert.down_proj.forward(both[1])
@@ -183,7 +186,7 @@ class Qwen4ExpMoE(Qwen3_5MoE):
 
                 prefill_hooks.BLOCK_DONE[0] = block_done
             fused_nvfp4.PER_EXPERT_OUTPUT[0] = True
-            epi_gate = both[2] if both is not None and len(both) > 2 else None
+            epi_gate = front[1] if front is not None else both[2] if both is not None and len(both) > 2 else None
             if epi_gate is not None and topk is not None and not blocks and not split_pf:
                 # FREETOKEN_EXL3_DECODE_EPILOGUE / FREETOKEN_NVFP4_DECODE_EPILOGUE (one of them reads it)
                 fused_exl3.DECODE_EPILOGUE[0] = fused_nvfp4.DECODE_EPILOGUE[0] = (shared, epi_gate)
@@ -218,6 +221,28 @@ class Qwen4ExpMoE(Qwen3_5MoE):
         if self._comm is not None:
             out = self._comm.all_reduce(out)
         return out.view(num_tokens, hidden_dim)
+
+    def _front(self, x: torch.Tensor):
+        """FREETOKEN_MOE_FRONT, decode rows: the router with its top-k, the shared expert and its gate from one launch
+        (kernel/moe_front.py), where the shared expert is int8 with its all-reduce deferred to the block's; else None."""
+        from freetoken.kernel import moe_front
+
+        if not moe_front.available() or not 1 <= x.shape[0] <= moe_front.MAX_ROWS or get_global_ctx().batch.is_prefill:
+            return None
+        gate, gu, down = self.gate, self.shared_expert.gate_up_proj, self.shared_expert.down_proj
+        if self.__dict__.get("_front_ok") is None:
+            from freetoken.layers.quantization.int8_weight_only import Int8WeightOnlyLinearMethod
+
+            act_ok = getattr(self.shared_expert, "_act_int8_ok", None)
+            self._front_ok = (not _COPY_OVERLAP and hasattr(self.experts, "routed_forward") and act_ok is not None
+                              and act_ok(x[:1]) and isinstance(down.quant_method, Int8WeightOnlyLinearMethod)
+                              and gate.bias is None and gu.bias is None and down.bias is None
+                              and (down._tp_size == 1 or down.defer_all_reduce)
+                              and moe_front.takes(x, gate.weight, gu.weight, down.weight, self.experts.top_k))
+        if not self._front_ok:
+            return None
+        return moe_front.run(x, gate.weight, (gu.weight, gu.weight_scale), (down.weight, down.weight_scale),
+                             self.shared_expert_gate.weight.view(-1), self.experts.renormalize)
 
     def _router_shared(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | None:
         """FREETOKEN_ROUTER_SHARED, decode rows: the router's logits and the shared expert's activation from one launch

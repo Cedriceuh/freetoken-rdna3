@@ -12,6 +12,7 @@ import torch
 import triton
 import triton.language as tl
 
+from freetoken.kernel import qsa_prefill
 from freetoken.kernel.triton.e4m3_compat import e4m3_u8_to_f32
 from freetoken.kvcache.format import FP8_DS_MLA, NONE, KVFormat
 
@@ -586,6 +587,14 @@ def qsa_sparse_paged_attention(
     assert out.shape == q.shape and out.dtype == q.dtype and out.stride(2) == 1
     if not q.shape[0]:
         return out
+
+    if (qsa_prefill.LEVEL > (1 if decode else 0) and dcache is None and not (kv_int8 or kv_fp8 or kv_host)
+            and out.stride(0) % 8 == 0 and out.stride(1) % 8 == 0 and qsa_prefill.supports(q, k_cache, v_cache)):
+        if gate is not None:
+            assert gate.shape == q.shape and gate.dtype == q.dtype and gate.stride(2) == 1
+            out = q.new_empty((q.shape[0], q.shape[1] * q.shape[2])).view(q.shape)
+        qsa_prefill.attend(q, k_cache, v_cache, logical_indices, block_table, token_to_req, out, gate, decode)
+        return out if gate is None else out.view(q.shape[0], -1)
 
     group_size = q.shape[1] // k_cache.shape[2]
     block_m = triton.next_power_of_2(group_size)

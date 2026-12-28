@@ -1,7 +1,7 @@
 """The host all-reduce region's two-rank kernels on two GPUs (ROCm): FREETOKEN_HOST_ALLGATHER gives
 all_gather_into_tensor's result for several dtypes and shapes, interleaved with all-reduces; FREETOKEN_HOST_AR_HC_COMBINE
 gives the bits of the plain host all-reduce then hc_combine_rmsnorm (the reduced tensor, the combined streams in place,
-the normed streams) at 1-16 rows and both norm weight shapes, eagerly and replayed in a CUDA graph; a small broadcast
+the normed streams) at 1-32 rows and both norm weight shapes, eagerly and replayed in a CUDA graph; a small broadcast
 through the gather's slots leaves rank 0's values on both ranks; FREETOKEN_HOST_ALLREDUCE_MID_MB's all-reduces above the
 slots give the bits of the fp32 sum, and its exchange leaves each rank's rows on both."""
 
@@ -117,9 +117,10 @@ def _exchange(rank, ar, dev):
 def _combine(rank, ar, dev):
     from freetoken.kernel.triton.hc import hc_combine_rmsnorm
 
-    HD, ok = 2560, True
+    ok = True
     for it in range(8):
-        for rows in (1, 2, 3, 4, 8, 12, 16):
+        HD = 2560 if it < 5 else 2048
+        for rows in (1, 2, 3, 4, 8, 12, 16, 17, 24, 32):
             g = torch.Generator(device=dev).manual_seed(it * 100 + rows * 10 + rank)
             gs = torch.Generator(device=dev).manual_seed(it * 100 + rows)  # the same on both ranks
             x = (torch.randn(rows, HD, generator=g, device=dev) * (1 + it % 5)).to(torch.bfloat16)
@@ -136,7 +137,7 @@ def _combine(rank, ar, dev):
             ok &= torch.equal(res_got.view(torch.int16), comb_ref.view(torch.int16))
             ok &= torch.equal(rn.view(torch.int16), rn_ref.view(torch.int16))
     # replayed in a graph with new inputs
-    rows = 3
+    rows, HD = 3, 2560
     x = torch.zeros(rows, HD, dtype=torch.bfloat16, device=dev)
     res = torch.zeros(rows, 4 * HD, dtype=torch.bfloat16, device=dev)
     prev = torch.zeros(rows, 336, dtype=torch.bfloat16, device=dev)

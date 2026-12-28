@@ -49,7 +49,7 @@ rdna3/serve.sh --check --model DIR --agents 6 --ctx 500000      # does that one 
   the requests run together (20 states for four requests, 80 for sixteen, of 0.11 GiB each for Qwen3.8-Flash-Next and
   0.06 for Qwen4-35B-A3B). The start prints the RAM it locks and warns when that leaves too little for the rest of the
   machine. A pool larger than the requests really use still costs its RAM, and some VRAM (Qwen4-35B-A3B on the XTX after
-  the start: 17.5 GiB with a 1.6M-token pool, 20.0 GiB with 3.0M).
+  the start: 18.2 GiB with a 1.6M-token pool, 20.4 GiB with 3.0M).
 - **More than four requests together**: with Qwen3.8-Flash-Next each one decodes without drafts while five or six
   decode at once (the MTP head verifies up to four, `FREETOKEN_SPEC_BS_MAX`); with Qwen4-35B-A3B on an uneven pair
   `serve.sh` raises that to N and every request keeps its drafts. Six is the most run here.

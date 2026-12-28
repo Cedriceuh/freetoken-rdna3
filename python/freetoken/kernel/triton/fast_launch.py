@@ -48,9 +48,10 @@ def _arg_key(v):
 
 
 class _Static:
-    """Per-JITFunction facts the fast path needs: parameter names, constexpr flags, defaults."""
+    """Per-JITFunction facts the fast path needs: parameter names, constexpr flags, defaults, and per call shape (how
+    many positional arguments, which keywords) where each parameter's value comes from."""
 
-    __slots__ = ("names", "constexpr", "defaults", "nparams", "cache")
+    __slots__ = ("names", "constexpr", "defaults", "nparams", "cache", "layouts")
 
     def __init__(self, fn):
         self.names = [p.name for p in fn.params]
@@ -61,6 +62,19 @@ class _Static:
         if any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.values()):
             raise _Unsupported
         self.cache = {}
+        self.layouts = {}
+
+    def layout(self, n: int, keywords: tuple):
+        """(number of this call shape, the parameters after the positional ones as (keyword, default), the keywords that
+        are options), or None when Triton's own path must take the call."""
+        out = None
+        if n <= self.nparams:
+            rest = [(name, None) if name in keywords else (None, d) for name, d in zip(self.names[n:], self.defaults[n:])]
+            if not any(k is None and d is inspect.Parameter.empty for k, d in rest):
+                own = set(self.names[n:])
+                out = (len(self.layouts), rest, [k for k in keywords if k not in own])
+        self.layouts[(n, keywords)] = out
+        return out
 
 
 def _direct(kernel):
@@ -75,28 +89,27 @@ def _direct(kernel):
 
 
 def install() -> bool:
-    """Patch ``JITFunction.run`` (once per process). Returns whether the fast path is on."""
+    """Patch ``JITFunction``'s launches (once per process). Returns whether the fast path is on."""
     global _installed
     if _MODE not in ("1", "check") or _installed:
         return _installed
     import triton
     from triton import knobs
     from triton.runtime import driver
-    from triton.runtime.jit import JITFunction, compute_cache_key
+    from triton.runtime.jit import ConstexprFunction, JITFunction, compute_cache_key
 
     # Triton 3.8's hooks are chains, empty unless a profiler adds one (then each launch takes Triton's path)
     enter, leave = knobs.runtime.launch_enter_hook, knobs.runtime.launch_exit_hook
     if triton.__version__ != _TRITON or not hasattr(enter, "calls") or not hasattr(leave, "calls"):
         return False
-    orig_run = JITFunction.run
+    orig_run, orig_constexpr_call = JITFunction.run, ConstexprFunction.__call__
     check = _MODE == "check"
-    get_device = driver.active.get_current_device
-    get_stream = driver.active.get_current_stream
-    empty = inspect.Parameter.empty
+    get_device, get_stream = torch._C._cuda_getDevice, torch._C._cuda_getCurrentStream
+    stream_of = driver.active.get_current_stream
+    streams = {}  # torch's (id, device, type) of a stream -> its HIP handle, which lasts as long as the process
+    Tensor = torch.Tensor
 
-    def run(self, *args, grid, warmup, **kwargs):
-        if warmup or self.pre_run_hooks or enter.calls or leave.calls:
-            return orig_run(self, *args, grid=grid, warmup=warmup, **kwargs)
+    def fast(self, grid, args, kwargs):
         st = self.__dict__.get("_ft_fast_static")
         if st is None:
             try:
@@ -104,37 +117,48 @@ def install() -> bool:
             except _Unsupported:
                 st = False
             self._ft_fast_static = st
-        if st is False:
-            return orig_run(self, *args, grid=grid, warmup=warmup, **kwargs)
-        n = len(args)
-        if n > st.nparams:
-            return orig_run(self, *args, grid=grid, warmup=warmup, **kwargs)
-        vals = list(args)
-        if n < st.nparams:
-            opts = dict(kwargs)
-            for i in range(n, st.nparams):
-                name = st.names[i]
-                if name in opts:
-                    vals.append(opts.pop(name))
-                else:
-                    d = st.defaults[i]
-                    if d is empty:
-                        return orig_run(self, *args, grid=grid, warmup=warmup, **kwargs)
-                    vals.append(d)
-        else:
-            opts = kwargs
+        if st is False or self.pre_run_hooks or enter.calls or leave.calls:
+            return orig_run(self, *args, grid=grid, warmup=False, **kwargs)
+        shape = (len(args), tuple(kwargs))
+        layout = st.layouts.get(shape, 0)
+        if layout == 0:
+            layout = st.layout(*shape)
+        if layout is None:
+            return orig_run(self, *args, grid=grid, warmup=False, **kwargs)
+        number, rest, options = layout
+        vals = [*args, *[d if k is None else kwargs[k] for k, d in rest]] if rest else args
         device = get_device()
+        # _arg_key's facts without a call an argument, two entries each: their number and order follow from the call shape
+        key = [device, number]
+        put = key.append
         try:
-            # a constexpr keyed with its type (True == 1 == 1.0 as dict keys, not for the compiler); a float by its repr
-            # (-0.0 == 0.0, and NaN never equals itself)
-            key = (device, tuple(((float, repr(v)) if type(v) is float else (type(v), v)) if c else _arg_key(v)
-                                 for v, c in zip(vals, st.constexpr)),
-                   tuple((k, type(v), v) for k, v in opts.items()) if opts else ())
+            for v, c in zip(vals, st.constexpr):
+                t = type(v)
+                if c:
+                    # a constexpr keyed with its type (True == 1 == 1.0 as dict keys, not for the compiler); a float by
+                    # its repr (-0.0 == 0.0, and NaN never equals itself)
+                    put(t)
+                    put(repr(v) if t is float else v)
+                elif t is Tensor:
+                    put(v.dtype)
+                    put((0 if v.data_ptr() & 15 else 1) if v.untyped_storage().nbytes() <= 0x7FFFFFFF
+                        else 2 if v.data_ptr() & 15 else 3)
+                elif t is int and 1 < v <= 0x7FFFFFFF:
+                    put(0)
+                    put(0 if v & 15 else 1)
+                else:
+                    put(1)
+                    put(_arg_key(v))
+            for k in options:
+                v = kwargs[k]
+                put(type(v))
+                put(v)
+            key = tuple(key)
             kernel = st.cache.get(key)
         except (_Unsupported, TypeError):  # TypeError: an unhashable constexpr or option
-            return orig_run(self, *args, grid=grid, warmup=warmup, **kwargs)
+            return orig_run(self, *args, grid=grid, warmup=False, **kwargs)
         if kernel is None:
-            kernel = orig_run(self, *args, grid=grid, warmup=warmup, **kwargs)
+            kernel = orig_run(self, *args, grid=grid, warmup=False, **kwargs)
             if kernel is not None:
                 st.cache[key] = (kernel, _direct(kernel))
             return kernel
@@ -144,21 +168,43 @@ def install() -> bool:
             kw["debug"] = kw.get("debug", self.debug) or knobs.runtime.debug
             kw["instrumentation_mode"] = knobs.compilation.instrumentation_mode
             kernel_cache, kernel_key_cache, _, _, binder = self.device_caches[device]
-            _, spec, options = binder(*args, **kw)
-            if kernel_cache.get(compute_cache_key(kernel_key_cache, spec, options)) is not kernel:
+            _, spec, opts = binder(*args, **kw)
+            if kernel_cache.get(compute_cache_key(kernel_key_cache, spec, opts)) is not kernel:
                 raise RuntimeError(f"FREETOKEN_TRITON_FAST_LAUNCH=check: {self.fn.__qualname__} picked another kernel")
         if callable(grid):
             grid = grid(dict(zip(st.names, vals)))
         g = len(grid)
+        current = get_stream(device)
+        stream = streams.get(current)
+        if stream is None:
+            stream = streams[current] = stream_of(device)
         if direct is not None:
             launch, coop, function, packed, warp_size, annotations, signature = direct
-            launch(coop, grid[0], grid[1] if g > 1 else 1, grid[2] if g > 2 else 1, get_stream(device), function,
+            launch(coop, grid[0], grid[1] if g > 1 else 1, grid[2] if g > 2 else 1, stream, function,
                    None, None, packed, None, None, None, warp_size, annotations, signature, tuple(vals))
         else:
-            kernel.run(grid[0], grid[1] if g > 1 else 1, grid[2] if g > 2 else 1, get_stream(device), kernel.function,
+            kernel.run(grid[0], grid[1] if g > 1 else 1, grid[2] if g > 2 else 1, stream, kernel.function,
                        kernel.packed_metadata, None, None, None, *vals)
         return kernel
 
-    JITFunction.run = run
+    def run(self, *args, grid, warmup, **kwargs):
+        if warmup:
+            return orig_run(self, *args, grid=grid, warmup=warmup, **kwargs)
+        return fast(self, grid, args, kwargs)
+
+    def getitem(self, grid):
+        return lambda *args, **kwargs: fast(self, grid, args, kwargs)
+
+    def constexpr_call(self, *args, _semantic=None, **kwargs):
+        """``triton.cdiv`` and ``next_power_of_2`` on plain ints, as the grids call them."""
+        if _semantic is None and not kwargs:
+            for a in args:
+                if type(a) is not int:
+                    break
+            else:
+                return self.fn(*args)
+        return orig_constexpr_call(self, *args, _semantic=_semantic, **kwargs)
+
+    JITFunction.run, JITFunction.__getitem__, ConstexprFunction.__call__ = run, getitem, constexpr_call
     _installed = True
     return True

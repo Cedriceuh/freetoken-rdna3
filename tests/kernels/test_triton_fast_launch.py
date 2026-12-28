@@ -65,7 +65,8 @@ def test_fast_launch_runs_the_same_kernel(monkeypatch):
 
     monkeypatch.setattr(fl, "_MODE", "check")
     monkeypatch.setattr(fl, "_installed", False)
-    orig = triton.runtime.jit.JITFunction.run
+    jit = triton.runtime.jit
+    orig = jit.JITFunction.run, jit.JITFunction.__getitem__, jit.ConstexprFunction.__call__
     try:
         assert fl.install()
         for _ in range(3):  # first round fills the fast path's cache, the next ones hit it
@@ -75,4 +76,4 @@ def test_fast_launch_runs_the_same_kernel(monkeypatch):
         # one kernel per distinct specialization: the misaligned pointers and n == 1 key apart
         assert len(_axpy._ft_fast_static.cache) == len(_axpy.device_caches[torch.cuda.current_device()][0])
     finally:
-        triton.runtime.jit.JITFunction.run = orig
+        jit.JITFunction.run, jit.JITFunction.__getitem__, jit.ConstexprFunction.__call__ = orig

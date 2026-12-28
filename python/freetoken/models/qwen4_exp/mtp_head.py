@@ -118,7 +118,8 @@ class Qwen4ExpMTP(BaseOP):
             # FREETOKEN_FUSED_HC_NORM in the head too: each combine with the norm the next mix starts from, in the
             # block's closing all-reduce under FREETOKEN_HOST_AR_HC_COMBINE: the same bits as combine then mix
             x, normed = _block_then_combine_norm(lambda bi: layer.self_attn.forward(bi, batch), block_input, x, inject,
-                                                 layer.attn_hyper_connection, layer.mlp_hyper_connection)
+                                                 layer.attn_hyper_connection, layer.mlp_hyper_connection,
+                                                 chain=keep is None)
             if keep is not None:
                 x, normed = x.index_select(0, keep), normed.index_select(0, keep)
             block_input, inject = layer.mlp_hyper_connection.mix_normed(normed)

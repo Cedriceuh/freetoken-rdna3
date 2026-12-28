@@ -21,8 +21,9 @@
 // read that slot. The sum is computed in fp32 in the same order on both ranks (a + b with
 // the two ranks' values, commutative), so both ranks get the same bits.
 //
-// Layout of the shared region: [0, 64) rank 0 flag, [64, 128) rank 1 flag, then from
-// kDataOffset four slots of `slot_bytes`: slot (rank * 2 + parity).
+// Layout of the shared region: [0, 64) rank 0 flag, [64, 128) rank 1 flag, from kWaveFlags 32
+// flags a rank, 128 bytes apart (allreduce_stream's, one a wave), then from kDataOffset four
+// slots of `slot_bytes`: slot (rank * 2 + parity).
 // A peer that never arrives (desynchronized ranks) traps after `timeout_ticks` of the
 // 100 MHz wall clock instead of hanging the server. With a `wait_log` (debug, see
 // FREETOKEN_HOST_ALLREDUCE_WAITLOG), each call stores how long it waited for the peer, in ticks, at
@@ -31,7 +32,7 @@
 namespace {
 
 constexpr int kThreads = 512;
-constexpr int64_t kDataOffset = 4096;
+constexpr int64_t kDataOffset = 12288;
 constexpr unsigned long long kWaitLogLen = 1ull << 16;
 
 __device__ __forceinline__ uint64_t load_system(const uint64_t* p) {
@@ -174,6 +175,87 @@ __device__ __forceinline__ void allreduce_block(
     }
 }
 
+
+// The same all-reduce by the program's 16 waves on their own (16-byte aligned tensors, uncached pages): each wave has a
+// sixteenth of the message, a flag of its own behind the ranks' flags, and no barrier with the others, so that the peer
+// reads the first parts while the last ones are still being written: PCIe carries both directions at once. The waves
+// start one after the other, at the link's pace, so that the parts arrive in that order. The same sums, slots and
+// sequence as above; kAhead: the most 16-byte chunks a thread holds (a message of up to kAhead * 8 KB a program). With
+// `progs` 2, programs 0 and 1 of a launch share the message, and the caller counts it after both.
+constexpr int kPace = 3;  // 10 ns ticks a wave leaves the one before it for each 512 bytes (what PCIe 4.0 x16 sustains here)
+constexpr int64_t kWaveFlags = 4096;  // [rank][wave] sequence numbers, a 128-byte line each: reads of one line queue up
+
+// 16 bytes of a tensor aligned to its elements only
+typedef uint32_t u32x4_any __attribute__((ext_vector_type(4), aligned(2)));
+
+// The two ranks must take the same path, so it depends on the message's size and the setting alone
+inline bool streams(int64_t bytes, int64_t ahead) {
+    return ahead == 2 && bytes > 0 && bytes % 16 == 0 && bytes <= 16 * 16 * kThreads;
+}
+
+template <typename T, int kAhead>
+__device__ __forceinline__ void allreduce_stream(
+    T* __restrict__ x, int64_t n, char* base, int rank, int64_t slot_bytes,
+    unsigned long long* counter, int64_t timeout_ticks, unsigned long long* wait_log, int prog = 0, int progs = 1) {
+    const int64_t start = wall_ticks();
+    __shared__ unsigned long long seq_s;
+    if (threadIdx.x == 0) seq_s = *counter + 1;
+    __syncthreads();
+    const unsigned long long seq = seq_s;
+    const int parity = static_cast<int>(seq & 1ull), wave = prog * 16 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int nv = static_cast<int>(n * sizeof(T) / 16), per = (nv + kThreads * progs - 1) / (kThreads * progs);
+    const int first = wave * per * 32 + lane;
+    u32x4_any* xv = reinterpret_cast<u32x4_any*>(x);
+    native_u64x2* mine = reinterpret_cast<native_u64x2*>(base + kDataOffset + (rank * 2 + parity) * slot_bytes);
+    const native_u64x2* peer = reinterpret_cast<const native_u64x2*>(base + kDataOffset + ((1 - rank) * 2 + parity) * slot_bytes);
+    auto* my_flag = reinterpret_cast<unsigned long long*>(base + kWaveFlags + (rank * 32 + wave) * 128);
+    const auto* peer_flag = reinterpret_cast<const uint64_t*>(base + kWaveFlags + ((1 - rank) * 32 + wave) * 128);
+    u32x4_any held[kAhead];
+#pragma unroll
+    for (int j = 0; j < kAhead; ++j)
+        if (j < per && first + j * 32 < nv) held[j] = xv[first + j * 32];
+    if (lane == 0) while (wall_ticks() - start < wave * per * kPace) {}
+#pragma unroll
+    for (int j = 0; j < kAhead; ++j)
+        if (j < per && first + j * 32 < nv) mine[first + j * 32] = __builtin_bit_cast(native_u64x2, held[j]);
+    __threadfence_system();
+    if (lane == 0) {
+        __hip_atomic_store(my_flag, seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        const int64_t t0 = wall_ticks();
+        while (load_system(peer_flag) < seq) {
+            __builtin_amdgcn_s_sleep(1);
+            if (wall_ticks() - t0 > timeout_ticks) __builtin_trap();
+        }
+        if (wave == 0 && wait_log != nullptr) wait_log[seq % kWaitLogLen] = static_cast<unsigned long long>(wall_ticks() - t0);
+    }
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");  // system scope: drop any cached peer bytes
+    native_u64x2 theirs[kAhead];
+#pragma unroll
+    for (int j = 0; j < kAhead; ++j)
+        if (j < per && first + j * 32 < nv)
+            theirs[j] = __builtin_nontemporal_load(peer + first + j * 32);
+    constexpr int kPer = 16 / sizeof(T);
+#pragma unroll
+    for (int j = 0; j < kAhead; ++j) {
+        if (j < per && first + j * 32 < nv) {
+            const T* at = reinterpret_cast<const T*>(&held[j]);
+            const T* bt = reinterpret_cast<const T*>(&theirs[j]);
+            alignas(16) T out[kPer];
+#pragma unroll
+            for (int k = 0; k < kPer; ++k) out[k] = from_f<T>(to_f(at[k]) + to_f(bt[k]));
+            xv[first + j * 32] = *reinterpret_cast<const u32x4_any*>(out);
+        }
+    }
+    __syncthreads();
+    if (progs == 1 && threadIdx.x == 0) *counter = seq;
+}
+
+template <typename T, int kAhead>
+__global__ void __launch_bounds__(kThreads) host_allreduce_stream_kernel(
+    T* __restrict__ x, int64_t n, char* base, int rank, int64_t slot_bytes,
+    unsigned long long* counter, int64_t timeout_ticks, unsigned long long* wait_log) {
+    allreduce_stream<T, kAhead>(x, n, base, rank, slot_bytes, counter, timeout_ticks, wait_log);
+}
 
 template <typename T, int kAhead, bool kWide = false>
 __global__ void host_allreduce_kernel(
@@ -373,7 +455,7 @@ __device__ __forceinline__ float hc_tree16(const float* v) {
     return ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
 }
 
-template <int kAhead, bool kWide>
+template <int kAhead, bool kWide, bool kStream = false>
 __global__ void __launch_bounds__(kThreads) host_allreduce_hc_combine_kernel(
     bf16_bits* __restrict__ x, int64_t n, char* base, int rank, int64_t slot_bytes, unsigned long long* counter,
     int64_t timeout_ticks, unsigned long long* wait_log, uint16_t* __restrict__ res, const uint16_t* __restrict__ inj,
@@ -381,7 +463,9 @@ __global__ void __launch_bounds__(kThreads) host_allreduce_hc_combine_kernel(
     int64_t stride_rn, int w_shared, float eps, int* flags) {
     __shared__ float red[4];
     if (blockIdx.x == 0) {
-        allreduce_block<bf16_bits, kAhead, kWide>(x, n, base, rank, slot_bytes, counter, timeout_ticks, wait_log);
+        if constexpr (kStream) allreduce_stream<bf16_bits, kAhead>(x, n, base, rank, slot_bytes, counter, timeout_ticks, wait_log);
+        else allreduce_block<bf16_bits, kAhead, kWide>(x, n, base, rank, slot_bytes, counter, timeout_ticks, wait_log);
+        __threadfence();
         __syncthreads();
         if (threadIdx.x == 0) {
             __threadfence();  // the sums, device-wide, before the flag
@@ -572,9 +656,26 @@ struct HostAllReduce {
         auto* base = reinterpret_cast<char*>(base_ptr);
         auto* ctr = static_cast<unsigned long long*>(counter.data_ptr());
         auto* wait_log = reinterpret_cast<unsigned long long*>(wait_log_ptr);
-        // ahead: 0 = one peer chunk at a time; 1 = four ahead, 8-byte atomic loads; 2 = four ahead, 16-byte loads
+        // ahead: 0 = one peer chunk at a time; 1 = four ahead, 8-byte atomic loads; 2 = streamed up to 128 KB, past it four
+        // ahead in 16-byte loads
         RuntimeCheck(ahead >= 0 && ahead <= 2, "host all-reduce: ahead must be 0, 1 or 2");
         auto launch = LaunchKernel(1, kThreads, device.unwrap());
+        const int64_t bytes = n * (dt.bits / 8);
+        if (streams(bytes, ahead)) {
+            if (is_f32) {
+                launch(bytes <= 32768 ? host_allreduce_stream_kernel<float, 4>
+                       : bytes <= 65536 ? host_allreduce_stream_kernel<float, 8> : host_allreduce_stream_kernel<float, 16>,
+                       static_cast<float*>(x.data_ptr()), n, base, static_cast<int>(rank), slot_bytes, ctr, timeout_ticks,
+                       wait_log);
+            } else {
+                launch(bytes <= 32768 ? host_allreduce_stream_kernel<bf16_bits, 4>
+                       : bytes <= 65536 ? host_allreduce_stream_kernel<bf16_bits, 8>
+                                        : host_allreduce_stream_kernel<bf16_bits, 16>,
+                       static_cast<bf16_bits*>(x.data_ptr()), n, base, static_cast<int>(rank), slot_bytes, ctr,
+                       timeout_ticks, wait_log);
+            }
+            return;
+        }
         if (is_f32) {
             launch(ahead == 2 ? host_allreduce_kernel<float, 4, true>
                    : ahead == 1 ? host_allreduce_kernel<float, 4> : host_allreduce_kernel<float, 1>,
@@ -711,7 +812,7 @@ struct HostAllReduceHcCombine {
         const auto dt = bd.unwrap();
         RuntimeCheck(dt.code == kDLBfloat && dt.bits == 16 && dt.lanes == 1, "hc combine all-reduce: bfloat16");
         const int64_t m = M.unwrap(), hd = H.unwrap(), wn = W.unwrap();
-        RuntimeCheck(m >= 1 && m <= 16, "hc combine all-reduce: 1-16 rows");
+        RuntimeCheck(m >= 1 && m <= 32, "hc combine all-reduce: 1-32 rows");
         RuntimeCheck(K.unwrap() == 4 * hd && hd % 8 == 0 && hd > 1024 && hd <= 4096, "hc combine all-reduce: 4 streams");
         RuntimeCheck(C.unwrap() >= 4 && (wn == hd || wn == 4 * hd), "hc combine all-reduce: inject cols, norm weight");
         RuntimeCheck(m * hd * 2 <= slot_bytes && (rank == 0 || rank == 1), "hc combine all-reduce: slot, ranks");
@@ -731,7 +832,10 @@ struct HostAllReduceHcCombine {
         auto* qa = static_cast<uint16_t*>(rn.data_ptr());
         auto* fa = static_cast<int*>(flags.data_ptr());
         const int n = static_cast<int>(m * hd);
-        launch(ahead == 2 ? host_allreduce_hc_combine_kernel<4, true>
+        launch(streams(int64_t{2} * n, ahead) ? (n <= 16384 ? host_allreduce_hc_combine_kernel<4, true, true>
+                                                 : n <= 32768 ? host_allreduce_hc_combine_kernel<8, true, true>
+                                                              : host_allreduce_hc_combine_kernel<16, true, true>)
+               : ahead == 2 ? host_allreduce_hc_combine_kernel<4, true>
                : ahead == 1 ? host_allreduce_hc_combine_kernel<4, false> : host_allreduce_hc_combine_kernel<1, false>,
                xa, static_cast<int64_t>(n), b, static_cast<int>(rank), slot_bytes, ctr, timeout_ticks, wl, ra, ia, na, qa,
                static_cast<int>(hd), rs.unwrap(), is.unwrap(), ns.unwrap(), static_cast<int>(wn == hd),
