@@ -6091,10 +6091,14 @@ ROCm 10.0 wheel over ROCm 10.1). PyTorch 2.16 is out too, without an AMD image: 
   both. The same locked RAM (46.9 GiB against 46.7, 63.9 against 64.0) and the same VRAM after the start
   within 0.1 GiB (0.2 GiB more a card at the end of the Qwen4 runs); a start with its kernels compiled in 73 s against 69.
 - **Answers:** each image repeats its own (11 greedy answers of 11 between two starts, Qwen4), but only 1 of 11 is the same
-  between the two, 7 of 11 on Mistral 5 Nano: the rounding changed, where was not looked for. The answers read stay right,
-  and codes hidden in prompts of 38k to 134k tokens, six conversations at once, are all found (28 of 28 in each of the two
-  starts of each image). The agentic benchmark was not run on it.
-- **Tests:** without a GPU 2,930 passed. On the cards (the kernel, cache, layer, expert, scheduler and model tests, shared
+  between the two, 7 of 11 on Mistral 5 Nano: the rounding changed, where was not looked for. Codes hidden in long
+  prompts, six conversations at once, Qwen4: 12 wrong of 692 on the new image, 11 of 664 on the one before. In each, 8 are two
+  conversations the model refuses, taking the codes for a prompt injection; the others are 4 answers in 3 conversations
+  (another code of the same conversation) against 3 in 3 (the question left aside). The first 208 answers had 3 wrong against
+  0 of 180: too few to tell. Mistral 5 Nano: 28 right of 28, not run before. The agentic benchmark was not run on it.
+- **Registers:** the Triton kernels that spill to scratch memory (section 65) are the same on both images, most of them with as
+  many bytes or fewer.
+- **Tests:** without a GPU 2,931 passed. On the cards (the kernel, cache, layer, expert, scheduler and model tests, shared
   between the two), what fails also fails on the image before, the one ggml batch size gfx1100 has no kernel for aside
   (known since section 66, not run again there).
 - **Not looked at:** HIP ignores stream priorities since 10.1 unless `DEBUG_HIP_IGNORE_STREAM_PRIORITY=0`
