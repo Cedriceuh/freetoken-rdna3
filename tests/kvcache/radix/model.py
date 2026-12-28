@@ -727,10 +727,12 @@ class HybridModel(RefModel):
         return n
 
     def _replaced(self, g: MGroup) -> bool:
-        """One child and a snapshot below: a request walking past ``g`` resumes from the deeper one."""
-        e = g.end
-        return len(self.trie.kids.get(e, {})) == 1 and any(
-            h.mamba is not None and len(h.start) > len(e) and h.start[:len(e)] == e for h in self.trie.groups())
+        """A snapshot below with no fork before it: a request walking past ``g`` resumes from the deeper one."""
+        while len(kids := self.trie.kids.get(g.end, {})) == 1:
+            g = self.trie.page_group[next(iter(kids.values()))]
+            if g.mamba is not None:
+                return True
+        return False
 
     def evict_second(self, n: int, obs_kv: Sequence[int], obs_mamba: Sequence[int]) -> None:
         """``evict_mamba(n)`` counts SNAPSHOTS, not tokens."""

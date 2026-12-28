@@ -23,6 +23,8 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+_GDN_CHUNK = 64  # freetoken.kernel.fla.chunk.CHUNK_SIZE, whose import loads the kernels
+
 
 def _maybe_pinned(t: torch.Tensor) -> torch.Tensor:
     """Pinning only buys the async H2D copy below; without a device it just raises."""
@@ -133,6 +135,7 @@ class PrefillAdder:
         linear_slot_idx = ping_pong = None
         if self.cache_manager.is_hybrid:
             linear_slot_idx, ping_pong = self.cache_manager.alloc_state_slots()
+            req.fork_len = self.cache_manager.fork_boundary(mr)
 
         return handle, table_idx, linear_slot_idx, ping_pong, mr.mamba_value
 
@@ -149,9 +152,13 @@ class PrefillAdder:
         restore_src: int | None = None,
         swa_evicted_seqlen: int = 0,
         state_live: tuple = (),
+        fork_snapshot: tuple | None = None,
     ) -> Req | None:
         remain_len = pending_req.input_len - cached_len
         chunk_size = min(self.token_budget, remain_len)
+        fork = pending_req.fork_len
+        if cached_len < fork < cached_len + chunk_size - _GDN_CHUNK:
+            chunk_size = fork + _GDN_CHUNK - cached_len  # a forward tracks the last x64 boundary before its end: the fork
         if self.cache_manager.swa_paged:
             # Cap this chunk by the swa the pool can back this pass. swa is allocated per token in
             # allocate_paged, and token_budget (max_extend_tokens, default 8192) won't chunk a
@@ -200,6 +207,10 @@ class PrefillAdder:
         if self.cache_manager.swa_paged:
             ps = self.cache_manager.page_size
             self.reserved_swa += (div_ceil(cached_len + chunk_size, ps) - div_ceil(cached_len, ps)) * ps
+        if fork and last_track_seqlen == fork and fork_snapshot is None and chunk_size > _GDN_CHUNK:
+            # this chunk tracks a boundary of its own: the fork's snapshot leaves the pair before a later one takes its slot
+            if held := self.cache_manager.hold_fork_snapshot(ping_pong, next_track_idx):
+                ping_pong, fork_snapshot, last_track_seqlen = held[0], (held[1], fork), None
         is_chunked = chunk_size < remain_len
         CLS = ChunkedReq if is_chunked else Req
         self.token_budget -= chunk_size
@@ -247,6 +258,7 @@ class PrefillAdder:
         # together (linear.py _build_track_metadata, cache.py snapshot_toolcall_anchor), so `ping_pong[1 - next_track_idx]` is
         # the slot that wrote the state at `last_track_seqlen` however many chunks ago that was.
         req.mamba_last_track_seqlen = last_track_seqlen
+        req.mamba_fork = fork_snapshot
         req.mamba_restore_src = restore_src
         req.swa_evicted_seqlen = swa_evicted_seqlen  # carry the extend-free watermark across chunks
         req.state_live = state_live  # and the window-state rows the next chunk reads
@@ -270,6 +282,7 @@ class PrefillAdder:
                 restore_src=None,  # continuation chunk already has live state
                 swa_evicted_seqlen=chunked_req.swa_evicted_seqlen,  # extend-free watermark so far
                 state_live=chunked_req.state_live,
+                fork_snapshot=chunked_req.mamba_fork,
             )
 
         if resource := self._try_allocate_one(pending_req):

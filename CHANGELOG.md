@@ -117,7 +117,7 @@ What each change measured, and how it was found: [docs/rdna3/journey.md](docs/rd
 - The depth sweeps, the cold reads and the banner are measured again on this build (the nine rows of the banner and
   the `--no-mtp` rows of [benchmarks.md](docs/rdna3/benchmarks.md#summary)).
 - One card serves the full 262,144 tokens with `--ctx 262144`: measured on `xtx` and `xt` with the three checkpoints
-  (Qwen4-35B-A3B 5-9 % slower in decode than at the profiles' 131,072, Qwen3.8-Flash-Next 18-28 %); the pages gave
+  (Qwen4-35B-A3B 4-5 % slower in decode than at the profiles' 131,072, Qwen3.8-Flash-Next 13-25 %); the pages gave
   131,072 as a limit. The pages were read against the code and the profiles, and about forty statements corrected
   ([benchmarks.md](docs/rdna3/benchmarks.md#one-card-with-the-full-262144-tokens---ctx-262144),
   [journey.md](docs/rdna3/journey.md)).
@@ -244,6 +244,10 @@ What each change measured, and how it was found: [docs/rdna3/journey.md](docs/rd
 
 ### Fixed
 
+- Requests that part from a common start (several answers from one point, sub-agents on one system prompt) read it again: the prefix cache gave up first the very state they resume from, and kept none at the point where
+  they part (`FREETOKEN_GDN_FORK_TOKENS`). Qwen4-35B-A3B on two cards: the third answer from one point of a 204k-token
+  conversation starts after 0.12 s instead of 23, a sub-agent on a shared 9k system prompt after 0.12 s instead of 1.0
+  ([journey.md](docs/rdna3/journey.md)).
 - A rare GPU page fault at the first long prompt of a start, which hung or ended the server: PyTorch's expandable
   segments hand out memory before the driver has written its pages, behind the experts' copies. The start now maps the
   first memory of every stream and the scratch of the largest prompt chunk while the card is idle

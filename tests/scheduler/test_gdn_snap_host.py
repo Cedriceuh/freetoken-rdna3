@@ -247,3 +247,22 @@ def test_cheap_snapshots_go_oldest_first_and_a_merged_span_counts(monkeypatch):
     assert sorted(pc._snapshot_costs().values()) == [9]
     m = cm.match_req(_pend(a[:10]))
     assert m.cuda_handle.cached_len == 9 and m.mamba_value is not None   # the conversation resumes from its end
+
+
+def test_the_snapshot_above_a_fork_is_not_a_replaced_one(monkeypatch):
+    """Answers asked from one point and dropped: the path forks at a node without a snapshot, just under the snapshot every
+    branch resumes from. Counted as replaced, that one went first, and each branch read its whole context again."""
+    import freetoken.kvcache.hybrid_radix_cache as hrc
+
+    monkeypatch.setattr(hrc, "_EVICT_CHEAP_TOKENS", 4)
+    pool = _pool(num_slots=2, snap_slots=8)
+    cm = CacheManager(256, 1, torch.zeros(4, 256, dtype=torch.int32), "hybrid_radix", linear_state_pool=pool)
+    c = [5] * 20
+    req, _ = _admit(cm, pool, c + [6], 1, 20, list(range(10, 30)))
+    cm.cache_req(req, finished=True)                                    # the snapshot at 20
+    for branch in range(8):                                             # two more shared tokens, then each its own two
+        ids = c + [6, 7, 50 + branch, 60 + branch, 9]
+        req, mr = _admit(cm, pool, ids, 1, 24, list(range(10, 34)))
+        assert mr.cuda_handle.cached_len == 20 and mr.mamba_value is not None, branch
+        cm.cache_req(req, finished=True)
+        _conserved(cm, pool)

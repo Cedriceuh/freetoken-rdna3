@@ -352,3 +352,84 @@ if __name__ == "__main__":
         if name.startswith("test_") and callable(fn):
             fn()
             print(f"{name}: PASS")
+
+
+# --------------------------------------------------------------------------- where prompts part
+
+
+def _fork_rig(monkeypatch, tokens=128):
+    import freetoken.kvcache.hybrid_radix_cache as hrc
+
+    monkeypatch.setattr(hrc, "FORK_TOKENS", tokens)
+    return _rig(num_pages=256, width=4096)
+
+
+def _shared(n):
+    return list(range(1, n + 1))
+
+
+def _end(cm, tm, req):
+    _finish(cm, req)
+    tm.free(req.table_idx)
+    cm.check_integrity()
+
+
+def test_the_second_prompt_leaves_a_snapshot_where_it_parts_from_the_first(monkeypatch):
+    """Three prompts share 640 tokens. The first one's snapshot lies past them, so the second reads them again, and leaves
+    the state at 640; the third resumes there. By content: each restored slot holds the state of its own length."""
+    cm, tm, pool = _fork_rig(monkeypatch)
+    a, lens, _ = _run_turn(cm, tm, _pend(0, _shared(640) + [5000 + i for i in range(200)]), budget=4096)
+    _end(cm, tm, a)
+    assert lens == [840]
+    b, lens, tracked = _run_turn(cm, tm, _pend(1, _shared(640) + [6000 + i for i in range(200)]), budget=4096)
+    assert lens == [704, 136] and [x for x, _ in tracked] == [640, 832], (lens, tracked)
+    assert b.mamba_fork is None and cm._forks_held == 0
+    _end(cm, tm, b)
+    m = cm.match_req(_pend(2, _shared(640) + [7000, 7001]))
+    assert m.cuda_handle.cached_len == 640 and _marker(pool, m.mamba_value) == 640.0
+    m = cm.match_req(_pend(2, _shared(640) + [6000 + i for i in range(200)]))
+    assert m.cuda_handle.cached_len == 832 and _marker(pool, m.mamba_value) == 832.0
+    c, lens, _ = _run_turn(cm, tm, _pend(3, _shared(640) + [7000 + i for i in range(200)]), budget=4096)
+    assert lens == [200]                                      # nothing read twice, no chunk cut
+    _end(cm, tm, c)
+
+
+def test_the_fork_snapshot_outlives_the_chunks_after_it(monkeypatch):
+    """Several chunks track boundaries after the fork, which would take its slot in turn."""
+    cm, tm, pool = _fork_rig(monkeypatch)
+    a, _, _ = _run_turn(cm, tm, _pend(0, _shared(640) + [5000 + i for i in range(200)]), budget=4096)
+    _end(cm, tm, a)
+    b, lens, _ = _run_turn(cm, tm, _pend(1, _shared(640) + [6000 + i for i in range(1000)]), budget=256)
+    assert lens == [256, 256, 192, 256, 256, 256, 168]
+    _end(cm, tm, b)
+    m = cm.match_req(_pend(2, _shared(640) + [7000, 7001]))
+    assert m.cuda_handle.cached_len == 640 and _marker(pool, m.mamba_value) == 640.0
+
+
+def test_a_short_shared_part_cuts_no_chunk(monkeypatch):
+    for shared, tokens in ((100, 128), (640, 0)):             # under the threshold; the option off
+        cm, tm, _ = _fork_rig(monkeypatch, tokens)
+        a, _, _ = _run_turn(cm, tm, _pend(0, _shared(shared) + [5000 + i for i in range(200)]), budget=4096)
+        _end(cm, tm, a)
+        b, lens, _ = _run_turn(cm, tm, _pend(1, _shared(shared) + [6000 + i for i in range(200)]), budget=4096)
+        assert lens == [shared + 200]
+        _end(cm, tm, b)
+
+
+def test_an_abort_between_the_chunks_gives_the_fork_slot_back(monkeypatch):
+    cm, tm, pool = _fork_rig(monkeypatch)
+    a, _, _ = _run_turn(cm, tm, _pend(0, _shared(640) + [5000 + i for i in range(200)]), budget=4096)
+    _end(cm, tm, a)
+    pending = _pend(1, _shared(640) + [6000 + i for i in range(1000)])
+    for _ in range(4):                                        # the fourth chunk holds the fork's slot
+        req = PrefillAdder(token_budget=256, reserved_size=0, cache_manager=cm, table_manager=tm).try_add_one(pending)
+        cm.allocate_paged([req])
+        _forward_track(pool, [req])
+        req.complete_one()
+        pending.chunked_req = req
+    assert req.mamba_fork is not None and req.mamba_fork[1] == 640 and cm._forks_held == 1
+    _end(cm, tm, req)
+    pc = cm.prefix_cache
+    assert cm._forks_held == 0 and pc.mamba_protected == 0
+    assert pool.num_free_slots + pc.mamba_evictable_size == pool.num_slots - 1
+    assert len(cm.free_slots) + pc.full_evictable // PAGE == cm.num_pages

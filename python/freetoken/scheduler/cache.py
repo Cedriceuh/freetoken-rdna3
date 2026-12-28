@@ -101,6 +101,7 @@ class CacheManager:
         self.page_table = page_table
         self.page_size = page_size
         self.cache_type = type
+        self._forks_held = 0  # fork snapshots prefilling requests hold (hold_fork_snapshot)
         if self.is_hybrid:
             # FREETOKEN_HOST_KV=1: demote evicted tree leaves to host memory, promote them back
             # on a deeper host match (kvcache/host_kv_pool.py). None = drop on evict.
@@ -163,7 +164,8 @@ class CacheManager:
             from freetoken.kvcache.hybrid_radix_cache import HybridCacheHandle
             m = self.prefix_cache.match_prefix(ids)
             return MatchResult(
-                HybridCacheHandle(m.cached_len, m.node, m.kv_indices), mamba_value=m.mamba_value)
+                HybridCacheHandle(m.cached_len, m.node, m.kv_indices), mamba_value=m.mamba_value,
+                tree_len=m.tree_len)
         return self.prefix_cache.match_prefix(ids)
 
     def maybe_promote(self, req: PendingReq, mr: MatchResult, need) -> MatchResult:
@@ -313,6 +315,63 @@ class CacheManager:
             return pool.alloc_snap()
         self.ensure_mamba_slots(1)
         return pool.alloc(1)[0]
+
+    def fork_boundary(self, mr: MatchResult) -> int:
+        """Where a prompt leaves the tree, as the x64 boundary a snapshot can be tracked at; 0 when the snapshot it
+        resumes from is fewer than FREETOKEN_GDN_FORK_TOKENS above (or the model has no such state)."""
+        from freetoken.kernel.fla.chunk import CHUNK_SIZE
+        from freetoken.kvcache.hybrid_radix_cache import FORK_TOKENS
+
+        if not self.is_hybrid or FORK_TOKENS <= 0:
+            return 0
+        cached = mr.cuda_handle.cached_len
+        fork = cached + align_down(mr.tree_len - cached, CHUNK_SIZE)
+        return fork if fork - cached >= FORK_TOKENS else 0
+
+    def hold_fork_snapshot(self, ping_pong: tuple[int, int], next_track_idx: int) -> tuple[tuple[int, int], int] | None:
+        """The slot a prefill chunk just tracked the fork in leaves the pair, so the next chunks do not overwrite it:
+        ``(new pair, held slot)``, or None when no slot can replace it. At most 4 are held at once, the least the pools
+        keep beyond the running requests' own (linear_state_pool.py)."""
+        pool = self.linear_state_pool
+        if self._forks_held >= 4:
+            return None
+        if getattr(pool, "host_snapshots", False):
+            if not self.ensure_snap_slots(1):
+                return None
+        else:
+            self.ensure_mamba_slots(1)
+            if pool.num_free_slots < 1:
+                return None
+        pair = list(ping_pong)
+        held = pair[1 - next_track_idx]
+        pair[1 - next_track_idx] = self._alloc_track_slot()
+        self._forks_held += 1
+        return tuple(pair), held
+
+    def _commit_fork(self, req: Req) -> None:
+        """Give the tree the snapshot held at the fork, before the request's own commit (a longer prefix): the request's
+        lock moves to that node, its pages the tree already had are freed and its row re-pointed at the tree's."""
+        from freetoken.kvcache.hybrid_radix_cache import HybridCacheHandle
+
+        slot, L = req.mamba_fork
+        req.mamba_fork = None
+        self._forks_held -= 1
+        old = req.cache_handle
+        keys = self._keys(req.input_ids, L) if L <= req.cached_len else ()
+        if not old.cached_len < L <= req.cached_len or align_down(L, self.page_size) != L or len(keys) != L:
+            self.linear_state_pool.free([slot])
+            return
+        row = self.page_table[req.table_idx, :L]
+        prefix_len, mamba_exist = self.prefix_cache.insert(keys, row, slot)
+        self.unlock(old)
+        self._free(row[old.cached_len : prefix_len])
+        m = self.prefix_cache.match_prefix(keys)
+        if prefix_len > old.cached_len:
+            row[old.cached_len : prefix_len].copy_(m.kv_indices[old.cached_len : prefix_len])
+        req.cache_handle = HybridCacheHandle(m.cached_len, m.node, m.kv_indices)
+        self.lock(req.cache_handle)
+        if mamba_exist:
+            self.linear_state_pool.free([slot])
 
     def _donate_slot(self, slot: int) -> int | None:
         """The slot id a donation hands to the tree for a request's ``slot``: itself (a track slot, or any slot
@@ -584,6 +643,8 @@ class CacheManager:
         from freetoken.kvcache.hybrid_radix_cache import HybridCacheHandle
 
         pool = self.linear_state_pool
+        if req.mamba_fork is not None:
+            self._commit_fork(req)
         old_handle = req.cache_handle
         page_indices = self.page_table[req.table_idx, : req.cached_len]
 

@@ -35,6 +35,11 @@ logger = init_logger(__name__)
 # (the tokens since the snapshot above it on its path)
 _EVICT_CHEAP_TOKENS = int(os.environ.get("FREETOKEN_GDN_EVICT_CHEAP_TOKENS", "2048") or 0)
 
+# FREETOKEN_GDN_FORK_TOKENS (0: off): a prompt the tree holds this many tokens further than its deepest snapshot parts there
+# from an earlier one (a new sub-agent on a shared system prompt, another question on one document): it leaves a snapshot at the
+# fork, and the next request that parts there does not read those tokens again
+FORK_TOKENS = int(os.environ.get("FREETOKEN_GDN_FORK_TOKENS", "2048") or 0)
+
 
 @dataclass(frozen=True)
 class HybridCacheHandle(BaseCacheHandle):
@@ -55,6 +60,7 @@ class HybridMatch(NamedTuple):
     cached_len: int               # truncated to the deepest LIVE-snapshot boundary
     mamba_value: Optional[int]    # GDN snapshot slot to restore from (None = cold start)
     node: RadixTreeNode           # the matched node (lock target)
+    tree_len: int = 0             # tokens the tree holds of this prefix, resumable or not
 
 
 class EvictResult(NamedTuple):
@@ -92,15 +98,15 @@ class HybridRadixCache:
         """Match the token prefix, then truncate the reusable length to the deepest node on
         the path that still owns a LIVE snapshot (a continuation can only resume the GDN
         recurrence from a checkpointed boundary)."""
-        node, _ = self._walk(input_ids)
+        node, tree_len = self._walk(input_ids)
         # walk up to the deepest node whose END boundary has a live snapshot
         cur, end_len = node, self._path_len(node)
         while not cur.is_root():
             if cur.mamba_value is not None:
-                return HybridMatch(self._collect_kv(cur), end_len, cur.mamba_value, cur)
+                return HybridMatch(self._collect_kv(cur), end_len, cur.mamba_value, cur, tree_len)
             end_len -= cur.length
             cur = cur.parent
-        return HybridMatch(self.empty, 0, None, self.root)
+        return HybridMatch(self.empty, 0, None, self.root, tree_len)
 
     def insert(self, input_ids: torch.Tensor, kv_indices: torch.Tensor,
                mamba_value: int) -> Tuple[int, bool]:
@@ -573,21 +579,23 @@ class HybridRadixCache:
         return costs
 
     def _replaced_snapshots(self) -> set:
-        """The device snapshot nodes (by id) with one child and a device snapshot below it: every request that walks
-        past such a node resumes from the deeper snapshot. A node where conversations part (a shared prompt) is not
-        one: a new conversation resumes there."""
+        """The device snapshot nodes (by id) a deeper one on the same unforked path has replaced: from the node down to the
+        next device snapshot every node has one child, so every request that went past resumed from the deeper one. Where
+        the path forks before the next snapshot (a shared prompt, a question asked again: the fork's own node holds no
+        snapshot, it was split off later) every branch resumes from this node, and it is not replaced."""
         order, stack = [], [self.root]
         while stack:
             n = stack.pop()
             order.append(n)
             stack.extend(c for c in n.children.values() if not c.on_host)
-        below: dict = {}
+        below: dict = {}  # a snapshot below, no fork before it
         out: set = set()
         for n in reversed(order):  # children before their parent
-            kids = [c for c in n.children.values() if not c.on_host]
-            has = any(c.mamba_value is not None or below[id(c)] for c in kids)
-            below[id(n)] = has
-            if has and len(n.children) == 1 and n.mamba_value is not None and not n.is_root():
+            below[id(n)] = False
+            if len(n.children) == 1:
+                child = next(iter(n.children.values()))
+                below[id(n)] = not child.on_host and (child.mamba_value is not None or below[id(child)])
+            if below[id(n)] and n.mamba_value is not None and not n.is_root():
                 out.add(id(n))
         return out
 

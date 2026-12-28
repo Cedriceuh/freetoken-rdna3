@@ -22,6 +22,8 @@ class PendingReq:
     mm_items: list | None = None
     mrope_positions_full: torch.Tensor | None = None
     mrope_delta: int = 0
+    # hybrid (GDN) models: where the prompt parts from what the prefix cache holds, when a snapshot belongs there (0: none)
+    fork_len: int = 0
     # timing/draft counters; add_one_req stamps enqueued_at on it, and every chunk
     # Req built from this pending request shares the same instance
     stats: ReqStats = field(default_factory=ReqStats)

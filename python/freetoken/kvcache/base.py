@@ -243,6 +243,8 @@ class MatchResult(NamedTuple):
     # Hybrid (GDN) models: the restored GDN state snapshot slot for this prefix (None = cold /
     # non-hybrid). Surfaced by HybridRadixCache via CacheManager.match_req.
     mamba_value: int | None = None
+    # Hybrid (GDN) models: tokens of the prompt the tree holds, past the resumable cached_len or not.
+    tree_len: int = 0
     # TODO: support HiCache
 
 

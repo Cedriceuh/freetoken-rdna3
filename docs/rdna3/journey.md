@@ -3848,13 +3848,49 @@ decode's own (written for each card's share of a layer) do not, and one request 
   tokens a step with Qwen4-35B-A3B (at most 4 then): that use is easier to guess than the sweep, which errs on the slow side.
 - **Seen on the way, in both builds:** three answers asked from the same point of a conversation and dropped can make the
   prefix cache give up the state saved there; the next turn then reads tens of thousands of tokens again (3 to 36 s to its first
-  token instead of 0.2). Not looked into yet.
+  token instead of 0.2): section 68.
 - **Not kept either.** Stopping a draft chain on the head's own probability (+3 % at most in a replay of 4,390 acceptances);
   the matrix cores for a prompt's dense layers (rocBLAS already does 68-95 TFLOPS); an all-reduce of a prompt in one launch;
   the launching thread tied to one L3 cache (the forward -5 %, the first token unchanged).
 
-## 68. Still open
+## 68. The state a conversation forks from (2026-12-28)
 
+A request resumes from a saved GatedDeltaNet state, and only the last chunk of a prompt and the end of an answer leave one. Two
+defects made requests that part from a common start read it again, both older than section 67's build:
+
+- **The state every branch needs went first.** When its slots run out, the cache gives up the states a deeper one has replaced
+  (section 51): one child, a state below. Answers asked from one point fork at a node split off later, which holds no state; the
+  state above it has that one child, so it counted as replaced and went before the dropped answers' own. Each branch then read
+  its context again, and the state that read left behind went the same way. A state now counts as replaced only when the
+  path does not fork before the next one. The random tests of the cache never drew that shape; one of its own now does.
+- **Nothing was kept at the fork.** The first prompt's state lies past the point where the second one parts, so each new
+  sub-agent read the whole system prompt it shares with the others. The second prompt now ends a pass at that point and keeps
+  the state in a slot of its own until its commit (`FREETOKEN_GDN_FORK_TOKENS`).
+
+Tokens read for nothing in a replay on the real cache code, every resumed state and page checked by content:
+
+| | before | the rule | and the state at the fork |
+|---|---:|---:|---:|
+| three answers from one point at ten depths, twice (20 slots) | 1,334k | 546k | 152k |
+| the same with the 7 slots of one card | 1,487k | 1,290k | 152k |
+| four agents on a 12k system prompt, 60 rounds | 107k | 107k | 0 |
+
+A chat where each answer is asked a second time read nothing for nothing, before as after. On the cards, Qwen4-35B-A3B, three answers from
+one point at eight depths up to 204k tokens and a turn after them, six sub-agents before: 242 s of first tokens in all
+-> 55 on two cards, 143 -> 44 on the XTX alone up to 112k. At 204k the third answer and the turn after wait 0.12-0.19 s instead
+of 23; a sub-agent past the second 0.12 s instead of 1.0. The second request to part somewhere still reads the shared text,
+~0.1 s longer than before. Eight agents at once with requests cut while they were read: 0 wrong answers of 160 on Qwen4-35B-A3B
+and of 120 on Qwen3.8-Flash-Next EXL3, before and after.
+
+One pair of runs had an agent answer as if it had not seen its question. The same 200 prompts sent alone and eight at once
+failed on the same four: the model refusing the role, not the engine.
+
+## 69. Still open
+
+- A server that froze once in the middle of an answer (2026-12-28): Qwen3.8-Flash-Next NVFP4 on the RX 7900 XTX alone, `--no-mtp`,
+  at 17k tokens. Its log stops, with no error; at that second the kernel's log has `sq_intr: error` of type 1 with `priv 1`, as for
+  the kernels short of registers of section 65. Some kernels of the Qwen profiles spill too, but which one was running was
+  not read before the server was stopped, so the cause is not established. The same command then ran its whole sweep.
 - Qwen4-35B-A3B: two numerically different runs route 30-40 % of a layer's positions to another set of experts
   (section 56: a flat router, bf16 logits tied between the eighth and the ninth expert), which is where the floor of
   its precision comparisons comes from. Whether choosing the experts on fp32 logits, or any other way of routing more

@@ -99,6 +99,7 @@ class Req:
     mamba_ping_pong: tuple[int, int] | None = None  # 2 donatable track slots under overlap
     mamba_next_track_idx: int = 0                   # which ping-pong slot is the next snapshot dst (0/1)
     mamba_last_track_seqlen: int | None = None      # chunk-aligned committed len of the last snapshot
+    mamba_fork: tuple[int, int] | None = None       # (slot, length) of the snapshot held where the prompt left the tree
     mamba_restore_src: int | None = None            # on a prefix hit: tree snapshot slot to COW into the live slot (first chunk only)
     swa_evicted_seqlen: int = 0                      # SWA radix: positions < this had their swa KV freed (slid out of window) during decode
     # SWA window states (tier 2, ...): per tier, the [lo, hi) position spans of this request's own live rows

@@ -222,7 +222,9 @@ saved ones live in RAM the GPU maps (2.2 GiB on two cards, 0.8 on one), written 
 the VRAM they took (1.2 GiB on the XTX at four requests) holds ~800 more experts (~290 on one card). When the slots run out, the cache gives up first the
 snapshots that cost little to do without, a turn's end a few hundred tokens after the previous one, and keeps the ones
 a long read stands behind (`FREETOKEN_GDN_EVICT_CHEAP_TOKENS`): an agent that waits while another takes dozens of
-turns finds its conversation where it left it.
+turns finds its conversation where it left it. When a prompt parts from what the cache holds (a sub-agent on a system
+prompt others share, another question on the same document), it leaves a state at that point too (`FREETOKEN_GDN_FORK_TOKENS`): the
+second request that parts there reads the shared text once more, the next ones only what is new.
 
 ## Images (`--vision`, off by default)
 
