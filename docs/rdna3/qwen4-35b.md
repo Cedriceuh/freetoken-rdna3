@@ -40,7 +40,7 @@ On the 128 GB reference machine; RAM is what the server locks after its start, w
 | Cards | Options | Holds | RAM locked |
 |---|---|---|---:|
 | one XTX or XT | | 1 request of 131,072 tokens | 26 GiB |
-| one XTX or XT | `--ctx 262144` | 1 request of 262,144 tokens, decode 5-9 % slower ([measured](benchmarks.md#one-card-with-the-full-262144-tokens---ctx-262144)) | 26 GiB |
+| one XTX or XT | `--ctx 262144` | 1 request of 262,144 tokens, decode 4-5 % slower ([measured](benchmarks.md#one-card-with-the-full-262144-tokens---ctx-262144)) | 26 GiB |
 | XTX + XT | | 4 requests sharing 262,144 tokens | 32 GiB |
 | XTX + XT | `--agents 4` | 4 requests of 262,144 each | 47 GiB |
 | XTX + XT | `--agents 6` | 6 requests of 262,144 each | 58 GiB |
@@ -72,16 +72,18 @@ this repository's source and documentation, with a value planted in each block a
 
 ## Speeds
 
-One request at a time, `xtx-xt-4x262k`:
+One request alone, MTP head on, a conversation grown from ~10k tokens ([method](benchmarks.md#how-the-numbers-are-taken),
+[every step](#depth-sweep-two-cards-and-one)):
 
-| | |
-|---|---|
-| decode, 512 tokens on a short prompt (`rdna3/bench/quick_bench.py`, four runs) | 240-264 tok/s |
-| cold read of 8,354 tokens | 0.96-1.02 s (8,180-8,670 tok/s) |
-| agent turn, ~1.5k new tokens on a cached conversation | 0.17-0.19 s to the first token |
-| cold read of 238,160 tokens of source code and documentation | 28.6 s (8,337 tok/s) |
-| decode after those 238k tokens, 512 tokens | 284 tok/s greedy, 252-306 at temperature 0.6 |
-| next turn on that conversation | 0.18-0.19 s to the first token |
+| Cards | Options | Up to | Decode | Reading a new block | Agent turn |
+|---|---|---:|---:|---:|---:|
+| XTX + XT |  | 250k | 244-274 tok/s | 7240-9020 tok/s | 0.20-0.25 s |
+| XTX |  | 120k | 144-152 tok/s | 5770-6490 tok/s | 0.26-0.30 s |
+| XTX | `--ctx 262144` | 250k | 137-148 tok/s | 4500-6310 tok/s | 0.32-0.35 s |
+| XT |  | 120k | 128-135 tok/s | 5440-5840 tok/s | 0.33-0.36 s |
+| XT | `--ctx 262144` | 250k | 124-130 tok/s | 5030-5790 tok/s | 0.40-0.42 s |
+
+On two cards a prompt of 238,160 tokens the cache does not hold is read in 28.6 s.
 
 Four conversations of 223k to 240k tokens started at the same moment (917k tokens in all, real text, `--vision` on):
 all four were read within 147 s, the twelve values asked for at different depths of the four prompts were all

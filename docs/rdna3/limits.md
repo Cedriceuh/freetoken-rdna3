@@ -199,14 +199,14 @@ On, except on a card under 20 GB (`FREETOKEN_MTP=1 FREETOKEN_SPEC_VERIFY_M=4`); 
 ([options.md](options.md#speculative-decoding-with-the-mtp-head-qwen38-flash-next)). Measured on `xtx-xt`,
 `xtx` and `xt` with Qwen3.8-Flash-Next ([benchmarks.md](benchmarks.md#speculative-decoding-mtp-head)):
 
-- **One request gains the most.** On `xtx-xt`, a request alone decodes 55 % faster at the sampling `rdna3/serve.sh`
-  gives (122 against 79 tok/s) and 55-83 % faster greedy along a sweep to 260k of context.
+- **One request gains the most.** On `xtx-xt`, a request alone decodes 46 % faster (100-124 tok/s against 73-81 along the
+  depth sweep, at temperature 0.6); text the model copies gains more.
 - **Up to four at once in `xtx-xt` and its K/V-in-RAM variants.** There up to four requests decoding together verify
   drafts (`FREETOKEN_SPEC_BS_MAX=4`), 2 rows each past two (`FREETOKEN_SPEC_BS_DEEP=2`): on `xtx-xt-4x262k` +6-9 % each
   at three, +3-6 % at four greedy (-0.3 to +2.5 % at T 0.6). Where more requests decode than `FREETOKEN_SPEC_BS_MAX`
   allows (1 in the other profiles), steps run one row per request: on `xtx-xt` with `1`, 3-4 requests took 3-4 % longer
   than without the head (an earlier build).
-- **One card gains less**: +14-19 % at `rdna3/serve.sh`'s sampling and +13-20 % greedy on `xtx` or `xt`. Its step costs
+- **One card gains less**: +14 % on `xtx` or `xt`. Its step costs
   keep the verify steps mostly at 2 rows: the extra rows' missing experts cross PCIe there.
 - **Greedy answers are unchanged**: identical to plain decode on every profile (chat prompts, 60 code and math items,
   108k-token turns, the functional checks), with the default fp32 GDN state (`FREETOKEN_MAMBA_SSM_DTYPE`). Sampled requests use exact speculative sampling: the same

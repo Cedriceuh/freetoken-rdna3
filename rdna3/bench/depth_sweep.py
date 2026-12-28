@@ -162,7 +162,7 @@ def main() -> None:
     print("| Depth | TG (tok/s) | PP of the new block (tok/s) | Agent turn (s) |\n|---:|---:|---:|---:|")
     for i in range(len(targets)):
         col = lambda k: statistics.median(p[i][k] for p in passes)
-        tg = statistics.median(t for p in passes for t in p[i]["tgs"])
+        tg = statistics.median([t for p in passes for t in p[i]["tgs"] if t == t] or [float("nan")])  # t != t: one token, no speed
         print(f"| {col('depth') / 1000:.1f}k | {tg:.1f} | {col('pp'):.0f} | {col('turn'):.2f} |")
 
 

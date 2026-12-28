@@ -179,7 +179,7 @@ The figures above are for a server started without other options. These options 
 | `--vision` | you send images | +2 GiB | 0.4 GiB of the first card | unchanged on two cards, writing 1.5-2 % slower on one |
 | `--low-ram` | you have 64 GB of RAM and run Qwen3.8-Flash-Next EXL3 3.05 bpw | -11 GiB | unchanged | unchanged, but going back to a conversation that left the cards means reading it again (31-56 s for 116k-205k tokens, instead of 0.3 s) |
 | `--hybrid` | you have one card and run Qwen3.8-Flash-Next NVFP4 | unchanged | unchanged | writing +46 % on an XTX, +51 % on an XT; every CPU core is busy meanwhile, and the same prompt may not give the same answer twice |
-| `--no-mtp` | you want to turn off the draft head, which is on by default and only makes writing faster | -1 to -2 GiB | unchanged | writing falls from 122 to 79 tok/s on two cards, from 55 to 46 on an XTX |
+| `--no-mtp` | you want to turn off the draft head, which is on by default and only makes writing faster | -1 to -2 GiB | unchanged | writing falls from 100-124 to 73-81 tok/s on two cards, from 50-56 to 42-50 on an XTX |
 
 Measured with: `--vision`, Qwen4-35B-A3B for the memory and Qwen3.8-Flash-Next for the speed; `--low-ram`, on two
 cards; `--hybrid`, an earlier build; `--no-mtp`, Qwen3.8-Flash-Next NVFP4. Every setting, including the ones already chosen for you:

@@ -6,8 +6,8 @@
 > settings serve Qwen4-35B-A3B (NVFP4), and Mistral 5 Nano (95B, MXFP4 experts) has its own.
 > `rdna3/serve.sh --model DIR [--agents N] [--ctx C]` starts any of them on the cards it finds. The figures
 > below are Qwen3.8-Flash-Next's. With NVFP4 on an RX 7900 XTX + RX 7900 XT and the model's MTP head drafting tokens
-> (on by default): 122 tok/s decode at the sampling `rdna3/serve.sh` gives (79 without the head), 100-124 up to 250k tokens of context, 2.29 s to
-> read a cold 8.3k-token prompt (~3640 tok/s), up to 4 concurrent requests; locks ~85 GiB of system RAM for this model.
+> (on by default): 100-124 tok/s decode up to 250k tokens of context (73-81 without the head), prompts read at
+> 2,510-4,070 tok/s, up to 4 concurrent requests; locks ~85 GiB of system RAM for this model.
 > EXL3 3.05 bpw on the same cards: 109-134 tok/s up to 250k tokens, ~63 GiB of RAM.
 
 Key facts: the engine keeps every expert in pinned system RAM (~63 GiB for this model in NVFP4, ~43 GiB with the EXL3

@@ -83,8 +83,7 @@ Eight unrelated prompts, 256 tokens written for each (mean, range):
 | XTX | 81 tok/s (75-90) |
 | XT | 68 tok/s (63-75) |
 
-With `--ctx 262144`, one card goes on to 260k tokens (one pass, greedy, on a text easier for the drafts than the tables'). The XTX then writes at 83-92 tok/s, reads at 3,000-4,130
-and answers an agent turn in 0.78-1.69 s; the XT writes at 68-75 tok/s, reads at 3,180-3,800 and takes 0.87-1.78 s.
+With `--ctx 262144`, one card goes on to the full 262,144 tokens.
 
 Several at once with `--agents 4`: two conversations write at 88 tok/s each (177 in all), four at 61
 each (243), four with ~12k tokens of context each at 57 (228).

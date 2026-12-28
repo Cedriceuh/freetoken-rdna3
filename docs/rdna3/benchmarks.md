@@ -5,10 +5,8 @@ peer-to-peer), Threadripper 3970X, 128 GB DDR4-3200, Qwen3.8-Flash-Next NVFP4 (R
 EXL3 checkpoints in [their depth sweep](#depth-sweep-exl3-checkpoints) and
 [how-it-works.md](how-it-works.md#exl3-checkpoints)).
 
-The summary and the three depth sweeps are the numbers re-measured at each release
-([maintaining.md](maintaining.md#releasing)), except the summary's "Decode, one request" column, which comes from an
-earlier build (its two-card rows from before the GatedDeltaNet states moved to RAM,
-[journey.md](journey.md#51-the-gateddeltanet-states-the-saved-ones-in-ram-and-which-one-the-cache-gives-up-2026-11-12)).
+The summary, the depth sweeps and the one-card table at 262,144 tokens come from one test, the depth sweep below, measured
+again at each release ([maintaining.md](maintaining.md#releasing)).
 The sections after them come from earlier builds than the summary and give orders of magnitude; a section that mixes
 the two says so.
 
@@ -21,10 +19,6 @@ the two says so.
   card count runs a second time once the image's kernel cache is warm, and that run is the one shown: in the first, the
   kernels compile during the depth sweep's first pass (NVFP4 `xtx-xt`: the agent turn at 16k took 3.50 s on the first
   server, 0.62 s on the second).
-- **Decode, one request**: tokens/s of 512-token answers after the first token, thinking off: the median of 12 answers
-  (6 prompts x 2: English and French prose, code, a recipe) at the sampling of a request that sets none (the
-  checkpoint's top-k / top-p, temperature 0.6 from `rdna3/serve.sh`), and 3 greedy answers.
-- **Cold prefill (PP)**: an 8.3k-token prompt with nothing cached, time to first token (`rdna3/bench/quick_bench.py`).
 - **Depth sweep** (`rdna3/bench/depth_sweep.py`): one conversation grown in steps up to the setup's maximum context, on
   this repository's own source and documentation. The first step is a cold read of ~10k tokens; each later step adds a
   block of 5-50k tokens the cache has not seen, like a large tool result (ten steps to ~250k on two cards, seven to
@@ -39,40 +33,24 @@ the two says so.
 
 ## Summary
 
-| Profile | Decode, one request: sampled / greedy | TG, ~10k to max depth | Cold 8.3k prompt (PP) | PP of a new block | Agent turn, first -> last step | Max depth |
-|---|---:|---:|---:|---:|---:|---:|
-| `xtx-xt` | 122.1 / 112-119 tok/s | 100-124 tok/s | 2.29 s, ~3640 tok/s | 2510-4070 tok/s | 0.84 -> 0.90 s | 250k |
-| `xtx-xt --no-mtp` * | 78.7 / 79-80 tok/s | 74-81 tok/s | 2.27 s, ~3670 tok/s | 3090-4090 tok/s | 0.53 -> 0.67 s | 260k |
-| `xtx` | 54.9 / 52-56 tok/s | 50-56 tok/s | 3.48 s, ~2400 tok/s | 2060-2730 tok/s | 1.83 -> 1.82 s | 120k |
-| `xtx --no-mtp` * | 46.0 / 45-48 tok/s | 38-46 tok/s | 3.39 s, ~2460 tok/s | 2410-2890 tok/s | 1.20 -> 1.29 s | 124k |
-| `xt` | 42.9 / 41-45 tok/s | 42-47 tok/s | 3.79 s, ~2200 tok/s | 1900-2440 tok/s | 1.93 -> 1.95 s | 120k |
-| `xt --no-mtp` * | 37.7 / 36-40 tok/s | 32-38 tok/s | 3.74 s, ~2230 tok/s | 2220-2630 tok/s | 1.34 -> 1.42 s | 124k |
-| `xtx-xt`, EXL3 3.05 bpw | 134.9 / 120-131 tok/s | 109-134 tok/s | 2.28 s, ~3660 tok/s | 3290-3650 tok/s | 0.72 -> 0.68 s | 250k |
-| `xtx`, EXL3 3.05 bpw | 68.9 / 70-71 tok/s | 64-71 tok/s | 3.53 s, ~2360 tok/s | 2340-2530 tok/s | 1.27 -> 1.16 s | 120k |
-| `xt`, EXL3 3.05 bpw | 54.1 / 54-57 tok/s | 54-61 tok/s | 3.89 s, ~2140 tok/s | 2110-2270 tok/s | 1.50 -> 1.27 s | 120k |
+| Setup | Checkpoint | TG | PP of a new block | Agent turn | Depths |
+|---|---|---:|---:|---:|---:|
+| `xtx-xt` | NVFP4 | 100-124 tok/s | 2510-4070 tok/s | 0.84-0.90 s | ~10k to 250k |
+| `xtx-xt --no-mtp` | NVFP4 | 73-81 tok/s | 3050-4040 tok/s | 0.81-0.95 s | ~10k to 250k |
+| `xtx` | NVFP4 | 50-56 tok/s | 2060-2730 tok/s | 1.81-1.90 s | ~10k to 120k |
+| `xtx --no-mtp` | NVFP4 | 42-50 tok/s | 2110-2700 tok/s | 1.81-1.94 s | ~10k to 120k |
+| `xt` | NVFP4 | 42-47 tok/s | 1900-2440 tok/s | 1.92-1.96 s | ~10k to 120k |
+| `xt --no-mtp` | NVFP4 | 38-43 tok/s | 1920-2430 tok/s | 1.83-2.04 s | ~10k to 120k |
+| `xtx-xt` | EXL3 3.05 bpw | 109-134 tok/s | 3290-3650 tok/s | 0.58-0.72 s | ~10k to 250k |
+| `xtx` | EXL3 3.05 bpw | 64-71 tok/s | 2340-2530 tok/s | 1.16-1.40 s | ~10k to 120k |
+| `xt` | EXL3 3.05 bpw | 54-61 tok/s | 2110-2270 tok/s | 1.27-1.50 s | ~10k to 120k |
 
-\* The `--no-mtp` rows' sweep columns come from an earlier sweep on lists of random words, greedy (without drafts the
-text hardly matters to TG; its agent turns, on such words, are shorter).
+The checkpoints answer differently, so the MTP head keeps a different share of its guesses: read TG across checkpoints as
+an order of magnitude.
 
-The EXL3 rows ([how-it-works.md](how-it-works.md#exl3-checkpoints)) were measured the same way, one server per row
-started by `rdna3/serve.sh` (on two cards it lowers `--memory-ratio` to 0.77 for EXL3), MTP head on, the same
-scripts: the 12 sampled and 3 greedy answers, `quick_bench.py` for the cold read, the depth sweep. The checkpoints
-answer differently, so the MTP head keeps a different share of its guesses: read the decode columns across checkpoints
-as an order of magnitude. The `xtx --no-mtp` decode answers come from a second server: the first decoded them at
-29.8-32.9 tok/s for four minutes, then at the expected speed (43.5 tok/s in `quick_bench.py` right after, its sweep as
-above); the second gave 46.0 and 47.1 in two passes from its start (not explained; seen once before on `xt --no-mtp`).
-
-With the head, one request decodes 55 % faster on two cards at the sampling above and 14-19 % faster on one card (the
-decode column's earlier build). Reading a block takes from 2 % less to 6 % longer. With more
+With the head, one request decodes 46 % faster on two cards and 14 % faster on one (medians over the depths). With more
 requests decoding than `FREETOKEN_SPEC_BS_MAX` (4 in `xtx-xt` and its K/V-in-RAM variants, 1 in the other profiles), the
 head only writes its KV: see the tables further down.
-
-Without the head, decode loses 9 % from 9k to 260k on two cards and 13-15 % from 9k to 124k on one card (with it, the
-text of each step decides how many drafts are kept). Where the one-card drop comes from (`xtx`, one pass with
-`FT_STATS_EVERY=64 FT_MOE_STATS=1`, on an earlier build): the decode step takes ~27 ms of GPU time at 9-16k and ~33 ms
-from 25k to 124k, flat beyond 25k, while the expert cache misses ~2.2 then 3.0-3.6 of the 10 experts a layer reads: the
-longer context spreads the routing over more experts (the misses do not fall during an answer, so it is not the prefill
-evicting the cache), and attention itself adds little.
 
 ## Depth sweep, NVFP4
 
@@ -121,22 +99,19 @@ experts the cache lacks ([how-it-works.md](how-it-works.md#short-chunks-agent-tu
 
 The one-card profiles start with 131,072 tokens of context because a longer context's K/V takes VRAM from the expert
 cache, which slows decode down; it is not a limit. `rdna3/serve.sh --model DIR --gpus 1 --ctx 262144` serves
-the full 262,144 tokens with each of the three checkpoints. One server per row, MTP head on, one pass of the depth
-sweep to 260k once the kernels are compiled; RAM locked is the profile's, the K/V being in VRAM. These runs used an
-earlier sweep text, lists of random words, easier for the drafts: compare the two TG columns with each other, not with
-the tables above.
+the full 262,144 tokens with each of the three checkpoints. The depth sweep to 250k, against the default context's to 120k:
 
-| Checkpoint, profile | TG, 9k to 260k | TG at the default context, 9k to 124k | PP of a new block | Agent turn | VRAM peak |
+| Checkpoint, card | TG, `--ctx 262144` | TG, default context | PP of a new block | Agent turn | VRAM used after it |
 |---|---:|---:|---:|---:|---:|
-| Qwen4-35B-A3B NVFP4, `xtx` | 144-177 tok/s | 155-184 tok/s | 3550-6440 tok/s | 0.23-0.26 s | 21.6 of 24.0 GiB |
-| Qwen4-35B-A3B NVFP4, `xt` | 134-151 tok/s | 143-168 tok/s | 3420-5950 tok/s | 0.29-0.34 s | 18.3 of 20.0 GiB |
-| Qwen3.8-Flash-Next NVFP4, `xtx` | 34-43 tok/s | 46-55 tok/s | 2320-2900 tok/s | 1.29-1.68 s | 22.0 of 24.0 GiB |
-| Qwen3.8-Flash-Next NVFP4, `xt` | 27-31 tok/s | 37-43 tok/s | 2170-2660 tok/s | 1.38-1.52 s | 18.2 of 20.0 GiB |
-| Qwen3.8-Flash-Next EXL3 3.05 bpw, `xtx` | 56-62 tok/s | 68-75 tok/s | 2330-2660 tok/s | 0.93-1.06 s | 21.3 of 24.0 GiB |
-| Qwen3.8-Flash-Next EXL3 3.05 bpw, `xt` | 42-45 tok/s | 54-60 tok/s | 2150-2440 tok/s | 1.02-1.15 s | 17.6 of 20.0 GiB |
+| Qwen4-35B-A3B NVFP4, `xtx` | 137-148 tok/s | 144-152 tok/s | 4500-6310 tok/s | 0.32-0.35 s | 21.8 of 24.0 GiB |
+| Qwen4-35B-A3B NVFP4, `xt` | 124-130 tok/s | 128-135 tok/s | 5030-5790 tok/s | 0.40-0.42 s | 18.3 of 20.0 GiB |
+| Qwen3.8-Flash-Next NVFP4, `xtx` | 37-47 tok/s | 50-56 tok/s | 2000-2710 tok/s | 1.94-2.04 s | 22.2 of 24.0 GiB |
+| Qwen3.8-Flash-Next NVFP4, `xt` | 29-36 tok/s | 42-47 tok/s | 1870-2460 tok/s | 2.04-2.13 s | 18.7 of 20.0 GiB |
+| Qwen3.8-Flash-Next EXL3 3.05 bpw, `xtx` | 51-61 tok/s | 64-71 tok/s | 2240-2540 tok/s | 1.31-1.52 s | 21.3 of 24.0 GiB |
+| Qwen3.8-Flash-Next EXL3 3.05 bpw, `xt` | 38-45 tok/s | 54-61 tok/s | 2070-2290 tok/s | 1.39-1.52 s | 17.9 of 20.0 GiB |
 
-- The full context costs Qwen4-35B-A3B 5-9 % of its decode speed and Qwen3.8-Flash-Next 18-28 %; reading a prompt
-  keeps its speed. No error in the servers' logs.
+- At the same depths the full context costs Qwen4-35B-A3B 4-5 % of its decode speed and Qwen3.8-Flash-Next 13-25 %. No error
+  in the servers' logs.
 - The RAM tier keeps the size the profile gives it (`FREETOKEN_HOST_KV_TOKENS=131072`).
 - One start out of nine (EXL3 on `xtx`, the first with this context) stopped answering at its first agent turn,
   one thread of the server busy and nothing in its log; the same command then ran twice without it, once with

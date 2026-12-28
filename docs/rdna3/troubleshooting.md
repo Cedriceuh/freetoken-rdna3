@@ -151,6 +151,12 @@ programs off the card that drives the display while serving, and lower `--memory
 experts) if it happens again. Before restarting, save the log (`docker logs <container>`): the container is removed
 when it stops.
 
+## The server stops answering in the middle of an answer, with nothing in its log
+
+Seen once with Qwen3.8-Flash-Next NVFP4 on one card with `--no-mtp`. `sudo dmesg` then shows `sq_intr: error` lines from `amdgpu` and
+no page fault. Stop the server and start it again; the same command then ran normally. The cause is not known
+([journey.md](journey.md#69-still-open)).
+
 ## The server stops answering and one card's VRAM empties
 
 The host ran out of RAM and the kernel's OOM killer stopped one rank: `journalctl -k | grep -i "killed process"` names a

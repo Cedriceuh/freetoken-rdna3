@@ -26,7 +26,7 @@ On the 128 GB reference machine (RX 7900 XTX + RX 7900 XT); RAM is what the serv
 | Cards | Options | Holds | NVFP4 | EXL3 3.05 bpw |
 |---|---|---|---:|---:|
 | one XTX or XT | | 1 request of 131,072 tokens | 74 GiB | 53 GiB |
-| one XTX or XT | `--ctx 262144` | 1 request of 262,144 tokens, decode 18-28 % slower ([measured](benchmarks.md#one-card-with-the-full-262144-tokens---ctx-262144)) | 74 GiB | 53 GiB |
+| one XTX or XT | `--ctx 262144` | 1 request of 262,144 tokens, decode 13-25 % slower ([measured](benchmarks.md#one-card-with-the-full-262144-tokens---ctx-262144)) | 74 GiB | 53 GiB |
 | XTX + XT | | 4 requests sharing 262,144 tokens | 85 GiB | 63 GiB |
 | XTX + XT | `--agents 2` | 2 requests of 262,144 each | ~90 GiB | |
 | XTX + XT | `--agents 3` | 3 requests of 262,144 each | 97 GiB, with little else running | |

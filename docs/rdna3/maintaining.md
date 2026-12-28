@@ -144,7 +144,7 @@ After a merge, update the base commit named in `NOTICE`, this file and
 1. Measure on the image being released, then update every place the numbers appear: [benchmarks.md](benchmarks.md),
    `README.md`, `llms.txt`, [profiles.md](profiles.md), the comments in `rdna3/profiles/`, the banner
    (`docs/rdna3/assets/social-preview.png`, rendered from `social-preview.html`) and `CHANGELOG.md`; then run
-   `rdna3/tools/make-llms-full.sh`. `rdna3/bench/quick_bench.py` and `depth_sweep.py` take the headline numbers.
+   `rdna3/tools/make-llms-full.sh`. `rdna3/bench/depth_sweep.py` takes the headline numbers, every row on the same text.
 2. `rdna3/tools/privacy_scan.sh` (machine names as extra patterns): no personal paths, e-mail addresses, secrets or AI co-author lines in the
    tree or the history being published.
 3. Tag the release `rdna3-vX.Y.Z` (upstream's own tags are `vX.Y.Z`, so a fetch from upstream never clashes), with
