@@ -84,7 +84,7 @@ Two quantized versions of Qwen3.8-Flash-Next run on two cards or on one with not
 | `rdna3/download.sh` name | `nvfp4` | `exl3-3.05` |
 | Download | 135 GB | 85 GB |
 | RAM locked: two cards; one card | ~85 GiB; ~74 GiB | ~63 GiB; ~53 GiB |
-| Decode, XTX + XT / XTX / XT | 115-142 / 46-55 / 37-43 tok/s | 135-172 / 68-75 / 54-60 tok/s |
+| Decode, XTX + XT / XTX / XT | 100-124 / 50-56 / 42-47 tok/s | 109-134 / 64-71 / 54-61 tok/s |
 
 EXL3 3.05 bpw is the smaller one, needs less RAM and decodes faster on every measured setup (its experts are
 smaller, so more stay in VRAM; the checkpoints also differ in how many of the MTP head's drafts are kept). On the

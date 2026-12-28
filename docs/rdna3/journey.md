@@ -734,7 +734,7 @@ same tokens. Two cards and the MTP head keep the wait-sync, 1.6-4.3 % faster in 
 
 An agent turn is a short prefill (a tool result of 100-3000 tokens on a cached conversation) and a short answer. In
 NVFP4 `xtx-xt`'s depth sweep of 2026-10-12 the ~1k-token agent turn took 1.3 -> 2.1 s along the sweep (0.8-0.9 s at
-every depth after the changes below: [benchmarks.md](benchmarks.md#depth-sweep-xtx-xt)). On
+every depth after the changes below: [benchmarks.md](benchmarks.md#depth-sweep-nvfp4)). On
 `xtx-xt-4x262k` (EXL3 3.05 bpw) a turn of 128-334 new tokens took 0.77-0.82 s to its first token at 25k tokens of
 context and 1.13-1.17 s at 150k, about as long as a turn of 1.2k tokens. In a rocprofv3 trace of those turns the 7900
 XTX computed for 0.17-0.52 s of a ~0.9 s prefill and waited for the rest. Each prefill chunk streams every expert the
@@ -3837,6 +3837,18 @@ decode's own (written for each card's share of a layer) do not, and one request 
   shortcut (every model) tested its hits without waiting for the counters written before it, the prompt attention read the
   values of empty entries (masked, but a NaN there would have passed), and a decode reading the experts by the slot map
   relied on none having lost its slot. None had given a wrong answer in the runs; each is fixed, with a test.
+- **The depth sweep measured the guessing, not the decode.** It read lists of random words and asked to describe them line by
+  line: the model copied, and with up to 5 drafts it kept 5.1 tokens a step. The first figures published for this build,
+  296-498 tok/s on two cards against 181-281 before, came from there, and put two cards at up to three times one card, which
+  is what gave it away. The sweep now reads this repository's files and asks for thirty different things to compose, at
+  temperature 0.6 (2.2 tokens a step): the same questions on both builds give 172-197 -> 245-270 tok/s (+37 %) and prompts at
+  5,400-7,030 -> 7,180-8,900 tok/s (+25 %), and two cards write 1.7 times as fast as the XTX alone. Every model's row was
+  taken again: Mistral 5 Nano hardly moved (138-150 -> 130-148), Qwen3.8-Flash-Next lost up to a quarter (EXL3 135-172 ->
+  109-134, NVFP4 115-142 -> 100-124). In the journal of the reference machine's everyday server one request alone kept 3.1-3.4
+  tokens a step with Qwen4-35B-A3B (at most 4 then): that use is easier to guess than the sweep, which errs on the slow side.
+- **Seen on the way, in both builds:** three answers asked from the same point of a conversation and dropped can make the
+  prefix cache give up the state saved there; the next turn then reads tens of thousands of tokens again (3 to 36 s to its first
+  token instead of 0.2). Not looked into yet.
 - **Not kept either.** Stopping a draft chain on the head's own probability (+3 % at most in a replay of 4,390 acceptances);
   the matrix cores for a prompt's dense layers (rocBLAS already does 68-95 TFLOPS); an all-reduce of a prompt in one launch;
   the launching thread tied to one L3 cache (the forward -5 %, the first token unchanged).

@@ -191,28 +191,31 @@ most):
 ## Depth sweep, two cards and one
 
 One conversation grown to the setup's maximum context, as in [benchmarks.md](benchmarks.md#how-the-numbers-are-taken)
-(`rdna3/bench/depth_sweep.py`, median of two passes, on a second server once the kernels are compiled): TG is greedy
-decode over 256 tokens, PP the speed of reading the new block, the turn the time to the first token of a following
-~1k-token turn.
+(`rdna3/bench/depth_sweep.py`, medians of two passes): TG is decode over answers the model composes, at temperature
+0.6, PP the speed of reading the new block, the turn the time to the first token of a following ~1k-token turn.
 
 | Depth | `xtx-xt` TG | PP new | turn | `xtx` TG | PP new | turn | `xt` TG | PP new | turn |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 8.8k | 296.0 | 6915 | 0.18 s | 161.9 | 4923 | 0.24 s | 143.4 | 4579 | 0.27 s |
-| 16.0k | 425.6 | 8191 | 0.18 s | 168.6 | 6423 | 0.23 s | 168.4 | 5887 | 0.27 s |
-| 25.0k | 473.3 | 8514 | 0.17 s | 155.2 | 6565 | 0.23 s | 166.5 | 6087 | 0.27 s |
-| 40.0k | 444.8 | 8934 | 0.18 s | 170.2 | 6527 | 0.23 s | 150.1 | 6030 | 0.28 s |
-| 59.9k | 405.0 | 8451 | 0.18 s | 168.4 | 6479 | 0.22 s | 154.8 | 5951 | 0.28 s |
-| 86.9k | 432.2 | 8385 | 0.18 s | 175.8 | 6418 | 0.22 s | 152.0 | 5860 | 0.29 s |
-| 122.9k / 123.9k | 498.1 | 8497 | 0.19 s | 183.8 | 6357 | 0.22 s | 147.9 | 5801 | 0.28 s |
-| 164.8k | 465.6 | 8008 | 0.19 s | | | | | | |
-| 206.8k | 452.3 | 7754 | 0.20 s | | | | | | |
-| 259.8k | 461.6 | 7558 | 0.19 s | | | | | | |
+| 11k | 267.1 | 9020 | 0.23 s | 150.2 | 5770 | 0.29 s | 133.4 | 5680 | 0.35 s |
+| 16k | 274.3 | 8010 | 0.20 s | 151.3 | 6010 | 0.26 s | 134.9 | 5470 | 0.33 s |
+| 25k | 253.4 | 8610 | 0.20 s | 144.3 | 6490 | 0.28 s | 129.4 | 5840 | 0.33 s |
+| 38k | 256.4 | 8320 | 0.22 s | 152.4 | 6070 | 0.29 s | 128.0 | 5490 | 0.34 s |
+| 58k | 272.9 | 8070 | 0.22 s | 150.8 | 6180 | 0.30 s | 133.9 | 5570 | 0.34 s |
+| 85k | 261.6 | 8020 | 0.22 s | 147.1 | 6160 | 0.28 s | 128.3 | 5540 | 0.34 s |
+| 119k | 262.9 | 7430 | 0.23 s | 149.6 | 6080 | 0.30 s | 130.4 | 5440 | 0.36 s |
+| 170k | 244.1 | 7990 | 0.24 s | | |  | | |  |
+| 212k | 248.9 | 7750 | 0.23 s | | |  | | |  |
+| 250k | 244.1 | 7240 | 0.25 s | | |  | | |  |
 
-TG and PP in tok/s. Decode does not slow down with depth on any of the three; on two cards it follows how many of
-the head's drafts each step's text lets it keep (296 tok/s on the first step, 498 at 123k). On the same servers,
-`rdna3/bench/quick_bench.py` (three runs each: 512 tokens on a short prompt, a cold 8.35k-token read, an agent turn)
-gave 238-241 tok/s, 0.92-0.93 s and 0.17 s on `xtx-xt`; 143-150 tok/s, 1.32-1.62 s and 0.22 s on `xtx`;
-129-132 tok/s, 1.43-1.44 s and 0.27 s on `xt`. No error in the servers' logs.
+TG and PP in tok/s. Decode hardly slows down with depth on any of the three. On two cards it follows the kind of text:
+345 tok/s in the median for new code, 252 for an opinion on the files, 218 for prose (162 / 148 / 139 on the XTX, 144 /
+129 / 123 on the XT); a text the model copies goes faster still, up to ~500. Two cards write 1.7 times as fast as the XTX
+alone: a step takes less time (every expert is in VRAM, where the XTX alone holds 74 % of them), and keeps more guesses
+(up to 5 drafts a step; one card mostly drafts one).
+
+`rdna3/bench/quick_bench.py` (three runs each: 512 tokens on a short prompt, a cold 8.35k-token read, an agent turn) gave
+238-241 tok/s, 0.92-0.93 s and 0.17 s on `xtx-xt`; 143-150 tok/s, 1.32-1.62 s and 0.22 s on `xtx`; 129-132 tok/s,
+1.43-1.44 s and 0.27 s on `xt`. No error in the servers' logs.
 
 ## Memory
 

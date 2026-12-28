@@ -277,7 +277,7 @@ branch `3.05bpw_h5_ng5` (routed experts at 3 bits per weight, most other linears
   weight reader (the CPU expert executor of `--hybrid` does read EXL3 experts: [cpu-experts.md](cpu-experts.md)). FTW conversion is untested. The vision tower reads the checkpoint's bf16
   `qkv` (image input checked with one image).
 
-Measured with the profiles' settings, MTP head on, one request (decode: greedy, from 9k tokens to the profile's maximum context;
+Measured with the profiles' settings, MTP head on, one request (decode: composed text, temperature 0.6, from ~10k tokens to the setup's maximum context;
 RAM: locked while serving;
 [benchmarks.md](benchmarks.md#depth-sweep-exl3-checkpoints) has every step, the cold reads and the sampled decode):
 
@@ -285,9 +285,9 @@ RAM: locked while serving;
 |---|---:|---:|
 | download | 135 GB | 85 GB |
 | experts in RAM (without the MTP head's) | 63.3 GiB | 42.6 GiB |
-| decode, `xtx-xt` / `xtx` / `xt` | 115-142 / 46-55 / 37-43 tok/s | 135-172 / 68-75 / 54-60 tok/s |
-| reading a new block, `xtx-xt` | 3160-4030 tok/s | 3490-3770 tok/s |
-| agent turn, first token, `xtx-xt` | 0.55-0.65 s | 0.45-0.46 s |
+| decode, `xtx-xt` / `xtx` / `xt` | 100-124 / 50-56 / 42-47 tok/s | 109-134 / 64-71 / 54-61 tok/s |
+| reading a new block, `xtx-xt` | 2510-4070 tok/s | 3290-3650 tok/s |
+| agent turn, first token, `xtx-xt` | 0.84-0.90 s | 0.58-0.72 s |
 | RAM locked, `xtx-xt` / one card | 85 / 74 GiB | 63 / 53 GiB |
 | expert cache per card, `xtx-xt` | 8.1k | 11.3k |
 | agentic benchmark (29 bugs) | 12 and 18 (two runs) | 13 (one run) |

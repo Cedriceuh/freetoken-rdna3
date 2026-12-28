@@ -25,26 +25,34 @@ the two says so.
   (6 prompts x 2: English and French prose, code, a recipe) at the sampling of a request that sets none (the
   checkpoint's top-k / top-p, temperature 0.6 from `rdna3/serve.sh`), and 3 greedy answers.
 - **Cold prefill (PP)**: an 8.3k-token prompt with nothing cached, time to first token (`rdna3/bench/quick_bench.py`).
-- **Depth sweep** (`rdna3/bench/depth_sweep.py`): one conversation grown in steps up to the profile's maximum context.
-  The first step is a cold ~8.8k-token read; each later step adds a 6-52k-token block the cache has not seen, like a
-  large tool result (ten steps to 260k on two cards, seven to 124k on one). At each step: **TG** = greedy decode over
-  256 tokens, **PP** = speed of reading that block, **agent turn** = time to the first token of a following ~1k-token
-  turn. Median of two passes, each with its own text. With the MTP head, TG follows how many of its guesses the text
-  lets it keep (1.6-3.5 tokens per step): the spread between steps is the text, not noise.
+- **Depth sweep** (`rdna3/bench/depth_sweep.py`): one conversation grown in steps up to the setup's maximum context, on
+  this repository's own source and documentation. The first step is a cold read of ~10k tokens; each later step adds a
+  block of 5-50k tokens the cache has not seen, like a large tool result (ten steps to ~250k on two cards, seven to
+  ~120k on one). At each step: **PP** = speed of reading that block, **TG** = decode over three answers of 300 tokens
+  the model has to compose (new code, an opinion on what it read, prose; thirty different requests a pass) at
+  temperature 0.6, **agent turn** = time to the first token of a following ~1k-token turn. Medians of two passes after a
+  short one that compiles the kernels.
+- **What the text does to TG**: with the MTP head, a step writes as many tokens as the head guessed right, plus one.
+  Composed answers keep 1.75-2.4 tokens a step here; a text the model copies (a file rewritten with few changes, a list
+  repeated) keeps more, ~5 with Qwen4-35B-A3B on two cards, and decodes up to twice as fast. The tables show the
+  composed text, the slower case.
 
 ## Summary
 
-| Profile | Decode, one request: sampled / greedy | TG, 9k to max depth | Cold 8.3k prompt (PP) | PP of a new block | Agent turn, 9k -> max | Max depth |
+| Profile | Decode, one request: sampled / greedy | TG, ~10k to max depth | Cold 8.3k prompt (PP) | PP of a new block | Agent turn, first -> last step | Max depth |
 |---|---:|---:|---:|---:|---:|---:|
-| `xtx-xt` | 122.1 / 112-119 tok/s | 115-142 tok/s | 2.29 s, ~3640 tok/s | 3160-4030 tok/s | 0.55 -> 0.61 s | 260k |
-| `xtx-xt --no-mtp` | 78.7 / 79-80 tok/s | 74-81 tok/s | 2.27 s, ~3670 tok/s | 3090-4090 tok/s | 0.53 -> 0.67 s | 260k |
-| `xtx` | 54.9 / 52-56 tok/s | 46-55 tok/s | 3.48 s, ~2400 tok/s | 2350-2900 tok/s | 1.22 -> 1.27 s | 124k |
-| `xtx --no-mtp` | 46.0 / 45-48 tok/s | 38-46 tok/s | 3.39 s, ~2460 tok/s | 2410-2890 tok/s | 1.20 -> 1.29 s | 124k |
-| `xt` | 42.9 / 41-45 tok/s | 37-43 tok/s | 3.79 s, ~2200 tok/s | 2180-2630 tok/s | 1.33 -> 1.39 s | 124k |
-| `xt --no-mtp` | 37.7 / 36-40 tok/s | 32-38 tok/s | 3.74 s, ~2230 tok/s | 2220-2630 tok/s | 1.34 -> 1.42 s | 124k |
-| `xtx-xt`, EXL3 3.05 bpw | 134.9 / 120-131 tok/s | 135-172 tok/s | 2.28 s, ~3660 tok/s | 3490-3770 tok/s | 0.45 -> 0.46 s | 260k |
-| `xtx`, EXL3 3.05 bpw | 68.9 / 70-71 tok/s | 68-75 tok/s | 3.53 s, ~2360 tok/s | 2380-2680 tok/s | 0.79 -> 0.91 s | 124k |
-| `xt`, EXL3 3.05 bpw | 54.1 / 54-57 tok/s | 54-60 tok/s | 3.89 s, ~2140 tok/s | 2160-2420 tok/s | 0.90 -> 1.03 s | 124k |
+| `xtx-xt` | 122.1 / 112-119 tok/s | 100-124 tok/s | 2.29 s, ~3640 tok/s | 2510-4070 tok/s | 0.84 -> 0.90 s | 250k |
+| `xtx-xt --no-mtp` * | 78.7 / 79-80 tok/s | 74-81 tok/s | 2.27 s, ~3670 tok/s | 3090-4090 tok/s | 0.53 -> 0.67 s | 260k |
+| `xtx` | 54.9 / 52-56 tok/s | 50-56 tok/s | 3.48 s, ~2400 tok/s | 2060-2730 tok/s | 1.83 -> 1.82 s | 120k |
+| `xtx --no-mtp` * | 46.0 / 45-48 tok/s | 38-46 tok/s | 3.39 s, ~2460 tok/s | 2410-2890 tok/s | 1.20 -> 1.29 s | 124k |
+| `xt` | 42.9 / 41-45 tok/s | 42-47 tok/s | 3.79 s, ~2200 tok/s | 1900-2440 tok/s | 1.93 -> 1.95 s | 120k |
+| `xt --no-mtp` * | 37.7 / 36-40 tok/s | 32-38 tok/s | 3.74 s, ~2230 tok/s | 2220-2630 tok/s | 1.34 -> 1.42 s | 124k |
+| `xtx-xt`, EXL3 3.05 bpw | 134.9 / 120-131 tok/s | 109-134 tok/s | 2.28 s, ~3660 tok/s | 3290-3650 tok/s | 0.72 -> 0.68 s | 250k |
+| `xtx`, EXL3 3.05 bpw | 68.9 / 70-71 tok/s | 64-71 tok/s | 3.53 s, ~2360 tok/s | 2340-2530 tok/s | 1.27 -> 1.16 s | 120k |
+| `xt`, EXL3 3.05 bpw | 54.1 / 54-57 tok/s | 54-61 tok/s | 3.89 s, ~2140 tok/s | 2110-2270 tok/s | 1.50 -> 1.27 s | 120k |
+
+\* The `--no-mtp` rows' sweep columns come from an earlier sweep on lists of random words, greedy (without drafts the
+text hardly matters to TG; its agent turns, on such words, are shorter).
 
 The EXL3 rows ([how-it-works.md](how-it-works.md#exl3-checkpoints)) were measured the same way, one server per row
 started by `rdna3/serve.sh` (on two cards it lowers `--memory-ratio` to 0.77 for EXL3), MTP head on, the same
@@ -55,8 +63,7 @@ as an order of magnitude. The `xtx --no-mtp` decode answers come from a second s
 above); the second gave 46.0 and 47.1 in two passes from its start (not explained; seen once before on `xt --no-mtp`).
 
 With the head, one request decodes 55 % faster on two cards at the sampling above and 14-19 % faster on one card (the
-decode column's earlier build); greedy along the sweep, +55 to +83 % on two cards and +13 to +20 % on one. Reading a
-block takes from 2 % less to 6 % longer. With more
+decode column's earlier build). Reading a block takes from 2 % less to 6 % longer. With more
 requests decoding than `FREETOKEN_SPEC_BS_MAX` (4 in `xtx-xt` and its K/V-in-RAM variants, 1 in the other profiles), the
 head only writes its KV: see the tables further down.
 
@@ -67,78 +74,57 @@ from 25k to 124k, flat beyond 25k, while the expert cache misses ~2.2 then 3.0-3
 longer context spreads the routing over more experts (the misses do not fall during an answer, so it is not the prefill
 evicting the cache), and attention itself adds little.
 
-## Depth sweep, `xtx-xt`
+## Depth sweep, NVFP4
 
-| Depth | TG with the head / without | PP new, with / without | Agent turn, with / without |
+MTP head on; each cell: TG (tok/s) / PP of the new block (tok/s) / agent turn.
+
+| Depth | `xtx-xt` | `xtx` | `xt` |
 |---:|---:|---:|---:|
-| 8.8k | 127.1 / 80.5 | 3762 / 3764 | 0.55 / 0.53 s |
-| 16.0k | 142.0 / 78.3 | 3156 / 3090 | 0.61 / 0.61 s |
-| 25.0k | 135.0 / 74.0 | 3583 / 3610 | 0.59 / 0.63 s |
-| 40.0k | 125.8 / 74.1 | 3864 / 4092 | 0.65 / 0.61 s |
-| 60.0k | 139.0 / 75.9 | 3735 / 3883 | 0.59 / 0.62 s |
-| 86.9k | 125.2 / 75.7 | 4030 / 4087 | 0.59 / 0.60 s |
-| 122.9k | 135.3 / 75.1 | 3964 / 4080 | 0.60 / 0.62 s |
-| 164.9k | 115.1 / 74.2 | 3838 / 4015 | 0.60 / 0.63 s |
-| 206.9k | 116.7 / 73.8 | 3806 / 3862 | 0.62 / 0.61 s |
-| 259.8k | 132.0 / 73.5 | 3739 / 3855 | 0.61 / 0.67 s |
+| 11k | 124.3 / 4070 / 0.84 s | 55.8 / 2140 / 1.83 s | 44.2 / 1980 / 1.93 s |
+| 16k | 119.8 / 3060 / 0.85 s | 54.3 / 2340 / 1.83 s | 43.4 / 2240 / 1.93 s |
+| 25k | 114.8 / 2510 / 0.86 s | 53.4 / 2730 / 1.86 s | 47.3 / 2440 / 1.96 s |
+| 38k | 110.8 / 3960 / 0.88 s | 51.0 / 2060 / 1.83 s | 43.5 / 1900 / 1.94 s |
+| 58k | 116.4 / 3750 / 0.89 s | 50.5 / 2310 / 1.90 s | 44.0 / 2120 / 1.96 s |
+| 85k | 114.3 / 3950 / 0.85 s | 50.5 / 2540 / 1.81 s | 41.9 / 2280 / 1.92 s |
+| 119k | 114.7 / 3870 / 0.89 s | 51.0 / 2550 / 1.82 s | 43.9 / 2300 / 1.95 s |
+| 171k | 115.2 / 3970 / 0.86 s |  |  |
+| 212k | 100.2 / 3880 / 0.84 s |  |  |
+| 250k | 103.3 / 3270 / 0.90 s |  |  |
 
-Each sweep ran after three `quick_bench.py` runs on the same server. The ~1k-token agent turn takes
-0.55-0.65 s at every depth: such a turn reads only its routed experts through the expert cache and reuses the previous
-prompt's tokens ([how-it-works.md](how-it-works.md#short-chunks-agent-turns)).
-
-## Depth sweep, one card
-
-| Depth | `xtx` TG with / without the head | `xtx` PP new | `xtx` turn | `xt` TG with / without | `xt` PP new | `xt` turn |
-|---:|---:|---:|---:|---:|---:|---:|
-| 8.8k | 54.7 / 46.1 | 2396 / 2438 | 1.22 / 1.20 s | 43.0 / 37.5 | 2203 / 2231 | 1.33 / 1.34 s |
-| 16.0k | 52.6 / 43.8 | 2644 / 2658 | 1.28 / 1.26 s | 41.4 / 36.0 | 2510 / 2511 | 1.39 / 1.38 s |
-| 25.0k | 50.1 / 42.9 | 2900 / 2893 | 1.26 / 1.28 s | 39.8 / 35.3 | 2625 / 2625 | 1.37 / 1.42 s |
-| 40.0k | 48.6 / 40.8 | 2700 / 2748 | 1.26 / 1.27 s | 39.0 / 33.9 | 2504 / 2541 | 1.38 / 1.43 s |
-| 60.0k | 46.5 / 39.9 | 2353 / 2407 | 1.24 / 1.27 s | 37.4 / 32.7 | 2177 / 2219 | 1.36 / 1.37 s |
-| 86.9k | 45.7 / 38.4 | 2613 / 2686 | 1.18 / 1.22 s | 36.7 / 31.7 | 2386 / 2448 | 1.30 / 1.32 s |
-| 123.9k | 46.5 / 39.4 | 2524 / 2593 | 1.27 / 1.29 s | 37.4 / 32.6 | 2319 / 2376 | 1.39 / 1.42 s |
-
-PP is the same with and without the head within 5 %; one card reads 8k-token chunks (16k on two). Without the head
-the servers fill the PLE rows before each launch (`FREETOKEN_PLE_SYNC` in [options-internals.md](options-internals.md#qwen38-flash-next-specifics)).
+One card reads 8k-token chunks (16k on two). An agent turn takes about the same time at every depth: it reads only its
+routed experts through the expert cache and reuses the previous prompt's tokens
+([how-it-works.md](how-it-works.md#short-chunks-agent-turns)). Without the head the servers fill the PLE rows before each
+launch (`FREETOKEN_PLE_SYNC` in [options-internals.md](options-internals.md#qwen38-flash-next-specifics)).
 
 ## Depth sweep, EXL3 checkpoints
 
-Median of two passes, MTP head on:
+The same for EXL3 3.05 bpw:
 
-| Depth | `xtx-xt` 3.05 bpw TG / PP new / turn |
-|---:|---:|
-| 8.8k | 135.2 / 3689 / 0.45 s |
-| 16.0k | 155.2 / 3525 / 0.46 s |
-| 25.0k | 164.0 / 3574 / 0.46 s |
-| 40.0k | 154.6 / 3774 / 0.45 s |
-| 60.0k | 172.4 / 3684 / 0.46 s |
-| 86.9k | 150.7 / 3749 / 0.45 s |
-| 122.9k | 167.7 / 3689 / 0.46 s |
-| 164.9k | 145.8 / 3631 / 0.46 s |
-| 206.9k | 146.6 / 3581 / 0.46 s |
-| 259.8k | 161.0 / 3485 / 0.46 s |
+| Depth | `xtx-xt` | `xtx` | `xt` |
+|---:|---:|---:|---:|
+| 11k | 129.8 / 3650 / 0.72 s | 70.7 / 2360 / 1.27 s | 58.4 / 2140 / 1.50 s |
+| 16k | 134.2 / 3300 / 0.58 s | 67.4 / 2490 / 1.19 s | 56.9 / 2210 / 1.28 s |
+| 25k | 115.4 / 3530 / 0.65 s | 68.0 / 2530 / 1.28 s | 60.7 / 2270 / 1.38 s |
+| 38k | 128.2 / 3510 / 0.59 s | 67.1 / 2340 / 1.19 s | 56.7 / 2110 / 1.31 s |
+| 58k | 128.8 / 3480 / 0.67 s | 66.8 / 2420 / 1.40 s | 57.0 / 2160 / 1.29 s |
+| 85k | 123.8 / 3540 / 0.59 s | 63.6 / 2440 / 1.27 s | 54.6 / 2200 / 1.29 s |
+| 119k | 127.8 / 3530 / 0.61 s | 64.5 / 2450 / 1.16 s | 53.8 / 2180 / 1.27 s |
+| 170k | 119.0 / 3520 / 0.66 s |  |  |
+| 213k | 109.4 / 3440 / 0.63 s |  |  |
+| 250k | 112.5 / 3290 / 0.68 s |  |  |
 
-| Depth | `xtx` 3.05 bpw | `xt` 3.05 bpw |
-|---:|---:|---:|
-| 8.8k | 75.2 / 2419 / 0.79 s | 60.1 / 2189 / 0.90 s |
-| 16.0k | 74.4 / 2605 / 0.83 s | 60.0 / 2339 / 0.95 s |
-| 25.0k | 73.7 / 2678 / 0.87 s | 59.7 / 2417 / 0.99 s |
-| 40.0k | 70.1 / 2616 / 0.88 s | 56.2 / 2350 / 1.00 s |
-| 60.0k | 70.8 / 2466 / 0.90 s | 56.7 / 2235 / 1.02 s |
-| 86.9k | 70.1 / 2376 / 0.89 s | 55.9 / 2155 / 1.01 s |
-| 123.9k | 68.0 / 2509 / 0.91 s | 53.8 / 2269 / 1.03 s |
-
-Each cell: TG (tok/s) / PP of the new block (tok/s) / agent turn. On two cards the agent turns take 0.45-0.46 s at 3.05
-bpw against 0.55-0.65 s with NVFP4: such a turn copies the routed experts the cache lacks
-([how-it-works.md](how-it-works.md#short-chunks-agent-turns)), and a 3.05 bpw expert weighs 1.86 MB against 2.76 MB (not
-measured apart).
+On two cards the agent turns take 0.58-0.72 s at 3.05 bpw against 0.84-0.90 s with NVFP4: such a turn copies the routed
+experts the cache lacks ([how-it-works.md](how-it-works.md#short-chunks-agent-turns)), and a 3.05 bpw expert weighs
+1.86 MB against 2.76 MB (not measured apart).
 
 ## One card with the full 262,144 tokens (`--ctx 262144`)
 
 The one-card profiles start with 131,072 tokens of context because a longer context's K/V takes VRAM from the expert
 cache, which slows decode down; it is not a limit. `rdna3/serve.sh --model DIR --gpus 1 --ctx 262144` serves
 the full 262,144 tokens with each of the three checkpoints. One server per row, MTP head on, one pass of the depth
-sweep to 260k once the kernels are compiled; RAM locked is the profile's, the K/V being in VRAM:
+sweep to 260k once the kernels are compiled; RAM locked is the profile's, the K/V being in VRAM. These runs used an
+earlier sweep text, lists of random words, easier for the drafts: compare the two TG columns with each other, not with
+the tables above.
 
 | Checkpoint, profile | TG, 9k to 260k | TG at the default context, 9k to 124k | PP of a new block | Agent turn | VRAM peak |
 |---|---:|---:|---:|---:|---:|

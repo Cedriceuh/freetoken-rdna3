@@ -37,42 +37,42 @@ new part of the prompt, "agent turn" the wait before the first token when ~1k to
 
 | Context | Writing | Reading | Agent turn |
 |---:|---:|---:|---:|
-| 9k | 144 tok/s | 8,220 tok/s | 0.31 s |
-| 16k | 148 tok/s | 6,620 tok/s | 0.34 s |
-| 25k | 145 tok/s | 7,250 tok/s | 0.37 s |
-| 40k | 147 tok/s | 6,990 tok/s | 0.43 s |
-| 60k | 150 tok/s | 7,250 tok/s | 0.50 s |
-| 87k | 143 tok/s | 6,980 tok/s | 0.63 s |
-| 123k | 141 tok/s | 7,140 tok/s | 0.73 s |
-| 165k | 143 tok/s | 6,370 tok/s | 0.91 s |
-| 207k | 142 tok/s | 6,160 tok/s | 1.07 s |
-| 260k | 138 tok/s | 5,870 tok/s | 1.26 s |
+| 10k | 148 tok/s | 8,010 tok/s | 0.59 s |
+| 16k | 146 tok/s | 6,690 tok/s | 0.58 s |
+| 25k | 146 tok/s | 6,940 tok/s | 0.59 s |
+| 38k | 143 tok/s | 6,610 tok/s | 0.64 s |
+| 59k | 147 tok/s | 6,810 tok/s | 0.71 s |
+| 85k | 139 tok/s | 6,930 tok/s | 0.77 s |
+| 121k | 136 tok/s | 6,600 tok/s | 0.89 s |
+| 168k | 138 tok/s | 6,540 tok/s | 0.99 s |
+| 206k | 130 tok/s | 6,070 tok/s | 1.04 s |
+| 253k | 135 tok/s | 5,780 tok/s | 1.15 s |
 
 **One RX 7900 XTX**
 
 | Context | Writing | Reading | Agent turn |
 |---:|---:|---:|---:|
-| 9k | 88 tok/s | 3,640 tok/s | 0.76 s |
-| 16k | 86 tok/s | 3,800 tok/s | 0.80 s |
-| 25k | 90 tok/s | 3,890 tok/s | 0.84 s |
-| 40k | 91 tok/s | 4,160 tok/s | 0.86 s |
-| 60k | 92 tok/s | 3,780 tok/s | 0.96 s |
-| 87k | 92 tok/s | 4,120 tok/s | 1.04 s |
-| 124k | 92 tok/s | 4,090 tok/s | 1.17 s |
+| 10k | 83 tok/s | 3,300 tok/s | 1.36 s |
+| 16k | 80 tok/s | 4,020 tok/s | 1.31 s |
+| 25k | 84 tok/s | 4,390 tok/s | 1.31 s |
+| 38k | 82 tok/s | 3,570 tok/s | 1.36 s |
+| 59k | 83 tok/s | 4,040 tok/s | 1.46 s |
+| 85k | 84 tok/s | 4,210 tok/s | 1.49 s |
+| 122k | 80 tok/s | 4,380 tok/s | 1.64 s |
 
 **One RX 7900 XT**
 
 | Context | Writing | Reading | Agent turn |
 |---:|---:|---:|---:|
-| 9k | 74 tok/s | 3,380 tok/s | 0.84 s |
-| 16k | 75 tok/s | 3,550 tok/s | 0.87 s |
-| 25k | 73 tok/s | 3,580 tok/s | 0.95 s |
-| 40k | 81 tok/s | 3,830 tok/s | 0.96 s |
-| 60k | 76 tok/s | 3,430 tok/s | 1.05 s |
-| 87k | 75 tok/s | 3,620 tok/s | 1.15 s |
-| 124k | 78 tok/s | 3,600 tok/s | 1.28 s |
+| 10k | 69 tok/s | 3,050 tok/s | 1.52 s |
+| 16k | 71 tok/s | 3,730 tok/s | 1.42 s |
+| 25k | 70 tok/s | 4,050 tok/s | 1.44 s |
+| 38k | 70 tok/s | 3,240 tok/s | 1.48 s |
+| 59k | 69 tok/s | 3,580 tok/s | 1.58 s |
+| 85k | 70 tok/s | 3,720 tok/s | 1.70 s |
+| 122k | 69 tok/s | 3,830 tok/s | 1.78 s |
 
-Medians of two passes at temperature 0, the draft head on.
+Medians of two passes at temperature 0.6 on answers the model composes, the draft head on.
 
 Eight unrelated prompts, 256 tokens written for each (mean, range):
 
@@ -83,7 +83,7 @@ Eight unrelated prompts, 256 tokens written for each (mean, range):
 | XTX | 81 tok/s (75-90) |
 | XT | 68 tok/s (63-75) |
 
-With `--ctx 262144`, one card goes on to 260k tokens (one pass). The XTX then writes at 83-92 tok/s, reads at 3,000-4,130
+With `--ctx 262144`, one card goes on to 260k tokens (one pass, greedy, on a text easier for the drafts than the tables'). The XTX then writes at 83-92 tok/s, reads at 3,000-4,130
 and answers an agent turn in 0.78-1.69 s; the XT writes at 68-75 tok/s, reads at 3,180-3,800 and takes 0.87-1.78 s.
 
 Several at once with `--agents 4`: two conversations write at 88 tok/s each (177 in all), four at 61

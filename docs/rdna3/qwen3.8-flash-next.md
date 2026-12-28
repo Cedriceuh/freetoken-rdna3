@@ -44,17 +44,17 @@ On the 128 GB reference machine (RX 7900 XTX + RX 7900 XT); RAM is what the serv
 
 ## Speeds
 
-One request alone, MTP head on, a conversation grown from 9k tokens to the full context
+One request alone, MTP head on, a conversation grown from ~10k tokens to the full context
 ([method and every table](benchmarks.md#summary)):
 
 | | Decode | Reading a new block | Agent turn |
 |---|---:|---:|---:|
-| XTX + XT, NVFP4 | 115-142 tok/s | 3160-4030 tok/s | 0.55-0.65 s |
-| XTX + XT, EXL3 3.05 bpw | 135-172 tok/s | 3490-3770 tok/s | 0.45-0.46 s |
-| XTX, NVFP4 | 46-55 tok/s | 2350-2900 tok/s | 1.18-1.28 s |
-| XTX, EXL3 3.05 bpw | 68-75 tok/s | 2380-2680 tok/s | 0.79-0.91 s |
-| XT, NVFP4 | 37-43 tok/s | 2180-2630 tok/s | 1.30-1.39 s |
-| XT, EXL3 3.05 bpw | 54-60 tok/s | 2160-2420 tok/s | 0.90-1.03 s |
+| XTX + XT, NVFP4 | 100-124 tok/s | 2510-4070 tok/s | 0.84-0.90 s |
+| XTX + XT, EXL3 3.05 bpw | 109-134 tok/s | 3290-3650 tok/s | 0.58-0.72 s |
+| XTX, NVFP4 | 50-56 tok/s | 2060-2730 tok/s | 1.81-1.90 s |
+| XTX, EXL3 3.05 bpw | 64-71 tok/s | 2340-2530 tok/s | 1.16-1.40 s |
+| XT, NVFP4 | 42-47 tok/s | 1900-2440 tok/s | 1.92-1.96 s |
+| XT, EXL3 3.05 bpw | 54-61 tok/s | 2110-2270 tok/s | 1.27-1.50 s |
 
 Several requests at once, the MTP head, precision and images: [benchmarks.md](benchmarks.md).
 
@@ -78,7 +78,7 @@ together, 95.1 alone at 259k. Three and four requests now verify drafts, 2 rows 
 greedy, -0.3 to +2.5 % at T 0.6 (a 300k-token pool, 768-token answers:
 [benchmarks.md](benchmarks.md#several-requests-and-agents-at-once-xtx-xt)).
 
-One request, EXL3 3.05 bpw (`rdna3/bench/depth_sweep.py`, greedy, one pass): decode 107-110 tok/s at 25-60k tokens and 101 at 248k;
+One request, EXL3 3.05 bpw (an earlier build and an easier text for the drafts, greedy, one pass): decode 107-110 tok/s at 25-60k tokens and 101 at 248k;
 reading a new block 2340-2430 tok/s at 25-60k and 2020 at 248k. An agent turn of 142-360 tokens takes 0.46-0.59 s to
 its first token at 224k. NVFP4 with three contexts: 130-340-token turns at 25k 0.58-0.70 s, a 259,728-token prompt
 read in 120 s. `--hybrid` brings no clear gain here: the same sweep -8 % at 8.8k, +3 % at 60k and 123k, within 2 %

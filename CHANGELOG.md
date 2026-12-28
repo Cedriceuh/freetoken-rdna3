@@ -17,7 +17,7 @@ What each change measured, and how it was found: [docs/rdna3/journey.md](docs/rd
 - `rdna3/serve.sh --max-ram GIB`: the most RAM the server may take, less to keep room for other programs, more on a
   machine kept for it. `--check` lists how many requests fit, by context.
 - Mistral 5 Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, 95B, text only), on two cards or on one, with five profiles
-  of its own, its MTP draft head on: 138-150 tok/s decode and 5,870-8,220 tok/s of prompt from 9k to 260k tokens on the
+  of its own, its MTP draft head on: 130-148 tok/s decode and 5,780-8,010 tok/s of prompt from 10k to 250k tokens on the
   XTX + XT, 54 GiB of RAM; four conversations of 262k in 63 GiB; up to 1M tokens. Agentic benchmark: 18 of 29 in one run
   ([mistral5-nano.md](docs/rdna3/mistral5-nano.md)). `rdna3/serve.sh --check` suggests its profiles; `--vision` is refused.
 - A start no longer takes twice as long on a host short of free memory (`FREETOKEN_MLOCK_EARLY`, on): the expert
@@ -87,16 +87,17 @@ What each change measured, and how it was found: [docs/rdna3/journey.md](docs/rd
 
 ### Faster, the sums in another order
 
-- Qwen4-35B-A3B NVFP4 on an XTX + XT: 296-498 tok/s of decode and 6,900-8,900 tok/s of prompt from 9k to 260k tokens
-  (181-281 and 6,000-7,000 before), agent turns in 0.17-0.20 s. With `--agents 6`, 600 tokens each on hard prompts: one
+- Qwen4-35B-A3B NVFP4 on an XTX + XT: 244-274 tok/s of decode and 7,240-9,020 tok/s of prompt from 11k to 250k tokens,
+  agent turns in 0.20-0.25 s; on the same questions the build before decodes at 172-197 tok/s where this one gives
+  245-270. With `--agents 6`, 600 tokens each on hard prompts: one
   request 233 -> 316 tok/s, four together 383 -> 610, six 422 -> 751. Decode steps and prompts run in fused kernels
   written for gfx11, the int8 projections and the experts on the GPU's matrix cores (`FREETOKEN_INT8_WMMA`,
   `_NVFP4_GROUPED`, `_MOE_FRONT`, `_HC_CHAIN`, `_GDN_STEP`, `_QSA_NATIVE`, `_NVFP4_PROMPT`:
   [options.md](docs/rdna3/options.md)), up to 5 drafts a request instead of 3. Every value asked back from long texts was
   right on both builds; a greedy text written with drafts can now change from one run to the next
   ([journey.md](docs/rdna3/journey.md)).
-- The same model on one card: prompts read at 4,900-6,600 tok/s on the XTX (4,800-5,200 before) and 4,600-6,100 on the XT
-  (4,400-4,700), decode within a few percent for one request; four together on the XTX 289 -> 355 tok/s.
+- The same model on one card (XTX): a prompt's new block read at 5,100 -> 6,450 tok/s at 40k tokens, twelve sampled answers
+  145 -> 158 tok/s in the median, four requests together 289 -> 355 tok/s.
 
 ### Faster, the same bits
 
@@ -190,6 +191,11 @@ What each change measured, and how it was found: [docs/rdna3/journey.md](docs/rd
   (four); `xtx-xt`, NVFP4: +5.6 % and +11.5 % (three); cold reads unchanged; the same answers.
 
 ### Changed
+
+- `rdna3/bench/depth_sweep.py` measures decode on answers the model composes (new code, an opinion on what it read, prose;
+  temperature 0.6) over real files, instead of a description of random word lists that it mostly copied: with draft tokens the
+  copied text decoded up to twice as fast as ordinary answers. Every figure of the banner, the README and the depth tables is
+  taken again with it, lower for the Qwen models ([benchmarks.md](docs/rdna3/benchmarks.md#how-the-numbers-are-taken)).
 
 - The two-card profiles keep the model's whole 262,144-token context.
 - The image: ROCm 10.1, PyTorch 2.14 and its Triton 3.8 (with a fix of Triton 3.8's `tl.histogram` range in
