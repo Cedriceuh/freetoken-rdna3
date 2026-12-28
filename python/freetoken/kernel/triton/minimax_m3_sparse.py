@@ -43,6 +43,7 @@ import torch
 import triton
 import triton.language as tl
 
+from freetoken.kernel.triton.block_ptr import block_1d, block_2d
 from freetoken.kernel.triton.kv_rows import kv_row_scale, kv_scale_args, kv_tile
 from freetoken.kvcache.format import NONE, KVFormat
 
@@ -135,15 +136,10 @@ def _index_block_score_kernel(
     if BLOCK_SIZE_Q * pid_q >= q_len:
         return
 
-    q_ptrs = tl.make_block_ptr(
-        base=q_ptr + seq_start * stride_q_n + pid_h * stride_q_h,
-        shape=(q_len, head_dim),
-        strides=(stride_q_n, stride_q_d),
-        offsets=(pid_q * BLOCK_SIZE_Q, 0),
-        block_shape=(BLOCK_SIZE_Q, head_dim),
-        order=(1, 0),
+    q_ptrs, q_mask = block_2d(
+        q_ptr + seq_start * stride_q_n + pid_h * stride_q_h, q_len, head_dim, stride_q_n, stride_q_d, pid_q * BLOCK_SIZE_Q, 0, BLOCK_SIZE_Q, head_dim
     )
-    q = tl.load(q_ptrs, boundary_check=(0,), padding_option="zero")
+    q = tl.load(q_ptrs, mask=q_mask, other=0.0)
     q_start = prefix_len + pid_q * BLOCK_SIZE_Q
 
     off_q = tl.arange(0, BLOCK_SIZE_Q) + pid_q * BLOCK_SIZE_Q + prefix_len
@@ -767,15 +763,10 @@ def _gqa_sparse_decode_kernel(
     m_i = tl.full((BLOCK_SIZE_H,), float("-inf"), dtype=tl.float32)
     lse_i = tl.full((BLOCK_SIZE_H,), float("-inf"), dtype=tl.float32)
     acc_o = tl.zeros((BLOCK_SIZE_H, BLOCK_SIZE_D), dtype=tl.float32)
-    q_ptrs = tl.make_block_ptr(
-        base=q_ptr + pid_b * stride_qn + pid_h * stride_qh,
-        shape=(gqa_group_size, head_dim),
-        strides=(stride_qh, stride_qd),
-        offsets=(0, 0),
-        block_shape=(BLOCK_SIZE_H, BLOCK_SIZE_D),
-        order=(1, 0),
+    q_ptrs, q_mask = block_2d(
+        q_ptr + pid_b * stride_qn + pid_h * stride_qh, gqa_group_size, head_dim, stride_qh, stride_qd, 0, 0, BLOCK_SIZE_H, BLOCK_SIZE_D
     )
-    q = tl.load(q_ptrs, boundary_check=(0, 1), padding_option="zero")
+    q = tl.load(q_ptrs, mask=q_mask, other=0.0)
 
     cur_idx_ptr = idx_base + chunk_start_topk * stride_tk
     for _ in tl.range(chunk_start_topk, chunk_end_topk):
@@ -824,24 +815,14 @@ def _gqa_sparse_decode_kernel(
     # can hit 0 * NaN. All-empty padded rows may still produce NaNs in merge.
     scale = tl.where(lse_i > float("-inf"), tl.exp2(m_i - lse_i), tl.zeros_like(lse_i))
     acc_o = acc_o * scale[:, None]
-    o_ptrs = tl.make_block_ptr(
-        base=o_ptr + pid_c * stride_o_c + pid_b * stride_o_b + pid_h * stride_o_h,
-        shape=(gqa_group_size, head_dim),
-        strides=(stride_o_h, stride_o_d),
-        offsets=(0, 0),
-        block_shape=(BLOCK_SIZE_H, BLOCK_SIZE_D),
-        order=(1, 0),
+    o_ptrs, o_mask = block_2d(
+        o_ptr + pid_c * stride_o_c + pid_b * stride_o_b + pid_h * stride_o_h, gqa_group_size, head_dim, stride_o_h, stride_o_d, 0, 0, BLOCK_SIZE_H, BLOCK_SIZE_D
     )
-    tl.store(o_ptrs, acc_o.to(o_ptr.dtype.element_ty), boundary_check=(0, 1))
-    lse_ptrs = tl.make_block_ptr(
-        base=lse_ptr + pid_c * stride_l_c + pid_b * stride_l_b + pid_h * stride_l_h,
-        shape=(gqa_group_size,),
-        strides=(stride_l_h,),
-        offsets=(0,),
-        block_shape=(BLOCK_SIZE_H,),
-        order=(0,),
+    tl.store(o_ptrs, acc_o.to(o_ptr.dtype.element_ty), mask=o_mask)
+    lse_ptrs, lse_mask = block_1d(
+        lse_ptr + pid_c * stride_l_c + pid_b * stride_l_b + pid_h * stride_l_h, gqa_group_size, stride_l_h, 0, BLOCK_SIZE_H
     )
-    tl.store(lse_ptrs, lse_i.to(lse_ptr.dtype.element_ty), boundary_check=(0,))
+    tl.store(lse_ptrs, lse_i.to(lse_ptr.dtype.element_ty), mask=lse_mask)
 
 
 @triton.heuristics(
@@ -863,16 +844,11 @@ def _merge_topk_attn_out_kernel(
 
     off_c = tl.arange(0, NUM_TOPK_CHUNKS)
     off_d = tl.arange(0, BLOCK_SIZE_D)
-    o_ptrs = tl.make_block_ptr(
-        base=o_ptr + pid_b * stride_o_b + pid_h * stride_o_h,
-        shape=(NUM_TOPK_CHUNKS, head_dim),
-        strides=(stride_o_c, stride_o_d),
-        offsets=(0, 0),
-        block_shape=(NUM_TOPK_CHUNKS, BLOCK_SIZE_D),
-        order=(1, 0),
+    o_ptrs, o_mask = block_2d(
+        o_ptr + pid_b * stride_o_b + pid_h * stride_o_h, NUM_TOPK_CHUNKS, head_dim, stride_o_c, stride_o_d, 0, 0, NUM_TOPK_CHUNKS, BLOCK_SIZE_D
     )
     lse_ptrs = lse_ptr + pid_b * stride_l_b + pid_h * stride_l_h + off_c * stride_l_c
-    o = tl.load(o_ptrs, boundary_check=(0, 1), padding_option="zero")
+    o = tl.load(o_ptrs, mask=o_mask, other=0.0)
     lse = tl.load(lse_ptrs)  # empty chunks contribute -inf -> weight 0
     lse_max = tl.max(lse, axis=0)
     weights = tl.exp2(lse - lse_max)

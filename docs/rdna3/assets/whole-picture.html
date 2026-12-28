@@ -22,7 +22,7 @@ flowchart LR
     direction LR
     clone["Git clone<br/>rdna3/serve.sh<br/>rdna3/profiles/*.env"]
     ckpt[("Checkpoint directory<br/>the model's weights<br/>and n-gram tables")]
-    ctr["Container of the image<br/>freetoken-rdna3:latest<br/>―――<br/>ft serve: the API, port 1919<br/>one process per card<br/>ROCm 10.1, PyTorch 2.14<br/>Triton"]
+    ctr["Container of the image<br/>freetoken-rdna3:latest<br/>―――<br/>ft serve: the API, port 1919<br/>one process per card<br/>ROCm 10.2, PyTorch 2.15<br/>Triton"]
     ram["System RAM, locked<br/>―――<br/>every expert of the model<br/>conversations pushed<br/>off the cards"]
     vram["VRAM of the cards<br/>―――<br/>dense weights<br/>the conversations' K/V<br/>the experts used most"]
     kc[("Kernel cache<br/>a Docker volume,<br/>one per image")]

@@ -8,6 +8,7 @@ import torch
 import triton
 import triton.language as tl
 
+from freetoken.kernel.triton.block_ptr import block_1d, block_2d
 from freetoken.kernel.fla.index import prepare_chunk_indices
 from freetoken.kernel.fla.op import exp, safe_exp
 from freetoken.kernel.fla.utils import check_shared_mem, is_nvidia_hopper
@@ -77,21 +78,15 @@ def chunk_fwd_kernel_o(
     b_A = tl.zeros([BT, BT], dtype=tl.float32)
 
     for i_k in range(tl.cdiv(K, BK)):
-        p_q = tl.make_block_ptr(
-            q, (T, K), (Hg * K, 1), (i_t * BT, i_k * BK), (BT, BK), (1, 0)
-        )
-        p_k = tl.make_block_ptr(
-            k, (K, T), (1, Hg * K), (i_k * BK, i_t * BT), (BK, BT), (0, 1)
-        )
-        p_h = tl.make_block_ptr(
-            h, (V, K), (K, 1), (i_v * BV, i_k * BK), (BV, BK), (1, 0)
-        )
+        p_q, m_q = block_2d(q, T, K, Hg * K, 1, i_t * BT, i_k * BK, BT, BK)
+        p_k, m_k = block_2d(k, K, T, 1, Hg * K, i_k * BK, i_t * BT, BK, BT)
+        p_h, m_h = block_2d(h, V, K, K, 1, i_v * BV, i_k * BK, BV, BK)
         # [BT, BK]
-        b_q = tl.load(p_q, boundary_check=(0, 1))
+        b_q = tl.load(p_q, mask=m_q, other=0.0)
         # [BK, BT]
-        b_k = tl.load(p_k, boundary_check=(0, 1))
+        b_k = tl.load(p_k, mask=m_k, other=0.0)
         # [BV, BK]
-        b_h = tl.load(p_h, boundary_check=(0, 1))
+        b_h = tl.load(p_h, mask=m_h, other=0.0)
 
         # [BT, BK] @ [BK, BV] -> [BT, BV]
         b_o += tl.dot(b_q, tl.trans(b_h))
@@ -100,8 +95,8 @@ def chunk_fwd_kernel_o(
 
     if USE_G:
         g += bos * H + i_h
-        p_g = tl.make_block_ptr(g, (T,), (H,), (i_t * BT,), (BT,), (0,))
-        b_g = tl.load(p_g, boundary_check=(0,))
+        p_g, m_g = block_1d(g, T, H, i_t * BT, BT)
+        b_g = tl.load(p_g, mask=m_g, other=0.0)
         b_o = b_o * exp(b_g)[:, None]
         b_A = b_A * safe_exp(b_g[:, None] - b_g[None, :])
 
@@ -109,18 +104,14 @@ def chunk_fwd_kernel_o(
     m_A = o_i[:, None] >= o_i[None, :]
     b_A = tl.where(m_A, b_A, 0)
 
-    p_v = tl.make_block_ptr(
-        v, (T, V), (H * V, 1), (i_t * BT, i_v * BV), (BT, BV), (1, 0)
-    )
-    p_o = tl.make_block_ptr(
-        o, (T, V), (H * V, 1), (i_t * BT, i_v * BV), (BT, BV), (1, 0)
-    )
-    b_v = tl.load(p_v, boundary_check=(0, 1))
+    p_v, m_v = block_2d(v, T, V, H * V, 1, i_t * BT, i_v * BV, BT, BV)
+    p_o, m_o = block_2d(o, T, V, H * V, 1, i_t * BT, i_v * BV, BT, BV)
+    b_v = tl.load(p_v, mask=m_v, other=0.0)
 
     # to fix mma -> mma layout conversion
     # already solved by triton v3.2 or higher
     b_o = b_o * scale + tl.dot(b_A.to(b_v.dtype), b_v) * scale
-    tl.store(p_o, b_o.to(p_o.dtype.element_ty), boundary_check=(0, 1))
+    tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_o)
 
 
 def chunk_fwd_o(

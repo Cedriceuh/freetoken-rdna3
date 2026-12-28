@@ -51,7 +51,7 @@ Dockerfile.rdna3       the ROCm image
 
 ## Development
 
-Everything runs in the image (ROCm 10.1, PyTorch 2.14, Triton 3.8). The command below tests the tree the image was built
+Everything runs in the image (ROCm 10.2, PyTorch 2.15, Triton 3.9). The command below tests the tree the image was built
 from; to test your working tree without rebuilding, mount it as [testing.md](docs/rdna3/testing.md#cpu-test-suite)
 shows:
 

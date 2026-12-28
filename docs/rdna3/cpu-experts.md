@@ -99,7 +99,7 @@ How the fractions were chosen (decode tok/s; measured on older builds than the f
 ## How it works on this hardware
 
 - **The GPU <-> CPU handshake.** Upstream's executor signals the CPU pool with stream memory operations. HIP's own
-  `hipStreamWriteValue64` / `hipStreamWaitValue64` work, in captured graphs too, on ROCm 10.1 (the PLE disk reads rely
+  `hipStreamWriteValue64` / `hipStreamWaitValue64` work, in captured graphs too, on ROCm 10.2 (the PLE disk reads rely
   on them too), and upstream's executor has a HIP backend for them. Upstream also turns on its kernel IO on ROCm (a
   publish kernel copies the inputs and rings, qualified at start against a CPU reference); this tree keeps the copies
   around the doorbell there, the path measured here (`FREETOKEN_CPU_MOE_KERNEL_IO_ROCM=1` tries upstream's). The hybrid

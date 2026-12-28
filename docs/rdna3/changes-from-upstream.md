@@ -120,7 +120,8 @@ Line counts in this section and the next are relative to `d72e5cb` (0.1.0 plus i
 
 | File | Lines | Change |
 |---|---:|---|
-| `Dockerfile.rdna3` | 13/5 | ROCm 10.1 / PyTorch 2.14 base with its own Triton 3.8; pyproject's torchvision floor lowered to ROCm's pre-release (0.29.0a0) at install |
+| `Dockerfile.rdna3` | 13/5 | ROCm 10.2 / PyTorch 2.15 base with its own Triton 3.9; at install, pyproject's torch and Triton ceilings raised to them and its torchvision floor lowered to ROCm's pre-release (0.29.0a0) |
+| `python/freetoken/kernel/triton/block_ptr.py`, `kernel/fla/` (nine files), `kernel/triton/minimax_m3_sparse.py`, `tests/kernels/test_no_block_pointers.py` | new, 323/804, new | Triton 3.9 has no `tl.make_block_ptr`: the GatedDeltaNet, KDA and MiniMax-M3 kernels address each tile themselves, with a mask in place of `boundary_check` (the same bits on Triton 3.8 and 3.9) |
 | `python/freetoken/kernel/triton/moe_align.py`, `tests/kernels/test_moe_align.py`, `moe/fused.py` | 13/9, new, 10/12 against `9b68e00` | ROCm keeps this align over upstream's staged one (`0bca88f`, upstream's fix for the same bug); no comparison on `tl.histogram` counts: Triton 3.8's AMD range analysis gives them an empty range and folds such comparisons to false, which left the expert ids unwritten (up to 1024 routes) or every count at zero (more), and the expert GEMMs then read wild addresses |
 | `python/freetoken/kernel/row_store.py`, `models/qwen4_exp/ple_disk.py` | 39/2 against `ba31db2`, 18/1 | the PLE wait-sync on HIP: after upstream's probe (`32056cf`, which brought HIP's memops), a captured wait must hold three replays with the PLE copy behind it (`FREETOKEN_PLE_SYNC`); on one GPU without the MTP head (overlapped decode steps) `auto` takes launch-gating, 44 % faster there |
 | `tests/models/qwen4_exp/test_ple_disk.py` | 27/0 | `FREETOKEN_PLE_SYNC=auto` takes launch-gating on one GPU when the decode steps overlap (no MTP head) |

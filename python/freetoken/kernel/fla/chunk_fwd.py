@@ -5,6 +5,7 @@ import torch
 import triton
 import triton.language as tl
 
+from freetoken.kernel.triton.block_ptr import block_1d, block_2d
 from freetoken.kernel.fla.index import prepare_chunk_indices
 from freetoken.kernel.fla.op import safe_exp
 from freetoken.kernel.fla.utils import (
@@ -99,26 +100,26 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
     m_tc3 = (i_tc3 + o_i) < T
 
     # load beta for each sub-chunk
-    p_b0 = tl.make_block_ptr(beta + bos * H + i_h, (T,), (H,), (i_tc0,), (BC,), (0,))
-    p_b1 = tl.make_block_ptr(beta + bos * H + i_h, (T,), (H,), (i_tc1,), (BC,), (0,))
-    p_b2 = tl.make_block_ptr(beta + bos * H + i_h, (T,), (H,), (i_tc2,), (BC,), (0,))
-    p_b3 = tl.make_block_ptr(beta + bos * H + i_h, (T,), (H,), (i_tc3,), (BC,), (0,))
-    b_b0 = tl.load(p_b0, boundary_check=(0,)).to(tl.float32)
-    b_b1 = tl.load(p_b1, boundary_check=(0,)).to(tl.float32)
-    b_b2 = tl.load(p_b2, boundary_check=(0,)).to(tl.float32)
-    b_b3 = tl.load(p_b3, boundary_check=(0,)).to(tl.float32)
+    p_b0, m_b0 = block_1d(beta + bos * H + i_h, T, H, i_tc0, BC)
+    p_b1, m_b1 = block_1d(beta + bos * H + i_h, T, H, i_tc1, BC)
+    p_b2, m_b2 = block_1d(beta + bos * H + i_h, T, H, i_tc2, BC)
+    p_b3, m_b3 = block_1d(beta + bos * H + i_h, T, H, i_tc3, BC)
+    b_b0 = tl.load(p_b0, mask=m_b0, other=0.0).to(tl.float32)
+    b_b1 = tl.load(p_b1, mask=m_b1, other=0.0).to(tl.float32)
+    b_b2 = tl.load(p_b2, mask=m_b2, other=0.0).to(tl.float32)
+    b_b3 = tl.load(p_b3, mask=m_b3, other=0.0).to(tl.float32)
 
     # load gate if used
     if USE_G:
-        p_g0 = tl.make_block_ptr(g + bos * H + i_h, (T,), (H,), (i_tc0,), (BC,), (0,))
-        p_g1 = tl.make_block_ptr(g + bos * H + i_h, (T,), (H,), (i_tc1,), (BC,), (0,))
-        p_g2 = tl.make_block_ptr(g + bos * H + i_h, (T,), (H,), (i_tc2,), (BC,), (0,))
-        p_g3 = tl.make_block_ptr(g + bos * H + i_h, (T,), (H,), (i_tc3,), (BC,), (0,))
+        p_g0, m_g0 = block_1d(g + bos * H + i_h, T, H, i_tc0, BC)
+        p_g1, m_g1 = block_1d(g + bos * H + i_h, T, H, i_tc1, BC)
+        p_g2, m_g2 = block_1d(g + bos * H + i_h, T, H, i_tc2, BC)
+        p_g3, m_g3 = block_1d(g + bos * H + i_h, T, H, i_tc3, BC)
 
-        b_g0 = tl.load(p_g0, boundary_check=(0,)).to(tl.float32)
-        b_g1 = tl.load(p_g1, boundary_check=(0,)).to(tl.float32)
-        b_g2 = tl.load(p_g2, boundary_check=(0,)).to(tl.float32)
-        b_g3 = tl.load(p_g3, boundary_check=(0,)).to(tl.float32)
+        b_g0 = tl.load(p_g0, mask=m_g0, other=0.0).to(tl.float32)
+        b_g1 = tl.load(p_g1, mask=m_g1, other=0.0).to(tl.float32)
+        b_g2 = tl.load(p_g2, mask=m_g2, other=0.0).to(tl.float32)
+        b_g3 = tl.load(p_g3, mask=m_g3, other=0.0).to(tl.float32)
 
     ############################################################################
     # Step 1: compute all 10 lower-triangular [BC, BC] blocks of K @ K^T
@@ -139,28 +140,22 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
     b_A32 = tl.zeros([BC, BC], dtype=tl.float32)
 
     for i_k in range(tl.cdiv(K, BK)):
-        p_k0 = tl.make_block_ptr(
-            k, (T, K), (Hg * K, 1), (i_tc0, i_k * BK), (BC, BK), (1, 0)
-        )
-        b_k0 = tl.load(p_k0, boundary_check=(0, 1))
+        p_k0, m_k0 = block_2d(k, T, K, Hg * K, 1, i_tc0, i_k * BK, BC, BK)
+        b_k0 = tl.load(p_k0, mask=m_k0, other=0.0)
         # diagonal block 0
         b_A00 += tl.dot(b_k0, tl.trans(b_k0))
 
         if i_tc1 < T:
-            p_k1 = tl.make_block_ptr(
-                k, (T, K), (Hg * K, 1), (i_tc1, i_k * BK), (BC, BK), (1, 0)
-            )
-            b_k1 = tl.load(p_k1, boundary_check=(0, 1))
+            p_k1, m_k1 = block_2d(k, T, K, Hg * K, 1, i_tc1, i_k * BK, BC, BK)
+            b_k1 = tl.load(p_k1, mask=m_k1, other=0.0)
             # diagonal block 1
             b_A11 += tl.dot(b_k1, tl.trans(b_k1))
             # off-diagonal (1,0)
             b_A10 += tl.dot(b_k1, tl.trans(b_k0))
 
             if i_tc2 < T:
-                p_k2 = tl.make_block_ptr(
-                    k, (T, K), (Hg * K, 1), (i_tc2, i_k * BK), (BC, BK), (1, 0)
-                )
-                b_k2 = tl.load(p_k2, boundary_check=(0, 1))
+                p_k2, m_k2 = block_2d(k, T, K, Hg * K, 1, i_tc2, i_k * BK, BC, BK)
+                b_k2 = tl.load(p_k2, mask=m_k2, other=0.0)
                 # diagonal block 2
                 b_A22 += tl.dot(b_k2, tl.trans(b_k2))
                 # off-diagonal (2,0), (2,1)
@@ -168,10 +163,8 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
                 b_A21 += tl.dot(b_k2, tl.trans(b_k1))
 
                 if i_tc3 < T:
-                    p_k3 = tl.make_block_ptr(
-                        k, (T, K), (Hg * K, 1), (i_tc3, i_k * BK), (BC, BK), (1, 0)
-                    )
-                    b_k3 = tl.load(p_k3, boundary_check=(0, 1))
+                    p_k3, m_k3 = block_2d(k, T, K, Hg * K, 1, i_tc3, i_k * BK, BC, BK)
+                    b_k3 = tl.load(p_k3, mask=m_k3, other=0.0)
                     # diagonal block 3
                     b_A33 += tl.dot(b_k3, tl.trans(b_k3))
                     # off-diagonal (3,0), (3,1), (3,2)
@@ -307,33 +300,27 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
     # Step 5: store full (I + A)^{-1} to output A
     ############################################################################
 
-    p_A00 = tl.make_block_ptr(A, (T, BT), (H * BT, 1), (i_tc0, 0), (BC, BC), (1, 0))
-    p_A10 = tl.make_block_ptr(A, (T, BT), (H * BT, 1), (i_tc1, 0), (BC, BC), (1, 0))
-    p_A11 = tl.make_block_ptr(A, (T, BT), (H * BT, 1), (i_tc1, BC), (BC, BC), (1, 0))
-    p_A20 = tl.make_block_ptr(A, (T, BT), (H * BT, 1), (i_tc2, 0), (BC, BC), (1, 0))
-    p_A21 = tl.make_block_ptr(A, (T, BT), (H * BT, 1), (i_tc2, BC), (BC, BC), (1, 0))
-    p_A22 = tl.make_block_ptr(
-        A, (T, BT), (H * BT, 1), (i_tc2, 2 * BC), (BC, BC), (1, 0)
-    )
-    p_A30 = tl.make_block_ptr(A, (T, BT), (H * BT, 1), (i_tc3, 0), (BC, BC), (1, 0))
-    p_A31 = tl.make_block_ptr(A, (T, BT), (H * BT, 1), (i_tc3, BC), (BC, BC), (1, 0))
-    p_A32 = tl.make_block_ptr(
-        A, (T, BT), (H * BT, 1), (i_tc3, 2 * BC), (BC, BC), (1, 0)
-    )
-    p_A33 = tl.make_block_ptr(
-        A, (T, BT), (H * BT, 1), (i_tc3, 3 * BC), (BC, BC), (1, 0)
-    )
+    p_A00, m_A00 = block_2d(A, T, BT, H * BT, 1, i_tc0, 0, BC, BC)
+    p_A10, m_A10 = block_2d(A, T, BT, H * BT, 1, i_tc1, 0, BC, BC)
+    p_A11, m_A11 = block_2d(A, T, BT, H * BT, 1, i_tc1, BC, BC, BC)
+    p_A20, m_A20 = block_2d(A, T, BT, H * BT, 1, i_tc2, 0, BC, BC)
+    p_A21, m_A21 = block_2d(A, T, BT, H * BT, 1, i_tc2, BC, BC, BC)
+    p_A22, m_A22 = block_2d(A, T, BT, H * BT, 1, i_tc2, 2 * BC, BC, BC)
+    p_A30, m_A30 = block_2d(A, T, BT, H * BT, 1, i_tc3, 0, BC, BC)
+    p_A31, m_A31 = block_2d(A, T, BT, H * BT, 1, i_tc3, BC, BC, BC)
+    p_A32, m_A32 = block_2d(A, T, BT, H * BT, 1, i_tc3, 2 * BC, BC, BC)
+    p_A33, m_A33 = block_2d(A, T, BT, H * BT, 1, i_tc3, 3 * BC, BC, BC)
 
-    tl.store(p_A00, b_Ai00.to(A.dtype.element_ty), boundary_check=(0, 1))
-    tl.store(p_A10, b_Ai10.to(A.dtype.element_ty), boundary_check=(0, 1))
-    tl.store(p_A11, b_Ai11.to(A.dtype.element_ty), boundary_check=(0, 1))
-    tl.store(p_A20, b_Ai20.to(A.dtype.element_ty), boundary_check=(0, 1))
-    tl.store(p_A21, b_Ai21.to(A.dtype.element_ty), boundary_check=(0, 1))
-    tl.store(p_A22, b_Ai22.to(A.dtype.element_ty), boundary_check=(0, 1))
-    tl.store(p_A30, b_Ai30.to(A.dtype.element_ty), boundary_check=(0, 1))
-    tl.store(p_A31, b_Ai31.to(A.dtype.element_ty), boundary_check=(0, 1))
-    tl.store(p_A32, b_Ai32.to(A.dtype.element_ty), boundary_check=(0, 1))
-    tl.store(p_A33, b_Ai33.to(A.dtype.element_ty), boundary_check=(0, 1))
+    tl.store(p_A00, b_Ai00.to(A.dtype.element_ty), mask=m_A00)
+    tl.store(p_A10, b_Ai10.to(A.dtype.element_ty), mask=m_A10)
+    tl.store(p_A11, b_Ai11.to(A.dtype.element_ty), mask=m_A11)
+    tl.store(p_A20, b_Ai20.to(A.dtype.element_ty), mask=m_A20)
+    tl.store(p_A21, b_Ai21.to(A.dtype.element_ty), mask=m_A21)
+    tl.store(p_A22, b_Ai22.to(A.dtype.element_ty), mask=m_A22)
+    tl.store(p_A30, b_Ai30.to(A.dtype.element_ty), mask=m_A30)
+    tl.store(p_A31, b_Ai31.to(A.dtype.element_ty), mask=m_A31)
+    tl.store(p_A32, b_Ai32.to(A.dtype.element_ty), mask=m_A32)
+    tl.store(p_A33, b_Ai33.to(A.dtype.element_ty), mask=m_A33)
 
 
 def chunk_gated_delta_rule_fwd_intra(

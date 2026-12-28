@@ -198,8 +198,8 @@ What each change measured, and how it was found: [docs/rdna3/journey.md](docs/rd
   taken again with it, lower for the Qwen models ([benchmarks.md](docs/rdna3/benchmarks.md#how-the-numbers-are-taken)).
 
 - The two-card profiles keep the model's whole 262,144-token context.
-- The image: ROCm 10.1, PyTorch 2.14 and its Triton 3.8 (with a fix of Triton 3.8's `tl.histogram` range in
-  `moe_align`); EXL3 dense weights rebuilt in fp64 at load, the same weights on ROCm 10.0 and 10.1.
+- The image: ROCm 10.2, PyTorch 2.15 and its Triton 3.9 (kernels rewritten without block pointers, which 3.9 removed; a
+  fix of Triton 3.8's `tl.histogram` range in `moe_align`): the speeds of ROCm 10.1, and greedy answers that differ from its; EXL3 dense weights rebuilt in fp64 at load, the same weights on ROCm 10.0 and 10.1.
 - Upstream FreeToken merged up to `ee9789f`, `9b68e00` and `cc56b6b`, the authors' commits kept: its NVFP4 decode
   kernel (5 of 15 greedy answers changed, all still right), fp32 NVFP4 global scales and its rewritten Triton NVFP4
   prefill GEMM, with this tree's tiles swept again (NVFP4 answers differ from the build before, EXL3 ones do not; NVFP4

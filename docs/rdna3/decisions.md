@@ -151,6 +151,6 @@ in two runs.
 
 | Choice | Why | Cost |
 |---|---|---|
-| Build the image locally (`Dockerfile.rdna3`) | the base is ~25 GB of ROCm 10.1 + PyTorch, pinned by digest; the build itself takes minutes; the image records the commit it came from | a first build downloads the base |
+| Build the image locally (`Dockerfile.rdna3`) | the base is ~25 GB of ROCm 10.2 + PyTorch, pinned by digest; the build itself takes minutes; the image records the commit it came from | a first build downloads the base |
 | One settings file per model family and number of cards, chosen by `serve.sh` | settings that belong together (chunk size, memory ratio, split, concurrency) travel together, and a start needs only the model, `--agents` and `--ctx`; what differs by card or by the place of the K/V is a section of the same file | cards nobody measured start with estimated settings (`TESTED=0`) |
 | Settings as environment variables, each switchable | the upstream behavior stays one variable away, for comparisons and bug reports; what is on by default is bit-exact, agent-validated, or checked otherwise (the ROCm sampler's sorted path, exact by kernel tests, and the token broadcast, checked in `check`-mode server runs) ([options.md](options.md)) | long command lines, hence the profiles |

@@ -8,7 +8,7 @@ the server. Here a launch computes a cheaper key that determines everything the 
 options) and, on a hit, calls the same compiled kernel's launcher with the same arguments as ``run`` would: the same
 binary, so the same bits. A miss takes Triton's own path, which also compiles, and its kernel is remembered under the
 key; an argument type the key does not cover, a pre-run hook or a launch hook always take Triton's path. The launcher
-call mirrors Triton 3.8.0's ``HIPLauncher``; another Triton version keeps Triton's path everywhere.
+call mirrors the ``HIPLauncher`` of Triton 3.8.0 and 3.9.0 (the same); another version keeps Triton's path everywhere.
 
 ``FREETOKEN_TRITON_FAST_LAUNCH=check`` also runs Triton's binder on every hit and raises if it picks another kernel.
 """
@@ -21,7 +21,7 @@ import os
 import torch
 
 _MODE = os.environ.get("FREETOKEN_TRITON_FAST_LAUNCH", "1")
-_TRITON = "3.8.0"  # the version whose launcher calls the fast path repeats
+_TRITON = ("3.8.0", "3.9.0")  # the versions whose launcher calls the fast path repeats
 _installed = False
 
 
@@ -100,7 +100,7 @@ def install() -> bool:
 
     # Triton 3.8's hooks are chains, empty unless a profiler adds one (then each launch takes Triton's path)
     enter, leave = knobs.runtime.launch_enter_hook, knobs.runtime.launch_exit_hook
-    if triton.__version__ != _TRITON or not hasattr(enter, "calls") or not hasattr(leave, "calls"):
+    if triton.__version__ not in _TRITON or not hasattr(enter, "calls") or not hasattr(leave, "calls"):
         return False
     orig_run, orig_constexpr_call = JITFunction.run, ConstexprFunction.__call__
     check = _MODE == "check"
@@ -167,6 +167,8 @@ def install() -> bool:
             kw = dict(kwargs)
             kw["debug"] = kw.get("debug", self.debug) or knobs.runtime.debug
             kw["instrumentation_mode"] = knobs.compilation.instrumentation_mode
+            if hasattr(knobs.compilation, "fpsan_homomorphic_casts"):  # Triton 3.9
+                kw["fpsan_homomorphic_casts"] = knobs.compilation.fpsan_homomorphic_casts
             kernel_cache, kernel_key_cache, _, _, binder = self.device_caches[device]
             _, spec, opts = binder(*args, **kw)
             if kernel_cache.get(compute_cache_key(kernel_key_cache, spec, opts)) is not kernel:

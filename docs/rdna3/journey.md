@@ -3885,7 +3885,35 @@ and of 120 on Qwen3.8-Flash-Next EXL3, before and after.
 One pair of runs had an agent answer as if it had not seen its question. The same 200 prompts sent alone and eight at once
 failed on the same four: the model refusing the role, not the engine.
 
-## 69. Still open
+## 69. ROCm 10.2, PyTorch 2.15, Triton 3.9 (2026-12-28)
+
+AMD publishes an image with the three together, so nothing is mixed by hand this time (section 50 had put PyTorch 2.15's
+ROCm 10.0 wheel over ROCm 10.1). PyTorch 2.16 is out too, without an AMD image: not tried.
+
+- **What broke:** Triton 3.9 has no `tl.make_block_ptr` any more, and the GatedDeltaNet prefill, Kimi Delta Attention and
+  MiniMax-M3 kernels were written with it: Qwen3.8-Flash-Next and Qwen4-35B-A3B could not have read a prompt. Those
+  kernels address each tile themselves now (`kernel/triton/block_ptr.py`), with a mask where they had `boundary_check`.
+  The GatedDeltaNet prefill gives the same bits as before on Triton 3.8, and the same on 3.9, in the same time (2.8-2.9 ms
+  against 3.1 for 14,000 tokens in two requests). Only tests that need a GPU saw it; a CPU test now looks for block
+  pointers.
+- **What would have hidden:** the short launch path (`FREETOKEN_TRITON_FAST_LAUNCH`) turns itself off on a Triton it does
+  not know. 3.9.0's launcher makes the same call as 3.8.0's, and is accepted.
+- **Speed: no gain.** Both images in turn, `depth_sweep.py`: Qwen4-35B-A3B NVFP4, four requests of 262k, two starts each,
+  7k to 122k tokens: 271 tok/s on average against 275, prompts at 7,980 tok/s against 8,190, an agent turn 0.24 s against
+  0.23. Mistral 5 Nano, four of 262k, one start each, up to 58k tokens: 137 tok/s against 139, 7,110 against 7,200, 0.65 s
+  both. The same locked RAM (46.9 GiB against 46.7, 63.9 against 64.0) and the same VRAM after the start
+  within 0.1 GiB (0.2 GiB more a card at the end of the Qwen4 runs); a start with its kernels compiled in 73 s against 69.
+- **Answers:** each image repeats its own (11 greedy answers of 11 between two starts, Qwen4), but only 1 of 11 is the same
+  between the two, 7 of 11 on Mistral 5 Nano: the rounding changed, where was not looked for. The answers read stay right,
+  and codes hidden in prompts of 38k to 134k tokens, six conversations at once, are all found (28 of 28 in each of the two
+  starts of each image). The agentic benchmark was not run on it.
+- **Tests:** without a GPU 2,930 passed. On the cards (the kernel, cache, layer, expert, scheduler and model tests, shared
+  between the two), what fails also fails on the image before, the one ggml batch size gfx1100 has no kernel for aside
+  (known since section 66, not run again there).
+- **Not looked at:** HIP ignores stream priorities since 10.1 unless `DEBUG_HIP_IGNORE_STREAM_PRIORITY=0`
+  (read in its source), so the priorities this tree gives to its side streams probably do nothing.
+
+## 70. Still open
 
 - A server that froze once in the middle of an answer (2026-12-28): Qwen3.8-Flash-Next NVFP4 on the RX 7900 XTX alone, `--no-mtp`,
   at 17k tokens. Its log stops, with no error; at that second the kernel's log has `sq_intr: error` of type 1 with `priv 1`, as for
@@ -4063,13 +4091,11 @@ failed on the same four: the model refusing the role, not the engine.
   ~1 s (most of it likely waiting for the slower XT, which was not traced), the EXL3 expert GEMMs ~1.35 s, the sparse
   attention ~0.66 s (each tile's K/V gathers waited for two dependent loads before them: section 43 looks the next
   tile's rows up ahead, 30-41 % faster) and the indexer 0.15-0.55 s, growing with the context.
-- PyTorch 2.15 (section 50): only as the ROCm 10.0 wheel over the image's ROCm 10.1 libraries, where it gave the same
-  answers, speed and test results as 2.14; not adopted while no build for ROCm 10.1 exists. With it the cache plan would
-  need a `--memory-ratio` 0.007 higher for the same slots (the RCCL communicator then exists before the plan's
-  baseline).
-- `tests/moe/test_cpu_moe.py` run alone failed one of its graph tests each time on section 50's image
-  (`hipErrorStreamCaptureInvalidated` at the capture of the CPU executor's probe, 13 runs of 13 on both cards). On the
-  current image it passes alone (3 runs on the XT, 1 on the XTX); what changed between the two was not looked for.
+- `tests/moe/test_cpu_moe.py` run alone sometimes fails one of its graph tests (`hipErrorStreamCaptureInvalidated` at the
+  capture of the CPU executor's probe): 13 runs of 13 on section 50's image, 2 of 15 on the ROCm 10.1 image after it, 7 of 22 on
+  the ROCm 10.2 one. Something cancels the capture before its first copy; capturing in `thread_local` mode, which other
+  threads cannot cancel, changes nothing (4 of 10). Seen only on an executor built after others in one process, where a
+  server builds one.
 - More than two GPUs, other RDNA3 cards, RDNA4 and NVIDIA are untested.
 - Image input (`serve.sh --vision`) is measured on `xtx-xt`, `xtx` and `xt` only. The derived profiles (`xtx-xtx`,
   `xt-xt`, `gre`) are untested with it, as they are without it.
