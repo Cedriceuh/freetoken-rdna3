@@ -1,4 +1,4 @@
-"""Qwen3.8-Flash-Next vision tower alone on one GPU: encode time, peak VRAM and the attention kernels per image size.
+"""Vision tower of Qwen3.8-Flash-Next or Mistral 5 Nano alone on one GPU: encode time, peak VRAM, attention kernels per size.
 
 Runs inside the image with the tree at /src, the checkpoint at /models/m and one GPU (HIP_VISIBLE_DEVICES):
 
@@ -17,9 +17,6 @@ import torch.nn.functional as F
 sys.path.insert(0, "/src/python")
 from freetoken.distributed import set_tp_info
 from freetoken.layers.quantization import finalize_quant
-from freetoken.models.qwen3_vl.config import parse_vision_config
-from freetoken.models.qwen3_vl.vision import Qwen3VLVisionModel
-from freetoken.models.qwen4_exp.weight import iter_vision_weights
 from freetoken.utils import cached_load_hf_config, torch_dtype
 
 M = "/models/m"
@@ -37,9 +34,38 @@ def pixels(h: int, w: int, patch_dim: int, seed: int) -> torch.Tensor:
     return torch.randn(h * w, patch_dim, generator=g).to(torch.bfloat16)
 
 
-def attention_kernels(dev: torch.device) -> str:
+def build(dev: torch.device):
+    """The checkpoint's tower with its weights, its config, and the call for one image of (pixels, h, w)."""
+    hf = cached_load_hf_config(M)
+    if hf.architectures[0] == "MistralLarge5ForCausalLM":
+        from freetoken.models.mistral5_nano import iter_weights, parse_config
+        from freetoken.models.mistral5_nano.vision import Mistral5Vision
+
+        cfg = parse_config(hf)
+        vc, patch_dim = cfg.vision_config, cfg.vision_config.num_channels * cfg.vision_config.patch_size**2
+        with torch.device("meta"), torch_dtype(torch.bfloat16):
+            tower = Mistral5Vision(vc, cfg.hidden_size, cfg.rms_norm_eps)
+        weights = iter_weights(M, dev, include_moe_experts=False, include_vision=True)
+        encode = tower.forward
+    else:
+        from freetoken.models.qwen3_vl.config import parse_vision_config
+        from freetoken.models.qwen3_vl.vision import Qwen3VLVisionModel
+        from freetoken.models.qwen4_exp.weight import iter_vision_weights
+
+        vc = parse_vision_config(hf)
+        patch_dim = vc.in_channels * vc.temporal_patch_size * vc.patch_size**2
+        with torch.device("meta"), torch_dtype(torch.bfloat16):
+            tower = Qwen3VLVisionModel(vc)
+        weights = iter_vision_weights(M, dev)
+        encode = lambda px, h, w: tower.forward(px, [[1, h, w]])
+    tower.load_state_dict({n.removeprefix("visual."): t for n, t in weights if n.startswith("visual.")})
+    return tower, vc, patch_dim, encode
+
+
+def attention_kernels(dev: torch.device, vc) -> str:
     """Names of the GPU kernels one default SDPA call launches at the tower's head shape."""
-    q = torch.randn(1, 16, 1024, 72, device=dev, dtype=torch.bfloat16)
+    heads = getattr(vc, "num_attention_heads", None) or vc.num_heads
+    q = torch.randn(1, heads, 1024, vc.hidden_size // heads, device=dev, dtype=torch.bfloat16)
     F.scaled_dot_product_attention(q, q, q)
     torch.cuda.synchronize()
     with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
@@ -60,20 +86,16 @@ def main() -> None:
     set_tp_info(rank=0, size=1)
     dev = torch.device("cuda:0")
     torch.cuda.set_device(dev)
-    vc = parse_vision_config(cached_load_hf_config(M))
-    with torch.device("meta"), torch_dtype(torch.bfloat16):
-        tower = Qwen3VLVisionModel(vc)
     free0 = torch.cuda.mem_get_info()[0]
-    tower.load_state_dict({n.removeprefix("visual."): t for n, t in iter_vision_weights(M, dev)})
+    tower, vc, patch_dim, encode = build(dev)
     finalize_quant(tower)
     tower.place_weights(a.weights)
     torch.cuda.empty_cache()
     print(f"device {torch.cuda.get_device_name(dev)}, {torch.cuda.get_device_properties(dev).multi_processor_count} CUs; "
           f"torch {torch.__version__}, HIP {torch.version.hip}")
     print(f"tower weights ({a.weights}): {(free0 - torch.cuda.mem_get_info()[0]) / MiB:.0f} MiB of VRAM")
-    print(f"attention kernels: {attention_kernels(dev)}")
+    print(f"attention kernels: {attention_kernels(dev, vc)}")
 
-    patch_dim = vc.in_channels * vc.temporal_patch_size * vc.patch_size**2
     merge = vc.spatial_merge_size
     print("| tokens | patches | pixels (approx.) | encode ms (min of reps) | peak VRAM above weights MiB |")
     print("|---:|---:|---:|---:|---:|")
@@ -82,7 +104,7 @@ def main() -> None:
         h, w = grid(tokens, merge)
         px = pixels(h, w, patch_dim, seed=tokens)
         try:
-            tower.forward(px, [[1, h, w]])  # warm: first call of a shape compiles / picks kernels
+            encode(px, h, w)  # warm: first call of a shape compiles / picks kernels
             torch.cuda.synchronize()
             torch.cuda.empty_cache()
             base = torch.cuda.memory_allocated()
@@ -91,7 +113,7 @@ def main() -> None:
             for _ in range(a.reps):
                 torch.cuda.synchronize()
                 t0 = time.perf_counter()
-                emb = tower.forward(px, [[1, h, w]])
+                emb = encode(px, h, w)
                 torch.cuda.synchronize()
                 times.append((time.perf_counter() - t0) * 1e3)
             peak = (torch.cuda.max_memory_allocated() - base) / MiB

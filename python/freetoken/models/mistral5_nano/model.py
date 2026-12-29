@@ -6,9 +6,9 @@ pre-mixer streams through ``shortcut_wide_residual``; shared expert reads the po
 ``ffn_wide_residual`` input). The final readout mixes the 3 streams with ``model.norm``
 and an untied fp32 logits head (``unemb_logits_in_fp32``).
 
-Vision (P5) and the MTP draft head (P4) are not built here; the MTP expert bank slot is
-declared as an attached offload layer (no forward) so the engine's 29-bank expert cache
-and loader are aligned from the start.
+The vision encoder (vision.py) is built on rank 0 when the engine serves images; the MTP draft head (mtp.py) is not
+built here: its expert bank slot is declared as an attached offload layer (no forward) so the engine's 29-bank expert
+cache and loader are aligned from the start.
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 
 import torch
 from freetoken.core import get_global_ctx
+from freetoken.distributed import get_tp_info
 from freetoken.layers import BaseOP, OPList, ParallelLMHead, VocabParallelEmbedding
 from freetoken.moe import is_offload_moe_strategy
 from freetoken.models.blocks import BaseLLMModel, embed_input_ids
@@ -26,6 +27,7 @@ from freetoken.models.mistral5_nano.gdp import Mistral5GDP
 from freetoken.utils import nvtx_annotate, release_cached_vram
 
 if TYPE_CHECKING:
+    from freetoken.message import MMItem
     from freetoken.models.config import ModelConfig
 
 
@@ -375,7 +377,20 @@ class MistralLarge5ForCausalLM(BaseLLMModel):
             self._mtp_experts = ops.Mistral5RoutedExperts(
                 config, len(config.moe_layer_ids), prefix="mtp.layers.0.mlp.experts"
             )
+        # rank 0 alone encodes (the engine broadcasts its embeddings): the other ranks hold no tower
+        if config.is_multimodal and get_tp_info().rank == 0:
+            from .vision import Mistral5Vision
+
+            self.visual = Mistral5Vision(config.vision_config, config.hidden_size, float(config.rms_norm_eps))
         super().__init__()
+
+    def place_encoder_weights(self, mode: str) -> None:
+        if hasattr(self, "visual"):
+            self.visual.place_weights(mode)
+
+    def encode(self, item: MMItem) -> torch.Tensor:
+        _, rows, cols = item.grid_thw
+        return self.visual.forward(item.feature, rows, cols)
 
     def load_state_dict(self, state_dict, **kwargs):
         super().load_state_dict(state_dict, **kwargs)

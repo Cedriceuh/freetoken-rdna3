@@ -14,7 +14,7 @@ References: ``work/mistral5-nano/REFERENCE-VLLM.md`` sections 1-5, 7-8; the orig
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from typing import Any, Tuple
 
 MIXER_SYMBOLS = {"M": "linear_attention", "*": "full_attention"}
@@ -225,7 +225,7 @@ class Mistral5Args:
     use_ue8m0_for_qscales: bool
     weight_block_size_out: int
     weight_block_size_in: int
-    # ---- vision section kept raw for P5 (not served until then) ----
+    # ---- vision section, raw; None when the engine builds no tower ----
     vision_encoder: dict[str, Any] | None
 
     @property
@@ -250,6 +250,34 @@ class Mistral5Args:
             if spec.ffn == "dense" and spec.ffn_sublayer == sublayer:
                 return spec.block
         return None
+
+
+@dataclass(frozen=True)
+class Mistral5VisionConfig:
+    """The vision encoder (params.json ``vision_encoder``): a ViT over 14x14 patches, a 2x2 patch merger and the adapter."""
+
+    hidden_size: int
+    intermediate_size: int
+    num_hidden_layers: int
+    num_attention_heads: int
+    num_channels: int
+    patch_size: int
+    spatial_merge_size: int
+    rope_theta: float
+
+
+def parse_vision_config(section: dict[str, Any]) -> Mistral5VisionConfig:
+    """The ``vision_encoder`` section, refusing the variants the tower does not implement."""
+    wanted = {
+        "mm_projector_id": "patch_merge",
+        "add_pre_mm_projector_layer_norm": True,
+        "projector_gelu_tanh_approximate": True,
+        "adapter_bias": False,
+    }
+    for key, value in wanted.items():
+        if section.get(key) != value:
+            raise NotImplementedError(f"mistral_large5 vision_encoder {key}={section.get(key)!r}; only {value!r} is implemented")
+    return Mistral5VisionConfig(**{f.name: section[f.name] for f in fields(Mistral5VisionConfig)})
 
 
 def _get(cfg: Any, name: str, default: Any = None) -> Any:
@@ -433,9 +461,11 @@ def load_args(hf_config: Any) -> Mistral5Args:
 __all__ = [
     "Mistral5Args",
     "Mistral5LayerSpec",
+    "Mistral5VisionConfig",
     "layer_specs",
     "load_args",
     "parse_hybrid_layer_pattern",
+    "parse_vision_config",
     "blocks_of_sublayers",
     "tensor_prefixes",
 ]

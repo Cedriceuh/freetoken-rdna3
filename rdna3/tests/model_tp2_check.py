@@ -69,7 +69,7 @@ def worker(rank: int, port: int) -> None:
     say(f"rank {rank}/{2}: host_allreduce={host_ar} TP_SPLIT={os.environ.get('FREETOKEN_TP_SPLIT', '')!r}", flush=True)
 
     hf = cached_load_hf_config(MODEL)
-    mc0 = parse_config(hf)
+    mc0 = dataclasses.replace(parse_config(hf), vision_config=None)
     args = mc0.mistral5_args
     quant = make_quant_config(hf, model_path=MODEL)
     set_quant_config(quant)

@@ -601,11 +601,12 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
     # Mistral 5 Nano / NemoChonk (model_type mistral_large5, Mistral consolidated params.json):
     # 40 blocks = 32 GDP linear-attention + 8 SDSA sparse MQA; 28 interleaved MoE (512 MXFP4
     # experts top-10, latent 768) + 4 dense FFN; 3-stream wide residual; MTP depth 3.
-    # Scaffolded: config/parse and registration exist; reader/forward land in P0/P2.
     "MistralLarge5ForCausalLM": ModelSpec(
         "freetoken.models.mistral5_nano",
         "MistralLarge5ForCausalLM",
         quant_config="make_quant_config",
+        mm_processor="freetoken.mm.processors.mistral5_nano:Mistral5NanoMMProcessor",
+        encoders=(EncoderSpec("vision", "vision_encoder", ("image",)),),
         spec_drafts=(("mtp", "freetoken.models.mistral5_nano.mtp:Mistral5MTPDraft"),),
     ),
     "Inkling2LoopForConditionalGeneration": ModelSpec(

@@ -48,6 +48,14 @@ _VISION_PREFIXES = (
     "pre_mm_projector_norm.",
     "image_tokens_fake_quantizer.",
 )
+_VISION_NAMES = {
+    "vision_encoder.patch_conv.weight": "visual.patch_embed.weight",
+    "vision_encoder.ln_pre.weight": "visual.ln_pre.weight",
+    "pre_mm_projector_norm.weight": "visual.merger_norm.weight",
+    "patch_merger.merging_layer.weight": "visual.merger.weight",
+    "vision_language_adapter.w_in.weight": "visual.adapter_in.weight",
+    "vision_language_adapter.w_out.weight": "visual.adapter_out.weight",
+}
 
 _EXPERT_RE = re.compile(
     r"^(?P<prefix>layers\.(?P<layer>\d+)|mtp_layers\.(?P<mtp>\d+))\.experts\."
@@ -129,6 +137,18 @@ def map_weight_name(raw_name: str, args: Mistral5Args) -> str | None:
             f"in pattern {args.hybrid_layer_pattern!r}"
         )
     return f"model.layers.{block}.{_map_layer_rest(match['rest'])}"
+
+
+def map_vision_weight_name(raw_name: str) -> str | None:
+    """Consolidated vision tensor name -> model state-dict name (``visual.*``); None for any other tensor."""
+    if raw_name.startswith("vision_encoder.transformer.layers."):
+        return "visual.blocks." + raw_name[len("vision_encoder.transformer.layers.") :]
+    if raw_name in _VISION_NAMES:
+        return _VISION_NAMES[raw_name]
+    # the fake quantizer of the image tokens served the training only
+    if raw_name.startswith(_VISION_PREFIXES) and not raw_name.startswith("image_tokens_fake_quantizer."):
+        raise ValueError(f"unmapped Mistral 5 Nano vision tensor name: {raw_name!r}")
+    return None
 
 
 def map_mtp_weight_name(raw_name: str, args: Mistral5Args) -> str | None:
@@ -319,16 +339,14 @@ def iter_weights(
     sharded for the current TP rank (GDP/SDSA heads, dense/shared intermediate, vocab).
 
     Routed experts are served from the offload cache (``iter_expert_pieces``, sliced to the
-    rank's intermediate range by the expert kernel's ``pack``); vision (P5) and the MTP head
-    (P4) are not served by the dense target reader yet.
+    rank's intermediate range by the expert kernel's ``pack``) and the MTP head by
+    ``iter_mtp_weights``. ``include_vision`` adds the tower (``visual.*``), whole on the rank that asks.
     """
     if include_moe_experts:
         raise ValueError(
             "Mistral 5 Nano routed experts are served from the offload cache; "
             "run with --moe-strategy offload (include_moe_experts must be False)."
         )
-    if include_vision:
-        raise NotImplementedError("Mistral 5 Nano vision tower loading lands in P5")
     if not include_non_moe:
         return
     args = _args_for(model_path, None)
@@ -338,9 +356,27 @@ def iter_weights(
         for raw_name in reader.names():  # per-shard handles are opened lazily
             mapped = map_weight_name(raw_name, args)
             if mapped is None:
+                if include_vision and (visual := map_vision_weight_name(raw_name)) is not None:
+                    yield visual, _vision_tensor(visual, reader.get_tensor(raw_name))
                 continue
             tensor = reader.get_tensor(raw_name)
             yield mapped, _shard_for_rank(mapped, tensor, args, rank, world_size)
+    finally:
+        reader.close()
+
+
+def _vision_tensor(name: str, tensor: torch.Tensor) -> torch.Tensor:
+    # the patch convolution (stride = kernel) runs as a matrix product over flat patches
+    return tensor.flatten(1) if name == "visual.patch_embed.weight" else tensor
+
+
+def iter_vision_weights(model_path: str, device: torch.device) -> Iterator[tuple[str, torch.Tensor]]:
+    """The vision tower alone, named as iter_weights names it."""
+    reader = ShardReader(model_path, device)
+    try:
+        for raw_name in reader.names():
+            if (name := map_vision_weight_name(raw_name)) is not None:
+                yield name, _vision_tensor(name, reader.get_tensor(raw_name))
     finally:
         reader.close()
 
@@ -503,6 +539,6 @@ def iter_mtp_expert_pieces(model_path: str, config: Any | None = None):
 
 
 __all__ = [
-    "iter_weights", "iter_expert_pieces", "map_weight_name",
+    "iter_weights", "iter_expert_pieces", "iter_vision_weights", "map_weight_name", "map_vision_weight_name",
     "iter_mtp_weights", "iter_mtp_expert_pieces", "map_mtp_weight_name",
 ]

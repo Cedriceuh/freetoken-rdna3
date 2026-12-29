@@ -90,7 +90,7 @@ def main() -> int:
     torch.manual_seed(7)
 
     hf = cached_load_hf_config(MODEL)
-    mc0 = parse_config(hf)
+    mc0 = dataclasses.replace(parse_config(hf), vision_config=None)
     args = mc0.mistral5_args
     quant = make_quant_config(hf, model_path=MODEL)
     set_quant_config(quant)

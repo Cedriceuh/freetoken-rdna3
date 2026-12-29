@@ -32,8 +32,8 @@
 #   --memory SIZE      container RAM limit (default: the settings' MEMORY): a ceiling alone, a server that passes it is
 #                      killed
 #   --vision           accept image input: builds the vision tower on rank 0 (measured on two cards and on one:
-#                      docs/rdna3/benchmarks.md); images are scaled down to 1024 tokens (one per 32x32 pixels),
-#                      `-- --image-max-tokens N` changes it
+#                      docs/rdna3/benchmarks.md); images are scaled down to 1024 tokens of 32x32 pixels (Mistral 5 Nano:
+#                      3025 of 28x28, its own limit), `-- --image-max-tokens N` changes it
 #   --low-ram          for a machine with ~64 GB of RAM and an EXL3 3.05 bpw checkpoint, with the K/V in VRAM: no RAM tier
 #                      (a conversation pushed off the GPUs is read again when it comes back), the experts loaded one file
 #                      at a time, the container limited to the machine's RAM minus 6 GiB; ~52 GiB locked on two cards,
@@ -159,8 +159,9 @@ ram_tier_two() { case "$1" in nvfp4-35b) echo 7.3 ;; *) echo 9.5 ;; esac; }     
 ram_states() {  # the GatedDeltaNet states in RAM of checkpoint $1 on $2 cards at the default number of requests, GiB, and one more's
   case "$1:$2" in mistral5-nano:*) echo "0 0" ;; nvfp4-35b:2) echo "1.2 0.06" ;; nvfp4-35b:*) echo "0.8 0.06" ;; *:2) echo "2.2 0.11" ;; *) echo "0.8 0.11" ;; esac
 }
-ram_vision() { case "$1" in nvfp4-35b) echo 2.1 ;; nvfp4|exl3-*) echo 0.8 ;; *) echo 0 ;; esac; }  # --vision: 47.0 -> 49.1 GiB
-# locked with Qwen4-35B-A3B; for Qwen3.8-Flash-Next the tower's weights, 856 MiB pinned (docs/rdna3/options.md)
+ram_vision() { case "$1" in nvfp4-35b) echo 2.1 ;; nvfp4|exl3-*) echo 0.8 ;; mistral5-nano) echo 3.2 ;; *) echo 0 ;; esac; }
+# --vision: 47.0 -> 49.1 GiB locked with Qwen4-35B-A3B, 51.6 -> 54.8 with Mistral 5 Nano (48.9 -> 52.0 on one card); for the
+# others the tower's weights, pinned (docs/rdna3/options.md)
 ram_core() {
   local c
   c="$(ram_core_text "$1" "$2")"
@@ -175,7 +176,7 @@ ram_core_text() {
     2:nvfp4-35b) echo 23.8 ;; 1:nvfp4-35b) echo 19.8 ;;
     2:nvfp4) echo 73.7 ;; 2:exl3-3.05) echo 51.7 ;;
     1:nvfp4) echo 69.2 ;; 1:exl3-3.05) echo 47.2 ;;
-    2:mistral5-nano) echo 53.7 ;; 1:mistral5-nano) echo 51.6 ;;  # measured after /health (ram-locked.sh)
+    2:mistral5-nano) echo 51.6 ;; 1:mistral5-nano) echo 48.9 ;;  # measured after /health (ram-locked.sh)
   esac
 }
 ram_awk() {  # $1 GPUs, $2 checkpoint, $3 awk statements that use locked(pool, tier, requests), then awk's -v options. The K/V pool in
@@ -768,14 +769,13 @@ if [ -n "$declared" ] && [ "${conf[ENTRY]:-engine}" = engine ] && [ "$ctx" -gt "
   envs+=(-e FREETOKEN_ROPE_MAX_POSITION=1048576)
   echo "note: --ctx $ctx is past the $declared positions this checkpoint declares: its rope table is extended" >&2
 fi
-if [ "${mm_args[0]}" != --text-model-only ] && [ "$kind" = mistral5-nano ]; then
-  echo "--vision: this build serves the text of Mistral 5 Nano only (docs/rdna3/mistral5-nano.md)" >&2; exit 2
-fi
 [ -n "${image_set:-}" ] || image="${conf[IMAGE]:-$image}"
 if [ -z "${served_set:-}" ]; then
   if [ -n "${conf[SERVED_NAME]:-}" ]; then served="${conf[SERVED_NAME]}"
   elif [ "$kind" = nvfp4-35b ] || [[ "$model_file" == Qwen4-35B-A3B* ]]; then served="qwen4-35b-a3b"; fi
 fi
+# its encoder takes 1540x1540 pixels at most, 55x55 tokens (a 16:9 screenshot: 1705): scaled down further, small print is misread
+if [ "$kind" = mistral5-nano ] && [ "${mm_args[0]}" = --image-max-tokens ]; then mm_args=(--image-max-tokens 3025); fi
 if [ -n "$model_file" ]; then
   # the GGUF's dense tensors in bf16 through the checkpoints' own loader (tensor parallelism, the int8 dense kernels);
   # the experts keep their packed rows (docs/rdna3/options.md)

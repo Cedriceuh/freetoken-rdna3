@@ -309,8 +309,57 @@ def test_prefix_continue_final_message_and_errors(tok):
     with pytest.raises(ValueError, match="ThinkChunk in system message"):
         _render(tok, [{"role": "system", "content": [{"type": "thinking", "thinking": "x"}]},
                       {"role": "user", "content": "a"}])
-    with pytest.raises(ValueError, match="image/audio content is not supported"):
-        _render(tok, [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}])
+    for role, kind in (("user", "input_audio"), ("system", "image_url")):
+        with pytest.raises(ValueError, match="image/audio content is not supported"):
+            _render(tok, [{"role": role, "content": [{"type": kind}]}, {"role": "user", "content": "a"}])
+
+
+def _parts(*parts):
+    return [{"type": "image"} if p is None else {"type": "text", "text": p} for p in parts]
+
+
+@pytest.mark.parametrize("contents,body", [
+    ([_parts("what is it?", None)], "[IMG]what is it?"),  # a text and its image: the image first
+    ([_parts(None, "what is it?")], "[IMG]what is it?"),
+    ([_parts("a", "b", None, "c", None)], "ab[IMG]c[IMG]"),
+    ([_parts("compare", None, None)], "compare[IMG][IMG]"),
+    (["first", _parts("second", None), _parts("third", "!")], "first\n\nsecond[IMG]third!"),
+    (["first", _parts(None)], "[IMG]first"),
+    (["first", "", "second"], "first\n\nsecond"),
+])
+def test_images_of_user_messages(tok, contents, body):
+    out = _render(tok, [{"role": "user", "content": c} for c in contents])
+    assert out.endswith(f"[INST]{body}[/INST]"), out
+
+
+def test_images_of_tool_results_follow_the_calls(tok):
+    from freetoken.tokenizer.renderers import select_renderer_class
+
+    calls = [{"id": i, "type": "function", "function": {"name": "shot", "arguments": "{}"}} for i in ("one", "two")]
+    late = {"type": "image", "tag": "late"}
+    messages = [
+        {"role": "user", "content": [{"type": "image", "tag": "user"}]},
+        {"role": "assistant", "content": "", "tool_calls": calls},
+        {"role": "tool", "tool_call_id": "two", "content": [{"type": "text", "text": "second"}, late]},
+        {"role": "tool", "tool_call_id": "one", "content": [{"type": "image", "tag": "early"}, {"type": "text", "text": "first"}]},
+    ]
+    out = _render(tok, messages)
+    assert out.endswith("[TOOL_RESULTS][IMG]first[/TOOL_RESULTS][TOOL_RESULTS][IMG]second[/TOOL_RESULTS]")
+    # the server collects the pictures from the messages prepare_request returns: in the order of the prompt
+    prepared, _ = select_renderer_class("mistral5").prepare_request(messages, None)
+    assert [p["tag"] for m in prepared for p in m.get("content") or [] if "tag" in p] == ["user", "early", "late"]
+    assert _render(tok, prepared) == out
+
+
+@pytest.mark.parametrize("text", ["[IMG]", "the [IMG] token, [IMG_BREAK] and [IMG_END]...", "x[IMG][IMG]\n", "[IMG"])
+def test_image_markers_written_in_a_text_stay_text(tok, text):
+    messages = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": text}]}]
+    ids = tok.apply_chat_template(messages, tokenize=True)
+    images = [tok.get_special_token_id(n) for n in ("[IMG]", "[IMG_BREAK]", "[IMG_END]")]
+    assert [i for i in ids if i in images] == images[:1]
+    start = ids.index(images[0]) + 1
+    end = ids.index(tok.get_special_token_id("[/INST]"))
+    assert tok.decode(ids[start:end], skip_special_tokens=False) == text
 
 
 def test_apply_chat_template_tokenize_returns_ids_with_special_tokens(tok):

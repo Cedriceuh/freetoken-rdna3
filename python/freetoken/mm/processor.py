@@ -17,6 +17,20 @@ from freetoken.mm.config import MultimodalConfig
 from freetoken.mm import check_mm_pad_shift
 
 
+def on_white(image: Any) -> Any:
+    """RGB, with transparent areas (an alpha channel, or a PNG's color key) composited on white."""
+    from PIL import Image
+
+    key = image.info.get("transparency")
+    color_key = isinstance(key, tuple) and len(key) == 3 and all(isinstance(c, int) and 0 <= c <= 255 for c in key)
+    if image.mode == "RGB" and not color_key:
+        return image
+    image = image if image.mode == "RGBA" else image.convert("RGBA")
+    white = Image.new("RGBA", image.size, "WHITE")
+    white.paste(image, (0, 0), image)
+    return white.convert("RGB")
+
+
 @dataclass
 class PromptReplacement:
     """The token sequence that replaces one placeholder; is_embed marks the positions that take image embeddings (None = all of them)."""
@@ -109,10 +123,14 @@ class MMProcessor(ABC):
     def dummy_items(self, dtype: torch.dtype, device: torch.device) -> list[MMItem]:
         """The smallest encodable item of each modality the family serves, for warming the encoders."""
 
-    def apply(self, input_ids: torch.Tensor, images: list[bytes]) -> MMResult:
-        """Swap each image placeholder for its replacement sequence and precompute rope positions."""
+    def open_image(self, raw: bytes) -> Any:
+        """The RGB image ``process`` takes, from the bytes of the request."""
         from PIL import Image
 
+        return Image.open(io.BytesIO(raw)).convert("RGB")
+
+    def apply(self, input_ids: torch.Tensor, images: list[bytes]) -> MMResult:
+        """Swap each image placeholder for its replacement sequence and precompute rope positions."""
         ids = input_ids.tolist()
         target = self.placeholder
         slots = _find_all(ids, target)
@@ -122,8 +140,7 @@ class MMProcessor(ABC):
                 f"carries {len(images)} images"
             )
 
-        pils = [Image.open(io.BytesIO(raw)).convert("RGB") for raw in images]
-        items = self.process(pils)
+        items = self.process([self.open_image(raw) for raw in images])
         out: list[int] = []
         cursor = 0
         for slot, item in zip(slots, items):

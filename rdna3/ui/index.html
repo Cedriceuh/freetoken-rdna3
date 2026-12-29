@@ -463,7 +463,7 @@ function plan(over = {}) {
 /* ---- tune ---- */
 const OPTS = [ // key, label, what it does, plan -> why it does nothing here: what the file holds and what the engine serves of it.
 // Only options that hold for any model: one tuned for a single model stays in serve.sh's settings or options (--hybrid)
-  ['vision', 'Vision', 'Accepts images as well as text. Takes 1 to 2 GiB more RAM.', p => p.m.vision === 0 && 'Not available with this model'],
+  ['vision', 'Vision', 'Accepts images as well as text. Takes 1 to 3 GiB more RAM.', p => p.m.vision === 0 && 'Not available with this model'],
   ['mtp', 'Speculative decoding (MTP)', 'Drafts several tokens ahead, then checks them: generation is usually faster. Turn it off to compare.', p => p.m.draft === false ? 'This file has no MTP head' : !p.p.mtp && 'Not available with this card'],
 ];
 const uses = (k, p) => S[k] && !OPTS.find(o => o[0] === k)[3](p);

@@ -38,7 +38,6 @@ PARAMS = {
         "experts_fake_quant": "mxfp4", "renorm_strategy": "NORMALIZED_SIGMOID",
         "use_load_balancing_bias": True, "router_bias_space": "score",
     },
-    "vision_encoder": {"image_token_id": 10, "hidden_size": 2048, "num_hidden_layers": 30},
     "mtp": {
         "n_layers": 1, "depth": 3, "is_moe": True, "shortcut_moe": True,
         "norm_strategy": "megatron", "target_activation_layers": "-1",

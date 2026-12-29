@@ -161,6 +161,28 @@ def test_qwen_token_budget_and_kwargs_reach_the_image_processor():
     assert calls[-1] == {"return_tensors": "pt"}  # no budget, no size override
 
 
+def test_qwen_reads_transparent_areas_as_white():
+    from PIL import Image
+
+    proc = QwenVLMMProcessor(_hf_config(), "/nonexistent", MultimodalConfig())
+
+    def opened(image, **save):
+        buf = io.BytesIO()
+        image.save(buf, "PNG", **save)
+        return proc.open_image(buf.getvalue())
+
+    clear = Image.new("RGBA", (3, 1), (0, 0, 0, 0))  # transparent black
+    clear.putpixel((1, 0), (0, 0, 0, 255))
+    clear.putpixel((2, 0), (0, 0, 0, 51))
+    assert [opened(clear).getpixel((x, 0)) for x in range(3)] == [(255,) * 3, (0,) * 3, (204,) * 3]
+    palette = Image.new("P", (2, 1), 0)
+    palette.putpalette([0, 0, 0, 200, 10, 10])
+    palette.putpixel((1, 0), 1)
+    assert [opened(palette, transparency=0).getpixel((x, 0)) for x in range(2)] == [(255,) * 3, (200, 10, 10)]
+    opaque = Image.new("RGB", (1, 1), (1, 2, 3))
+    assert opened(opaque).mode == "RGB" and opened(opaque).getpixel((0, 0)) == (1, 2, 3)
+
+
 def test_qwen_processor_positions_follow_the_grid():
     proc = QwenVLMMProcessor(_hf_config(), "/nonexistent", MultimodalConfig())
     # 3 text tokens, one 8x6-patch image (4x3 = 12 llm tokens), 2 text tokens

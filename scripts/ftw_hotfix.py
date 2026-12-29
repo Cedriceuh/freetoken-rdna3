@@ -287,7 +287,7 @@ def resolve_fetches(fetches, source: TensorSource) -> tuple[dict[str, tuple[list
 
 
 # ------------------------------------------------------------------ vision encoder
-_TOWER_SEGMENTS = ("multi_modal_projector", "patch_merge_mlp", "aligner")
+_TOWER_SEGMENTS = ("multi_modal_projector", "patch_merge_mlp", "aligner", "patch_merger", "pre_mm_projector_norm")
 
 
 def is_vision(name: str) -> bool:

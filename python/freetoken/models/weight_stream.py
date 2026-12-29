@@ -7,6 +7,7 @@ from typing import Any, Iterator, List, Sequence
 
 import torch
 
+from freetoken.kernel.pinned import alloc_pinned_tensor
 from freetoken.layers import BaseOP
 
 _ALIGN = 256
@@ -54,13 +55,16 @@ class BlockWeightStreamer:
         self._layouts = [_slots(b) for b in blocks]
         row_bytes = self._layouts[0][1]
         assert all(nbytes == row_bytes for _, nbytes in self._layouts), "streamed blocks must share one layout"
-        self.bank = torch.empty((len(blocks), row_bytes), dtype=torch.uint8, pin_memory=True)
+        # torch's pin_memory would round the whole bank up to a power of two
+        self.bank = alloc_pinned_tensor(len(blocks), row_bytes, dtype=torch.uint8)
         self.staging = torch.empty((2, row_bytes), dtype=torch.uint8, device=device)
         for b, (slots, _) in enumerate(self._layouts):
             for s in slots:
                 s.view(self.bank[b]).copy_(getattr(s.owner, s.attr))
         torch.cuda.synchronize(device)
         self._bind_all_to_host()
+        # torch keeps the pinned buffers the weights were read through: 2.3 GiB for a 3.1 GiB tower
+        torch._C._host_emptyCache()
         self.copy_stream = torch.cuda.Stream(device=device)
         self.begin_event = torch.cuda.Event()
         self.ready_events = [torch.cuda.Event() for _ in range(2)]

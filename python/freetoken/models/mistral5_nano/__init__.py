@@ -10,7 +10,7 @@ from .args import (
 from .config import parse_config
 from .model import MistralLarge5ForCausalLM
 from .quant import Mistral5QuantConfig, make_quant_config
-from .weight import iter_expert_pieces, iter_weights
+from .weight import iter_expert_pieces, iter_vision_weights, iter_weights
 
 __all__ = [
     "Mistral5Args",
@@ -24,6 +24,7 @@ __all__ = [
     "parse_config",
     "iter_weights",
     "iter_expert_pieces",
+    "iter_vision_weights",
     "Mistral5QuantConfig",
     "make_quant_config",
 ]

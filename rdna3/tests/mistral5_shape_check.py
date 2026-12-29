@@ -2,7 +2,8 @@
 
 Reads only the safetensors headers of the consolidated checkpoint (no tensor data),
 shards each mapped dense tensor for the current TP rank, and compares the result with
-the meta model's state dict shapes (keys, shapes, 29 offload MoE bank layers).
+the meta model's state dict shapes (keys, shapes, 29 offload MoE bank layers). The vision
+encoder is whole on rank 0 and absent from the others.
 
     python /src/rdna3/tests/mistral5_shape_check.py
 """
@@ -30,7 +31,7 @@ def main() -> int:
     from freetoken.layers import OffloadMoELayer, iter_moe_layers
     from freetoken.models.mistral5_nano import parse_config, make_quant_config
     from freetoken.models.mistral5_nano.model import MistralLarge5ForCausalLM
-    from freetoken.models.mistral5_nano.weight import _shard_for_rank, map_weight_name
+    from freetoken.models.mistral5_nano.weight import _shard_for_rank, map_vision_weight_name, map_weight_name
     from freetoken.utils import cached_load_hf_config
     from freetoken.utils.torch_utils import torch_dtype
 
@@ -63,12 +64,13 @@ def main() -> int:
             state = model.state_dict()
             mapped_seen, missing, bad, casts = set(), [], [], 0
             for raw, meta in headers.items():
-                mapped = map_weight_name(raw, args)
+                visual = map_vision_weight_name(raw) if rank == 0 else None
+                mapped = visual or map_weight_name(raw, args)
                 if mapped is None:
                     continue
                 mapped_seen.add(mapped)
                 t = torch.empty(meta["shape"], dtype=_DTYPES.get(meta["dtype"], torch.uint8), device="meta")
-                shard = _shard_for_rank(mapped, t, args, rank, size)
+                shard = (t.flatten(1) if t.dim() == 4 else t) if visual else _shard_for_rank(mapped, t, args, rank, size)
                 want = state.get(mapped)
                 if want is None:
                     missing.append(mapped)

@@ -25,6 +25,8 @@ from typing import Any
 from tokenizers import AddedToken, Regex, Tokenizer, decoders, models, pre_tokenizers, processors
 from transformers import PreTrainedTokenizerFast
 
+from .mistral_chat import LITERAL_MARK
+
 # vLLM's Mistral tokenizer keeps these visible when decoding with
 # skip_special_tokens=True; the other special ids are control tokens.
 KEEP_SPECIAL_TOKENS = ("[TOOL_CALLS]", "[ARGS]", "[THINK]", "[/THINK]")
@@ -177,6 +179,8 @@ class TekkenTokenizer(PreTrainedTokenizerFast):
     def encode(self, text: Any, *args: Any, **kwargs: Any) -> Any:
         if isinstance(text, str):
             text = _sanitize_surrogates(text)
+            if LITERAL_MARK in text:  # an image marker spelled by the conversation's text (mistral_chat.py)
+                return [i for part in text.split(LITERAL_MARK) for i in super(TekkenTokenizer, self).encode(part, *args, **kwargs)]
         return super().encode(text, *args, **kwargs)
 
     def convert_ids_to_tokens(self, ids: Any, skip_special_tokens: bool = False) -> Any:

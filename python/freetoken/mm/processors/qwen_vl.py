@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import struct
 from typing import Any
 
@@ -10,7 +11,7 @@ import torch
 from freetoken.message import MMItem
 from freetoken.mm import mm_pad_value
 from freetoken.mm.config import MultimodalConfig
-from freetoken.mm.processor import MMProcessor, PromptReplacement, content_hash, image_positions
+from freetoken.mm.processor import MMProcessor, PromptReplacement, content_hash, image_positions, on_white
 
 
 class QwenVLMMProcessor(MMProcessor):
@@ -35,6 +36,13 @@ class QwenVLMMProcessor(MMProcessor):
                 size["longest_edge"] = mm.image_max_tokens * self.pixels_per_token
             kwargs["size"] = size
         return {**kwargs, **mm.processor_kwargs}
+
+    def open_image(self, raw: bytes) -> Any:
+        from PIL import Image
+
+        image = Image.open(io.BytesIO(raw))
+        # without its alpha, a transparent picture shows whatever its hidden pixels hold: black text on black
+        return on_white(image) if image.has_transparency_data else image.convert("RGB")
 
     def process(self, images: list[Any]) -> list[MMItem]:
         processor = self._image_processor()

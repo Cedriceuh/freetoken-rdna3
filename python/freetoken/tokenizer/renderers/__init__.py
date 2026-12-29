@@ -7,14 +7,16 @@ from freetoken.utils import cached_load_hf_config
 from .base import ChatRenderError, ChatRenderer, join_text_parts
 from .dsv4 import Dsv41Renderer, Dsv4Renderer
 from .jinja import JinjaRenderer
+from .mistral5 import Mistral5Renderer
 from .qwen4 import Qwen4Renderer
 
 # hf: the chat template; the others: that family's chat encoder
-TOKENIZER_MODES = ("auto", "hf", "dsv4", "dsv41", "qwen4")
+TOKENIZER_MODES = ("auto", "hf", "dsv4", "dsv41", "mistral5", "qwen4")
 
 _RENDERERS: dict[str, type[ChatRenderer]] = {
     "dsv4": Dsv4Renderer,
     "dsv41": Dsv41Renderer,
+    "mistral5": Mistral5Renderer,
     "qwen4": Qwen4Renderer,
 }
 # Registry architecture -> the mode auto picks. GGUFs map through their registry keys; a Qwen4 GGUF gets its own from its tokenizer (models/gguf/config.py)
@@ -23,6 +25,7 @@ _ARCH_TO_MODE = {
     "DeepseekV4GGUFForCausalLM": "dsv4",
     "DeepseekV41ForCausalLM": "dsv41",
     "DeepseekV41GGUFForCausalLM": "dsv41",
+    "MistralLarge5ForCausalLM": "mistral5",
     "Qwen4MoeForConditionalGeneration": "qwen4",
     "Qwen4MoeGGUFForCausalLM": "qwen4",
 }
@@ -55,6 +58,7 @@ __all__ = [
     "Dsv41Renderer",
     "Dsv4Renderer",
     "JinjaRenderer",
+    "Mistral5Renderer",
     "Qwen4Renderer",
     "join_text_parts",
     "resolve_tokenizer_mode",

@@ -69,8 +69,22 @@ PARAMS = {
     },
     "vision_encoder": {
         "image_token_id": 10,
-        "hidden_size": 2048,
+        "image_break_token_id": 12,
+        "image_end_token_id": 13,
+        "intermediate_size": 6144,
         "num_hidden_layers": 30,
+        "num_attention_heads": 16,
+        "mm_projector_id": "patch_merge",
+        "spatial_merge_size": 2,
+        "hidden_size": 2048,
+        "num_channels": 3,
+        "image_size": 1540,
+        "max_image_size": 1540,
+        "patch_size": 14,
+        "rope_theta": 10000.0,
+        "add_pre_mm_projector_layer_norm": True,
+        "adapter_bias": False,
+        "projector_gelu_tanh_approximate": True,
     },
     "mtp": {
         "n_layers": 1,
@@ -212,7 +226,10 @@ def test_parse_config_builds_the_model_config(tmp_path):
     assert full.rotary_config.rotary_dim == 0
     assert full.index_n_heads == 4 and full.index_head_dim == 128 and full.index_topk == 2048
     assert full.fp8_indexer and full.fp8_kv_cache and full.indexer_norm_eps == 1e-6
-    assert mc.vision_config is None  # vision is P5
+    assert mc.is_multimodal and mc.vision_config.num_hidden_layers == 30 and mc.image_token_id == 10
+    # the engine clears the section of a server that takes text only
+    text = parse_config(RawConfigShim({**PARAMS, "vision_encoder": None, "architectures": ["MistralLarge5ForCausalLM"]}))
+    assert not text.is_multimodal and text.image_token_id is None
     # explicit MoE layer ids: 28 interleaved trunk blocks + the MTP slot (29 banks)
     assert mc.moe_layer_ids == mc.mistral5_args.moe_layer_ids
     assert mc.num_moe_layers == 29 and mc.mtp_layers == 1
@@ -368,8 +385,8 @@ def test_consolidated_reader_maps_dense_and_streams_expert_pieces(tmp_path):
 
     with pytest.raises(ValueError):
         list(iter_weights(path, torch.device("cpu"), include_moe_experts=True))
-    with pytest.raises(NotImplementedError):
-        list(iter_weights(path, torch.device("cpu"), include_vision=True))
+    with_vision = dict(iter_weights(path, torch.device("cpu"), include_vision=True))
+    assert with_vision.keys() - loaded.keys() == {"visual.ln_pre.weight"}
 
     pieces = list(iter_expert_pieces(path, mc, QuantKind.MXFP4))
     by_layer = {bank: (e0, e1, sorted(piece)) for bank, e0, e1, piece in pieces}

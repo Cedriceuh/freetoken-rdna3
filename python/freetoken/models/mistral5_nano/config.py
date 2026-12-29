@@ -22,7 +22,7 @@ from freetoken.models.config import (
     SDSAAttentionGroupConfig,
 )
 
-from .args import Mistral5Args, load_args
+from .args import Mistral5Args, load_args, parse_vision_config
 
 
 def parse_config(hf_config: Any) -> ModelConfig:
@@ -101,10 +101,9 @@ def parse_config(hf_config: Any) -> ModelConfig:
         attn_sm_scale=args.head_dim**-0.5,
         has_router_bias=args.use_load_balancing_bias,
         attention_groups=groups,
-        # Vision tower is P5: the raw section stays on mistral5_args only, so a text-only
-        # engine does not build an encoder.
-        vision_config=None,
-        image_token_id=None,
+        # the engine drops the section when it builds no tower (engine/config.py)
+        vision_config=None if args.vision_encoder is None else parse_vision_config(args.vision_encoder),
+        image_token_id=None if args.vision_encoder is None else args.vision_encoder["image_token_id"],
         mistral5_args=args,
     )
 

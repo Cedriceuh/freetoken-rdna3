@@ -241,14 +241,14 @@ def test_mistral_consolidated_checkpoint_is_recognized(machine, tmp_path):
     m = ["--model", str(model)]
     out = machine(["--check", *m], image_id=IMG)
     assert "Mistral 5 Nano checkpoint (consolidated params.json)" in out and "RAM use is not known" not in out, out
-    assert "Mistral 5 Nano, up to 4 requests sharing 262144 tokens on two cards, K/V in VRAM: locks ~54 GiB" in out, out
+    assert "Mistral 5 Nano, up to 4 requests sharing 262144 tokens on two cards, K/V in VRAM: locks ~52 GiB" in out, out
     assert "Next: rdna3/serve.sh --model" in out, out
     out = machine(["--check", *m, "mistral5-nano-xtx-xt-1m"], image_id=IMG)
-    assert "sharing 1048576 tokens on two cards, K/V in RAM: locks ~63 GiB" in out, out
+    assert "sharing 1048576 tokens on two cards, K/V in RAM: locks ~61 GiB" in out, out
     assert "Next: rdna3/serve.sh --model" in out and "mistral5-nano-xtx-xt-1m\n" in out, out
     for card in ("xtx", "xt"):
         out = machine(["--check", *m], cards=(card,), image_id=IMG)
-        assert "Mistral 5 Nano, one request of 131072 tokens on one card, K/V in VRAM: locks ~52 GiB" in out, out
+        assert "Mistral 5 Nano, one request of 131072 tokens on one card, K/V in VRAM: locks ~49 GiB" in out, out
     weights.unlink()
     out = machine(["--check", *m], image_id=IMG)
     assert "Mistral 5 Nano checkpoint" in out and "download not finished (1 weight files missing)" in out, out
@@ -259,8 +259,11 @@ def test_mistral_consolidated_checkpoint_is_recognized(machine, tmp_path):
     assert "--speculative-algorithm mtp --speculative-num-steps 2 " in out, out
     out = machine([*m, "--no-mtp", "--dry-run"], image_id=IMG)
     assert "--speculative" not in out and "--memory-ratio 0.81" in out, out
-    out = machine([*m, "--vision", "--dry-run"], image_id=IMG)  # text only
-    assert "serves the text of Mistral 5 Nano only" in out and "ft serve" not in out, out
+    assert "--text-model-only" in out, out
+    out = machine([*m, "--vision", "--dry-run"], image_id=IMG)
+    assert "--image-max-tokens 3025" in out and "--text-model-only" not in out, out
+    out = machine(["--check", *m, "--vision"], image_id=IMG)
+    assert "K/V in VRAM: locks ~55 GiB" in out, out
     # one long context, or several: the K/V in RAM
     for args, sizes in ((["mistral5-nano-xtx-xt-1m"], "1048576 --kv-reserve-tokens 1048576"), (["--ctx", "1048576"], "1048576 --kv-reserve-tokens 1048576"),
                         (["mistral5-nano-xtx-xt-4x262k"], "262144 --kv-reserve-tokens 1050000"), (["--agents", "4"], "262144 --kv-reserve-tokens 1050000")):

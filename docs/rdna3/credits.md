@@ -19,7 +19,8 @@
   ([mistral/Mistral5-NemoChonk-Preview](https://github.com/mistral/Mistral5-NemoChonk-Preview), Apache License 2.0,
   copyright contributors to the vLLM project): the block layout, the wide residual, the GDP recurrence, the sparse
   attention with its FP8 indexer and K/V rows, the MXFP4 rounding, the draft head, the Tekken v15 chat template and its
-  parsers. The CPU reference (`models/mistral5_nano/reference.py`) follows its code closely; the RDNA3 kernels are ours.
+  parsers. The CPU reference (`models/mistral5_nano/reference.py`) follows its code closely; the RDNA3 kernels are ours. The images'
+  resizing and their place in the prompt are written to give what mistral-common 2.0.0rc1 (Apache License 2.0) gives, bit for bit.
 - **NInferno** ([Brontir/NInferno](https://github.com/Brontir/NInferno), Apache License 2.0): the idea of working on Mistral
   5 Nano's routed experts beside the mixer, from the description of its pull request #1609 by MichaelDementii. Here the
   experts are routed before the mixer and the missing ones cross PCIe during it; no NInferno code is used.
