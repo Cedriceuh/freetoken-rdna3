@@ -59,7 +59,7 @@ def same_window(got, want):
     return bool(((got.double() - want).abs() <= want.abs() / 127 + 1e-6).all())
 
 
-@pytest.mark.parametrize("hk,cap,silu", [(9, 12, False), (7, 12, False), (9, 6, False), (7, 9, True)])
+@pytest.mark.parametrize("hk,cap,silu", [(9, 12, False), (7, 12, False), (9, 6, False), (7, 9, True), (16, 12, False), (16, 9, True)])
 def test_steps_with_rollbacks(hk, cap, silu):
     from freetoken.kernel import gdn_step
 

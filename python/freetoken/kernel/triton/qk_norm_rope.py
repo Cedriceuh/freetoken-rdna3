@@ -1,7 +1,7 @@
-"""The attention layer's per-head q and k RMSNorms and its 3-axis rope in one launch (FREETOKEN_QK_NORM_ROPE): one
-program per (row, head), the norm as ``_rmsnorm_kernel`` computes it (the same code, tile and warps, so the same sum),
-stored, then the rope of the head's first ``rotary_dim`` dims as ``_mrope_tiled`` computes it, in place. Three launches
-become one; the bits do not change (tests/kernels/test_qk_norm_rope.py)."""
+"""The attention layer's per-head q and k RMSNorms and its rope in one launch (FREETOKEN_QK_NORM_ROPE): one program per
+(row, head), the norm as ``_rmsnorm_kernel`` computes it (the same code, tile and warps, so the same sum), stored, then
+the rope of the head's first ``rotary_dim`` dims as ``_mrope_tiled`` (3 axes) or ``_rope_tiled`` (one position a row)
+computes it, in place. Three launches become one; the bits do not change (tests/kernels/test_qk_norm_rope.py)."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from freetoken.kernel.triton.norm import _num_warps
 def _qk_norm_rope_kernel(Q, K, QO, KO, WQ, WK, POS, CACHE, SEC, sqa, sqb, ska, skb, soqa, soqb, soka, sokb, nnz,
                          HEAD_Q, rotary_dim, half, eps: tl.constexpr, H: tl.constexpr, BLOCK: tl.constexpr,
                          BLOCK_DHALF: tl.constexpr, GEMMA: tl.constexpr, KC=None, VC=None, LOC=None, V=None, sva=0,
-                         svb=0, skc=0, STORE: tl.constexpr = False):
+                         svb=0, skc=0, STORE: tl.constexpr = False, MROPE: tl.constexpr = True):
     a = tl.program_id(0)
     b = tl.program_id(1)
     cols = tl.arange(0, BLOCK)
@@ -38,11 +38,14 @@ def _qk_norm_rope_kernel(Q, K, QO, KO, WQ, WK, POS, CACHE, SEC, sqa, sqb, ska, s
     y = x * inv * w
     tl.store(o_ptr + cols, y.to(QO.dtype.element_ty), mask=mask)
     tl.debug_barrier()  # the rope reads the stored row, halves crossing lanes
-    # _mrope_tiled on this row and head
+    # _mrope_tiled (or _rope_tiled) on this row and head
     d = tl.arange(0, BLOCK_DHALF)
     dmask = d < half
-    sec = tl.load(SEC + d, mask=dmask, other=0).to(tl.int64)
-    pos = tl.load(POS + sec * nnz + a, mask=dmask, other=0).to(tl.int64)
+    if MROPE:
+        sec = tl.load(SEC + d, mask=dmask, other=0).to(tl.int64)
+        pos = tl.load(POS + sec * nnz + a, mask=dmask, other=0).to(tl.int64)
+    else:
+        pos = tl.load(POS + a).to(tl.int64)
     cache_row = CACHE + pos * rotary_dim
     cos = tl.load(cache_row + d, mask=dmask, other=0.0)
     sin = tl.load(cache_row + half + d, mask=dmask, other=0.0)
@@ -64,19 +67,21 @@ def _qk_norm_rope_kernel(Q, K, QO, KO, WQ, WK, POS, CACHE, SEC, sqa, sqb, ska, s
 
 
 def qk_norm_rope(q: torch.Tensor, k: torch.Tensor, wq: torch.Tensor, wk: torch.Tensor, eps: float, gemma: bool,
-                 positions: torch.Tensor, cos_sin_cache: torch.Tensor, section_table: torch.Tensor,
+                 positions: torch.Tensor, cos_sin_cache: torch.Tensor, section_table: torch.Tensor | None,
                  kv_store: tuple | None = None):
     """``q`` [T, heads_q, H], ``k`` [T, heads_k, H] (any leading strides, unit last) -> new contiguous normalized and
-    rotated ``(q, k)``: ``rmsnorm`` of each head (``gemma``: (1 + w)) then the 3-axis rope of positions [3, T]; None
-    where the two norms would run at different warps (prefill row counts). ``kv_store``: ``(k_cache, v_cache, loc, v)``
-    (the caches as [slots, heads_k * H] rows, ``v`` [T, heads_k, H]): the k rows and ``v`` are also stored at slots
-    ``loc``, as store_cache does."""
+    rotated ``(q, k)``: ``rmsnorm`` of each head (``gemma``: (1 + w)) then the 3-axis rope of positions [3, T], or
+    without a ``section_table`` the plain NeoX rope of positions [T]; None where the two norms would run at different
+    warps (prefill row counts). ``kv_store``: ``(k_cache, v_cache, loc, v)`` (the caches as [slots, heads_k * H] rows,
+    ``v`` [T, heads_k, H]): the k rows and ``v`` are also stored at slots ``loc``, as store_cache does."""
     T, hq, H = q.shape
     hk = k.shape[1]
     # the norms' warps: what _rmsnorm picks for each of the two calls this replaces
     warps = _num_warps(T * hq)
     if T == 0 or warps != _num_warps(T * hk):
         return None
+    mrope = section_table is not None
+    assert positions.shape == ((3, T) if mrope else (T,))
     positions = positions.contiguous()  # as MRotaryEmbedding.forward
     assert q.stride(-1) == 1 and k.stride(-1) == 1 and cos_sin_cache.is_contiguous()
     qo = torch.empty((T, hq, H), dtype=q.dtype, device=q.device)
@@ -90,10 +95,10 @@ def qk_norm_rope(q: torch.Tensor, k: torch.Tensor, wq: torch.Tensor, wk: torch.T
         assert v.shape == (T, hk, H) and v.stride(2) == 1 and loc.shape == (T,)
         store = dict(KC=kc, VC=vc, LOC=loc, V=v, sva=v.stride(0), svb=v.stride(1), skc=kc.stride(0), STORE=True)
     _qk_norm_rope_kernel[(T, hq + hk)](
-        q, k, qo, ko, wq, wk, positions, cos_sin_cache, section_table, q.stride(0), q.stride(1), k.stride(0),
-        k.stride(1), qo.stride(0), qo.stride(1), ko.stride(0), ko.stride(1), T, hq, rotary_dim, half, eps=eps, H=H,
-        BLOCK=triton.next_power_of_2(H), BLOCK_DHALF=triton.next_power_of_2(half), GEMMA=gemma, num_warps=warps,
-        num_stages=1, **store)
+        q, k, qo, ko, wq, wk, positions, cos_sin_cache, section_table if mrope else positions, q.stride(0),
+        q.stride(1), k.stride(0), k.stride(1), qo.stride(0), qo.stride(1), ko.stride(0), ko.stride(1), T, hq,
+        rotary_dim, half, eps=eps, H=H, BLOCK=triton.next_power_of_2(H), BLOCK_DHALF=triton.next_power_of_2(half),
+        GEMMA=gemma, num_warps=warps, num_stages=1, MROPE=mrope, **store)
     return qo, ko
 
 

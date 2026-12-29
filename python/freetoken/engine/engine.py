@@ -48,7 +48,7 @@ from freetoken.moe.host_banks import PinFailed
 from freetoken.moe.locked_fetch import attach_locked_fetch, check_locked_fetch_config, locked_pool_tags, settle_banks, staging_reserve
 from freetoken.moe.offload_cache import OffloadMoeCache, attach_offload_moe_cache, bank_layouts
 from freetoken.moe.pool_policy import group_layers, make_pools, pool_of_layer, resolve_profile, split_slots, stage_floor
-from freetoken.utils import align_ceil, init_logger, is_sm100_family, is_sm90_family, mem_GB, release_cached_vram, side_stream, torch_dtype
+from freetoken.utils import align_ceil, init_logger, is_sm100_family, is_sm90_family, mem_GB, release_cached_vram, side_stream, starts_plain, torch_dtype
 
 from .config import EngineConfig
 from .graph import GraphRunner, _determine_cuda_graph_bs
@@ -66,10 +66,11 @@ from freetoken.kvcache.linear_state_pool import (
 
 logger = init_logger(__name__)
 
-# FREETOKEN_SPARSE_LOGITS (default 0): at TP > 1 a decode step's LM head keeps each rank's shard of the logits; a step
-# whose choices need only each row's largest logits (greedy, or sampling from a top_k <= 256, no penalties) all-gathers
-# every rank's k best instead (LM head ``candidates``), any other step the whole rows as before. The same argmax
-# (lowest id among equal maxima) and the same sampling support and probabilities
+# FREETOKEN_SPARSE_LOGITS (default 0): a decode step's LM head keeps each rank's shard of the logits; a step whose
+# choices need only each row's largest logits (greedy, or sampling from a top_k <= 256, no penalties) all-gathers every
+# rank's k best instead (LM head ``candidates``), any other step the whole rows as before. The same argmax (lowest id
+# among equal maxima) and the same sampling support and probabilities. One card gathers nothing and draws from the
+# candidates the same way: two sampling kernels in place of some sixty launches over the whole vocabulary
 SPARSE_LOGITS = os.environ.get("FREETOKEN_SPARSE_LOGITS", "0") == "1"
 # FREETOKEN_SPARSE_PENALTIES (default 1): a verify step of requests with presence / frequency penalties keeps the sparse
 # path: each rank penalizes its shard of the rows before the candidates are taken (0: such a step gathers the logits)
@@ -849,6 +850,9 @@ class Engine:
             self._warmup_prefill()
         self._warm_sparse_sampling(config)
         _lock_memory()
+        load_in_ram = getattr(getattr(self.model, "_ple_table", None), "load_in_ram", None)
+        if load_in_ram is not None:
+            load_in_ram(self.tp_cpu_group if config.tp_info.size > 1 else None)
         self.vram_cap = _cap_torch_vram(self.device)
 
     def _place_experts(self, config: EngineConfig):
@@ -1874,7 +1878,7 @@ class Engine:
 
         head = getattr(self.model, "lm_head", None)
         # ROCm only: the merge reproduces ROCm torch.topk's order, the sampling kernels are AMDGPU code
-        self._logits_local = (SPARSE_LOGITS and config.tp_info.size > 1 and isinstance(head, ParallelLMHead)
+        self._logits_local = (SPARSE_LOGITS and isinstance(head, ParallelLMHead)
                               and head.tied_embedding is None and torch.version.hip is not None)
         if not self._logits_local:
             return config.model_config.vocab_size
@@ -1894,11 +1898,12 @@ class Engine:
             return
         # the process's first all-gather sets up RCCL's path for it (~1 s); with the decode logits kept local the
         # capture runs none, and the first request's prefill would wait for it
-        t0 = time.perf_counter()
-        head = self.model.lm_head
-        head.gather_full(torch.zeros(1, head.num_embeddings_tp, dtype=torch.bfloat16, device=self.device))
-        torch.cuda.synchronize(self.device)
-        logger.info_rank0(f"LM head all-gather ready in {time.perf_counter() - t0:.1f} s")
+        if config.tp_info.size > 1:
+            t0 = time.perf_counter()
+            head = self.model.lm_head
+            head.gather_full(torch.zeros(1, head.num_embeddings_tp, dtype=torch.bfloat16, device=self.device))
+            torch.cuda.synchronize(self.device)
+            logger.info_rank0(f"LM head all-gather ready in {time.perf_counter() - t0:.1f} s")
         if not _SAMPLE_KERNELS or not MTP_ENABLED:
             return
         k = int(load_generation_sampling(config.model_path).get("top_k") or 0)
@@ -2548,7 +2553,7 @@ def _ensure_expandable_segments() -> None:
     caller guarantees CUDA is not yet initialized). Any user-provided allocator config
     is respected and left untouched.
     """
-    if os.environ.get("PYTORCH_ALLOC_CONF") or os.environ.get("PYTORCH_CUDA_ALLOC_CONF"):
+    if os.environ.get("PYTORCH_ALLOC_CONF") or os.environ.get("PYTORCH_CUDA_ALLOC_CONF") or starts_plain():
         return
     try:
         torch.cuda.memory._set_allocator_settings("expandable_segments:True")

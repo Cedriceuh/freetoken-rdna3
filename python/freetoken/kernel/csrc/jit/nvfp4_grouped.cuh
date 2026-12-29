@@ -126,13 +126,32 @@ struct NgArgs {
     int top_k;
     int routes, row_div, N, K, nblocks;
     int64_t sa, spe, spn, sse, ssn, sge, so;
+    // the slots this step fills (OffloadMoeCache.miss_reads): the programs read those experts in host memory and store
+    // them in their slots; bank: the packed, scale and global (or -1: copied before) banks' indices in host
+    const int32_t* miss_slot;  // [n]
+    const int32_t* miss_row;   // [n]: their rows in the host banks
+    const int64_t* miss_n;
+    const int64_t* host;       // the banks' addresses
+    int bank[3];
 };
 
+// the host row of the expert whose slot this step fills, -1 where the slot is up to date
+__device__ __forceinline__ int64_t ng_missing(const NgArgs& p, int slot, int lane) {
+    const int n = static_cast<int>(ng_uniform(static_cast<int>(*p.miss_n)));
+    for (int j = 0; j < n; j += 32) {
+        const uint32_t mask = ng_ballot(j + lane < n && p.miss_slot[j + lane < n ? j + lane : 0] == slot);
+        if (mask) return ng_uniform(p.miss_row[j + __builtin_ctz(mask)]);
+    }
+    return -1;
+}
+
 // sum[t][j] of R activation rows with the T weight rows of a lane over the bytes [from, to) of their codes, CB at a time.
-// wait(), called with the first weights on their way: 0, once the activations are there
-template <int T, int R, int CB, typename W>
+// wait(), called with the first weights on their way: 0, once the activations are there. FILL: the weights read are stored
+// dw (codes) and ds (scales) bytes further
+template <bool FILL, int T, int R, int CB, typename W>
 __device__ __forceinline__ void ng_sums(const uint8_t* const (&wrow)[T], const uint8_t* const (&srow)[T],
-                                        const uint16_t* const* arow, int from, int to, float (&sum)[T][R], const W& wait) {
+                                        const uint16_t* const* arow, int from, int to, float (&sum)[T][R], const W& wait,
+                                        int64_t dw = 0, int64_t ds = 0) {
     constexpr int STEPS = CB / 8;
     int there = 0;
 #pragma unroll
@@ -151,12 +170,19 @@ __device__ __forceinline__ void ng_sums(const uint8_t* const (&wrow)[T], const u
                 q[t][1][i] = v.y;
                 q[t][2][i] = v.z;
                 q[t][3][i] = v.w;
+                if (FILL) *reinterpret_cast<uint4*>(const_cast<uint8_t*>(wrow[t] + at + 16 * i + dw)) = v;
             }
             const uint8_t* const s = srow[t] + at / 8;
 #pragma unroll
-            for (int i = 0; i < (STEPS + 3) / 4; ++i)
+            for (int i = 0; i < (STEPS + 3) / 4; ++i) {
                 sc[t][i] = 4 * i + 4 <= STEPS ? *reinterpret_cast<const ng_u32u*>(s + 4 * i)
                                               : *reinterpret_cast<const uint16_t*>(s + 4 * i);
+                if (FILL) {
+                    uint8_t* const to_slot = const_cast<uint8_t*>(s + 4 * i + ds);
+                    if (4 * i + 4 <= STEPS) *reinterpret_cast<ng_u32u*>(to_slot) = sc[t][i];
+                    else *reinterpret_cast<uint16_t*>(to_slot) = static_cast<uint16_t>(sc[t][i]);
+                }
+            }
         }
         if (at == from) there = wait();
 // 32 columns, their words picked by a register index: unrolled, the code would not fit the instruction cache
@@ -253,9 +279,9 @@ __device__ __forceinline__ int ng_routes(const NgArgs& p, int r, int id, int lan
 // 32 output columns of R routes of an expert. CB: the bytes of a row's codes read at a time (2 CB columns, CB / 8 of its
 // scales); KW waves over K, their sums added in wave order through lds [KW][T * 2][32]. ACT: a lane has a gate row and the
 // up row N further, stored as silu(gate) * up.
-template <bool ACT, int KW, int CB, int R, typename W>
+template <bool ACT, int KW, int CB, int R, bool FILL, typename W>
 __device__ __forceinline__ void ng_tile(const NgArgs& p, const int (&routes)[2], int id, int block, int warp, int lane,
-                                        float* lds, const W& wait) {
+                                        float* lds, const W& wait, int64_t from_row = -1) {
     constexpr int T = ACT ? 2 : 1;
     const int n = block * 32 + lane;
     // an expert without a slot (the dummy steps of a graph capture): any slot will do
@@ -269,13 +295,28 @@ __device__ __forceinline__ void ng_tile(const NgArgs& p, const int (&routes)[2],
         srow[t] = p.scale + slot * p.sse + (row + t * p.N) * p.ssn;
         g[t] = p.glob[slot * p.sge + row + t * p.N];
     }
+    int64_t dw = 0, ds = 0;
+    if (FILL) {  // host and slot rows share one layout
+        const int64_t codes = p.packed - reinterpret_cast<const uint8_t*>(p.host[p.bank[0]]) + (slot - from_row) * p.spe;
+        const int64_t scales = p.scale - reinterpret_cast<const uint8_t*>(p.host[p.bank[1]]) + (slot - from_row) * p.sse;
+        dw = codes, ds = scales;
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            wrow[t] -= codes;
+            srow[t] -= scales;
+            if (p.bank[2] >= 0) {
+                g[t] = reinterpret_cast<const float*>(p.host[p.bank[2]])[from_row * p.sge + row + t * p.N];
+                const_cast<float*>(p.glob)[slot * p.sge + row + t * p.N] = g[t];
+            }
+        }
+    }
     const int part = (p.K / (2 * CB) + KW - 1) / KW * CB;
     const int from = warp * part, to = from + part < p.K / 2 ? from + part : p.K / 2;
     const uint16_t* arow[R];
 #pragma unroll
     for (int j = 0; j < R; ++j) arow[j] = p.a + ng_uniform(routes[j] / p.row_div) * p.sa;
     float sum[T][R];
-    ng_sums<T, R, CB>(wrow, srow, arow, from, to, sum, wait);
+    ng_sums<FILL, T, R, CB>(wrow, srow, arow, from, to, sum, wait, dw, ds);
     auto store = [&](int route, const float (&s)[T]) {
         if (n >= p.N) return;
         const float w = p.tw ? p.tw[route] : 1.0f;
@@ -308,9 +349,25 @@ __device__ __forceinline__ void ng_tile(const NgArgs& p, const int (&routes)[2],
     }
 }
 
-template <bool ACT, int KW, int CB>
+// the tile of one or two routes; MISS: of an expert that may have to come from host memory
+template <bool ACT, int KW, int CB, bool MISS, typename W>
+__device__ __forceinline__ void ng_tiles(const NgArgs& p, const int (&routes)[2], int have, int id, int block, int warp,
+                                         int lane, float* lds, const W& there) {
+    if (MISS) {
+        const int64_t row = ng_missing(p, id, lane);
+        if (row >= 0) {
+            if (have == 2) ng_tile<ACT, KW, CB, 2, true>(p, routes, id, block, warp, lane, lds, there, row);
+            else ng_tile<ACT, KW, CB, 1, true>(p, routes, id, block, warp, lane, lds, there, row);
+            return;
+        }
+    }
+    if (have == 2) ng_tile<ACT, KW, CB, 2, false>(p, routes, id, block, warp, lane, lds, there);
+    else ng_tile<ACT, KW, CB, 1, false>(p, routes, id, block, warp, lane, lds, there);
+}
+
+template <bool ACT, int KW, int CB, bool MISS>
 __global__ void __launch_bounds__(32 * KW) nvfp4_grouped_kernel(NgArgs p) {
-    if (blockIdx.x * KW < 16) ft_code_warm<CB>(ft_code_here(), 32768, blockIdx.x * KW * 32 + threadIdx.x, 512);
+    if (blockIdx.x * KW < 16) ft_code_warm<CB + 500 * MISS>(ft_code_here(), 32768, blockIdx.x * KW * 32 + threadIdx.x, 512);
     __shared__ float lds[KW * (ACT ? 2 : 1) * 2 * 32];
     const int warp = KW == 1 ? 0 : static_cast<int>(ng_uniform(threadIdx.x / 32)), lane = threadIdx.x % 32;
     const int r = blockIdx.x / p.nblocks, block = blockIdx.x % p.nblocks, id = p.ids[r];
@@ -318,8 +375,7 @@ __global__ void __launch_bounds__(32 * KW) nvfp4_grouped_kernel(NgArgs p) {
     const int have = ng_routes(p, r, id, lane, routes);
     if (have == 0) return;
     const auto there = [] { return 0; };
-    if (have == 2) ng_tile<ACT, KW, CB, 2>(p, routes, id, block, warp, lane, lds, there);
-    else ng_tile<ACT, KW, CB, 1>(p, routes, id, block, warp, lane, lds, there);
+    ng_tiles<ACT, KW, CB, MISS>(p, routes, have, id, block, warp, lane, lds, there);
     if (KW == 1 && p.done) ng_epilogue(p, routes, have, block, lane);
 }
 
@@ -328,9 +384,9 @@ __global__ void __launch_bounds__(32 * KW) nvfp4_grouped_kernel(NgArgs p) {
 // Those have their weights on their way to the registers while they wait for the activations of their own route: ready[r]
 // counts the programs of gate | up that computed route r (and the route computed with it), then those of the down
 // projection that have read them; the last one clears it. Programs start in order: those waited for are running already
-template <int CB>
+template <int CB, bool MISS>
 __global__ void __launch_bounds__(256) nvfp4_experts_kernel(NgArgs up, NgArgs down, int* ready) {
-    if (blockIdx.x < 2) ft_code_warm<1000 + CB>(ft_code_here(), 32768, blockIdx.x * 256 + threadIdx.x, 512);
+    if (blockIdx.x < 2) ft_code_warm<1000 + CB + 500 * MISS>(ft_code_here(), 32768, blockIdx.x * 256 + threadIdx.x, 512);
     __shared__ float lds[8 * 2 * 2 * 32];
     const int warp = static_cast<int>(ng_uniform(threadIdx.x / 32)), lane = threadIdx.x % 32;
     const int ups = up.routes * up.nblocks, wide = (down.nblocks + 7) / 8, b = blockIdx.x;
@@ -342,8 +398,7 @@ __global__ void __launch_bounds__(256) nvfp4_experts_kernel(NgArgs up, NgArgs do
     int* const count = ready + r;
     if (!second) {
         const auto there = [] { return 0; };
-        if (have == 2) ng_tile<true, 8, 128, 2>(up, routes, id, b % up.nblocks, warp, lane, lds, there);
-        else ng_tile<true, 8, 128, 1>(up, routes, id, b % up.nblocks, warp, lane, lds, there);
+        ng_tiles<true, 8, 128, MISS>(up, routes, have, id, b % up.nblocks, warp, lane, lds, there);
         __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
         __syncthreads();
         if (threadIdx.x == 0) __hip_atomic_fetch_add(count, 1, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
@@ -363,8 +418,7 @@ __global__ void __launch_bounds__(256) nvfp4_experts_kernel(NgArgs up, NgArgs do
 #endif
         return zero;
     };
-    if (have == 2) ng_tile<false, 1, CB, 2>(down, routes, id, block, 0, lane, lds, there);
-    else ng_tile<false, 1, CB, 1>(down, routes, id, block, 0, lane, lds, there);
+    ng_tiles<false, 1, CB, MISS>(down, routes, have, id, block, 0, lane, lds, there);
     if (block < down.nblocks) ng_epilogue(down, routes, have, block, lane);
     __syncthreads();
     if (threadIdx.x == 0 && __hip_atomic_fetch_add(count, 1, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) == up.nblocks + wide - 1)
@@ -381,10 +435,13 @@ struct Nvfp4Grouped {
         tvm::ffi::TensorView P##tw, bool P##weighted, tvm::ffi::TensorView P##ids, tvm::ffi::TensorView P##map,        \
         bool P##mapped, tvm::ffi::TensorView P##out, tvm::ffi::TensorView P##shared, tvm::ffi::TensorView P##gate,     \
         tvm::ffi::TensorView P##eout, tvm::ffi::TensorView P##done, int P##top_k, int P##routes, int P##row_div, int P##N, \
-        int P##K, int64_t P##sa, int64_t P##spe, int64_t P##spn, int64_t P##sse, int64_t P##ssn, int64_t P##sge, int64_t P##so
+        int P##K, int64_t P##sa, int64_t P##spe, int64_t P##spn, int64_t P##sse, int64_t P##ssn, int64_t P##sge, int64_t P##so, \
+        tvm::ffi::TensorView P##mslot, tvm::ffi::TensorView P##mrow, tvm::ffi::TensorView P##mn, tvm::ffi::TensorView P##host, \
+        int P##b0, int P##b1, int P##b2
 #define FT_NG_PASS(P)                                                                                              \
     P##a, P##packed, P##scale, P##glob, P##tw, P##weighted, P##ids, P##map, P##mapped, P##out, P##shared, P##gate, \
-        P##eout, P##done, P##top_k, P##routes, P##row_div, P##N, P##K, P##sa, P##spe, P##spn, P##sse, P##ssn, P##sge, P##so
+        P##eout, P##done, P##top_k, P##routes, P##row_div, P##N, P##K, P##sa, P##spe, P##spn, P##sse, P##ssn, P##sge, P##so, \
+        P##mslot, P##mrow, P##mn, P##host, P##b0, P##b1, P##b2
 
     static NgArgs args(FT_NG_OPERANDS()) {
         using namespace host;
@@ -395,7 +452,8 @@ struct Nvfp4Grouped {
                       weighted ? ptr<const float>(tw) : nullptr, ptr<const int32_t>(ids),
                       mapped ? ptr<const int32_t>(map) : nullptr, ptr<uint16_t>(out), ptr<const uint16_t>(shared),
                       ptr<const float>(gate), ptr<uint16_t>(eout), top_k ? ptr<int>(done) : nullptr, top_k, routes, row_div,
-                      N, K, (N + 31) / 32, sa, spe, spn, sse, ssn, sge, so};
+                      N, K, (N + 31) / 32, sa, spe, spn, sse, ssn, sge, so, ptr<const int32_t>(mslot),
+                      ptr<const int32_t>(mrow), ptr<const int64_t>(mn), ptr<const int64_t>(host), {b0, b1, b2}};
     }
 
     static void run(FT_NG_OPERANDS(), bool act, int kw, int cb) {
@@ -405,7 +463,8 @@ struct Nvfp4Grouped {
         auto launch = LaunchKernel(routes * p.nblocks, 32 * kw, a.device());
 #define FT_NG(ACT, KW, CB)                              \
     if (act == ACT && kw == KW && cb == CB) {           \
-        launch(nvfp4_grouped_kernel<ACT, KW, CB>, p);   \
+        if (b0 >= 0) launch(nvfp4_grouped_kernel<ACT, KW, CB, true>, p); \
+        else launch(nvfp4_grouped_kernel<ACT, KW, CB, false>, p);        \
         return;                                         \
     }
         FT_NG(true, 8, 64)
@@ -424,10 +483,11 @@ struct Nvfp4Grouped {
         auto launch = LaunchKernel(up.routes * (up.nblocks + (down.nblocks + 7) / 8), 256, ua.device());
 #define FT_NG(CB)                                                   \
     if (cb == CB) {                                                 \
-        launch(nvfp4_experts_kernel<CB>, up, down, ptr<int>(ready)); \
+        if (ub0 >= 0) launch(nvfp4_experts_kernel<CB, true>, up, down, ptr<int>(ready)); \
+        else launch(nvfp4_experts_kernel<CB, false>, up, down, ptr<int>(ready));         \
         return;                                                     \
     }
-        FT_NG(112) FT_NG(144)
+        FT_NG(112) FT_NG(128) FT_NG(144)
 #undef FT_NG
         RuntimeCheck(false, "NVFP4 experts: no such tiles");
     }

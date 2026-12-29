@@ -53,7 +53,18 @@ print("ok")
 """
 
 
-@pytest.mark.parametrize("program", [PROGRAM, SCRATCH], ids=["side streams", "prompt scratch"])
+# a server's start: nothing is mapped ahead, so its segments are plain ones
+START = SCRATCH.replace("import map_ahead\nmain = side_stream(); map_ahead(main, 1 << 30)", """import plain_segments
+assert plain_segments(True)
+main = torch.cuda.Stream()""").replace('print("ok")', """
+del kept, x; torch.cuda.synchronize(); torch.cuda.empty_cache()
+assert plain_segments(False)
+block = torch.zeros(64 << 20, device=d)
+assert any(s["is_expandable"] for s in torch.cuda.memory_snapshot()) and not bool(block.any())
+print("ok")""")
+
+
+@pytest.mark.parametrize("program", [PROGRAM, SCRATCH, START], ids=["side streams", "prompt scratch", "start"])
 def test_first_writes_beside_copies(program):
     env = {**os.environ, "PYTORCH_ALLOC_CONF": "expandable_segments:True"}
     for _ in range(3):

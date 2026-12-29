@@ -56,3 +56,47 @@ def test_fused_writes_match_the_three_launches(tokens, heads, by_head):
     assert torch.equal(slab_a.view(torch.int16), slab_b.view(torch.int16))
     assert torch.equal(qa.view(torch.int16), qb.view(torch.int16))
     assert torch.equal(ring_a.view(torch.int16), ring_b.view(torch.int16))
+
+
+@pytest.mark.parametrize("requests", [1, 2, 4, 6])
+@pytest.mark.parametrize("rows,capacity", [(1, 4), (1, 8), (2, 8), (3, 8), (5, 8), (6, 12), (9, 12)])
+@pytest.mark.parametrize("seed", range(3))
+def test_pooling_in_the_same_launch(requests, rows, capacity, seed):
+    """FREETOKEN_QSA_FUSED_POOL: with ``pool`` the launch leaves what qsa_compress_groups then qsa_index_writes leave,
+    up to the most rows a request (capacity - ratio + 1), from the start of a conversation on."""
+    from freetoken.kernel.triton.qsa import qsa_compress_groups, qsa_index_writes
+
+    dev, bf, ratio, head_dim, heads = "cuda", torch.bfloat16, 4, 128, 4
+    g = torch.Generator(device=dev).manual_seed(1000 * seed + 10 * rows + requests)
+    rand = lambda *s: torch.randn(*s, generator=g, device=dev).to(bf)
+    tokens, ring_blocks = requests * rows, 8
+    start = torch.randint(0, 9 if seed == 0 else 5000, (requests,), generator=g, device=dev)
+    positions = (start[:, None] + torch.arange(rows, device=dev)).reshape(-1).to(torch.int32)
+    token_to_req = torch.arange(requests, device=dev).repeat_interleave(rows).to(torch.int32)
+    query_start = (torch.arange(requests + 1, device=dev) * rows).to(torch.int32)
+    ring_of = torch.randperm(ring_blocks, generator=g, device=dev)[:requests].to(torch.int32)
+    ring_rows = ring_of[token_to_req.long()] * capacity + positions % capacity
+    raw = rand(tokens, 5 * head_dim)[:, 4 * head_dim:]  # read in place from the projection's row
+    q = rand(tokens, 5 * head_dim)[:, : heads * head_dim].view(tokens, heads, head_dim)
+    k_w, q_w = rand(head_dim), rand(head_dim)
+    cos_sin = torch.randn(8192, 64, generator=g, device=dev)
+    slab_rows = 4096
+    dest = torch.where(positions % ratio == ratio - 1, token_to_req * 512 + positions % 2048 // ratio,
+                       slab_rows + ring_of[token_to_req.long()]).to(torch.int32)
+    ring0 = rand(ring_blocks, capacity, head_dim)
+
+    def run(fused: bool):
+        ring, slab = ring0.clone(), torch.zeros(slab_rows + ring_blocks, head_dim, dtype=bf, device=dev)
+        pooled = torch.zeros(tokens, head_dim, dtype=bf, device=dev)
+        first = torch.zeros(tokens, dtype=torch.int32, device=dev)
+        q_out = torch.zeros(tokens * heads, head_dim, dtype=bf, device=dev)
+        args = (ring_of, token_to_req, query_start, positions, ratio)
+        if not fused:
+            qsa_compress_groups(raw, ring, *args, pooled, first)
+        qsa_index_writes(pooled, first, cos_sin, k_w, slab, dest, q, positions, cos_sin, q_w, q_out, heads, ring,
+                         ring_rows, raw, 1e-6, pool=(*args, first) if fused else None)
+        return pooled, first, slab[:slab_rows], q_out, ring  # past them: the rows of the groups still open, never read
+
+    for i in range(3):  # a race would not show every time
+        for a, b in zip(run(False), run(True)):
+            assert torch.equal(a.view(torch.int16) if a.dtype is bf else a, b.view(torch.int16) if b.dtype is bf else b)

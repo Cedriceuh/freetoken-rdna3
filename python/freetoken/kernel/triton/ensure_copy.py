@@ -18,6 +18,8 @@ import triton
 import triton.language as tl
 from flashlib.kernels.slot_cache.triton.lru_ensure import _STREAMING_MAX_K, _STREAMING_THRESHOLD, _num_warps_for
 
+from freetoken.kernel.no_spill import ENABLED as NO_SPILL
+
 ENABLED = os.environ.get("FREETOKEN_MOE_ENSURE_COPY", "1") == "1"
 # FREETOKEN_MOE_ENSURE_COPIERS (default 8): copier programs a bank part, each the misses i = slice (mod 8), so that the
 # misses' small rows cross PCIe at once instead of one round trip after another (1: one copier a part, every miss)
@@ -168,6 +170,11 @@ def _ensure_copy_kernel(query_ptr, slot_of_id_ptr, id_of_slot_ptr, lru_usage_ptr
             tl.atomic_xchg(sync_ptr, 0, sem="relaxed", scope="gpu")
 
 
+def warps_for(k: int, block_c: int) -> int:
+    """flashlib's warps; past 128 routes its [K, K] dedup then spills 64-936 bytes a lane on RDNA3, but at 32 warps."""
+    return 32 if NO_SPILL and k > 128 else _num_warps_for(block_c)
+
+
 def supported(query: torch.Tensor, id_of_slot: torch.Tensor) -> bool:
     """Shapes lru_ensure serves with its sequential strategy (the one this kernel carries)."""
     k, num_cached = query.numel(), id_of_slot.numel()
@@ -193,7 +200,7 @@ def ensure_copy(query: torch.Tensor, slot_of_id: torch.Tensor, id_of_slot: torch
         id_base, dst_base, src_base, feat, sync, BLOCK_K=triton.next_power_of_2(k), BLOCK_C=block_c,
         USAGE_MAX=torch.iinfo(lru_usage.dtype).max, COPIERS=copiers, BPB=_BLOCKS_PER_BANK, CHUNK=_CHUNK,
         SLICES=_COPY_SLICES, PER_SLICE=max(nb * _BLOCKS_PER_BANK, 1), STRIPES=stripes,
-        SLOT_BITS=max(block_c.bit_length() - 1, 1), HIT_BONUS=_HIT_BONUS, num_warps=_num_warps_for(block_c))
+        SLOT_BITS=max(block_c.bit_length() - 1, 1), HIT_BONUS=_HIT_BONUS, num_warps=warps_for(k, block_c))
 
 
-__all__ = ["ENABLED", "ensure_copy", "supported"]
+__all__ = ["ENABLED", "ensure_copy", "supported", "warps_for"]

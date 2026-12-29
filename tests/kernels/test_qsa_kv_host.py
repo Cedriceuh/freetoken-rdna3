@@ -120,6 +120,25 @@ def test_stage_selected_falls_back_to_whole_pages() -> None:
     assert torch.equal(dk[hit], k[hit]) and torch.equal(dv[hit], v[hit]) and not dk[~hit].any()
 
 
+@pytest.fixture(params=["triton", "native"])
+def heads(request, monkeypatch) -> int:
+    """The query heads of a decode cache test: 12 for the Triton kernel, 8 for the native one (FREETOKEN_QSA_NATIVE=3),
+    which must then take every call."""
+    from freetoken.kernel import qsa_prefill, qsa_step
+
+    if request.param == "triton":
+        monkeypatch.setattr(qsa_prefill, "LEVEL", 0)
+        yield 12
+        return
+    if not qsa_prefill.available():
+        pytest.skip("needs a gfx11 GPU")
+    calls, attend = [], qsa_step.attend
+    monkeypatch.setattr(qsa_prefill, "LEVEL", 3)
+    monkeypatch.setattr(qsa_step, "attend", lambda *a: (calls.append(a[7] is not None), attend(*a))[1])
+    yield 8
+    assert any(calls) and not all(calls)  # with the cache, and the reference without it
+
+
 def _decode_cache_case(seed: int, requests: int = 3, cap: int = 8192):
     """Host-mapped K/V over a shuffled page pool, two decoding requests in table rows 0 and 2 (the attention's block
     table: the batch's rows of ``table``), and one layer's decode cache (attend.py DecodeCache) for ``requests`` table
@@ -165,7 +184,7 @@ def _decode_selection(g, lens, base, rows):
 
 
 @pytest.mark.parametrize("seed", [0, 1])
-def test_decode_cache_same_bits_over_calls(seed: int) -> None:
+def test_decode_cache_same_bits_over_calls(seed: int, heads: int) -> None:
     """FREETOKEN_QSA_DECODE_CACHE: 24 decode calls of two requests (3 rows each, overlapping selections), the newest
     tokens' K/V rewritten every call (rejected drafts), request slot 2 and its pages handed to another request at
     call 12 with the prefill's invalidation: every output has the uncached kernel's bits, and without the
@@ -197,7 +216,7 @@ def test_decode_cache_same_bits_over_calls(seed: int) -> None:
             swap = torch.rand(512, generator=g) < 0.3
             base[r][swap] = torch.randint(0, (lens[r] - 3) // 4, (int(swap.sum()),), generator=g)
         idx = _decode_selection(g, lens, base, rows).to(dev)
-        q = torch.randn(idx.shape[0], 12, 256, generator=g).bfloat16().to(dev)
+        q = torch.randn(idx.shape[0], heads, 256, generator=g).bfloat16().to(dev)
         dc.seq_lens.copy_(torch.tensor(lens, dtype=torch.int32))
         bt = table[dc.ring.long()]
         want = qsa_sparse_paged_attention(q, k, v, idx, bt, t2r, decode=True, kv_host=True)
@@ -217,7 +236,7 @@ def test_decode_cache_same_bits_over_calls(seed: int) -> None:
     assert filled > 6000  # the cache held more than both requests' last selections
 
 
-def test_decode_cache_in_a_graph_same_bits() -> None:
+def test_decode_cache_in_a_graph_same_bits(heads: int) -> None:
     """The fill and the cached attention captured once and replayed over changing selections and lengths (as a decode
     graph is): the uncached kernel's bits every replay; a capacity close to a call's tokens, so slots are reused
     within a few calls and some tokens find none."""
@@ -230,7 +249,7 @@ def test_decode_cache_in_a_graph_same_bits() -> None:
     base = [torch.randperm(3700, generator=g)[:512] for _ in lens]
     t2r = torch.repeat_interleave(torch.arange(2, dtype=torch.int32), rows).to(dev)
     idx = _decode_selection(g, lens, base, rows).to(dev)
-    q = torch.randn(idx.shape[0], 12, 256, generator=g).bfloat16().to(dev)
+    q = torch.randn(idx.shape[0], heads, 256, generator=g).bfloat16().to(dev)
     out = torch.empty_like(q)
     dc.seq_lens.copy_(torch.tensor(lens, dtype=torch.int32))
 
@@ -258,7 +277,7 @@ def test_decode_cache_in_a_graph_same_bits() -> None:
         assert torch.equal(out, want), f"replay {call}"
 
 
-def test_decode_cache_with_a_slab_past_2gb() -> None:
+def test_decode_cache_with_a_slab_past_2gb(heads: int) -> None:
     """K/V views of one storage past 2 GB (as the host slab of every layer is) next to the cache's own buffers: the
     kernels compile (no pointer-range hint on the slab, one on the cache) and give the uncached bits."""
     from freetoken.kernel.triton.qsa import qsa_sparse_paged_attention
@@ -276,13 +295,13 @@ def test_decode_cache_with_a_slab_past_2gb() -> None:
     dc.seq_lens.copy_(torch.tensor(lens, dtype=torch.int32))
     for call in range(3):
         idx = _decode_selection(g, lens, base, 2).to(dev)
-        q = torch.randn(idx.shape[0], 12, 256, generator=g).bfloat16().to(dev)
+        q = torch.randn(idx.shape[0], heads, 256, generator=g).bfloat16().to(dev)
         want = qsa_sparse_paged_attention(q, k, v, idx, table, t2r, decode=True, kv_host=True)
         got = qsa_sparse_paged_attention(q, k, v, idx, table, t2r, decode=True, kv_host=True, dcache=dc)
         assert torch.equal(got, want), f"call {call}"
 
 
-def test_decode_cache_after_a_page_repointed() -> None:
+def test_decode_cache_after_a_page_repointed(heads: int) -> None:
     """The prefix cache can point a decoding request's pages at the tree's copy of the same tokens (no prefill in
     between): the cache must then read the new pages, not keep the rows it read from the old ones."""
     from freetoken.kernel.triton.qsa import qsa_sparse_paged_attention
@@ -294,7 +313,7 @@ def test_decode_cache_after_a_page_repointed() -> None:
     t2r = torch.repeat_interleave(torch.arange(2, dtype=torch.int32), rows).to(dev)
     dc.seq_lens.copy_(torch.tensor(lens, dtype=torch.int32))
     idx = _decode_selection(g, lens, base, rows).to(dev)
-    q = torch.randn(idx.shape[0], 12, 256, generator=g).bfloat16().to(dev)
+    q = torch.randn(idx.shape[0], heads, 256, generator=g).bfloat16().to(dev)
     bt = table[dc.ring.long()]
     qsa_sparse_paged_attention(q, k, v, idx, bt, t2r, decode=True, kv_host=True, dcache=dc)  # fills the cache
     # request 0's first 100 logical pages now point at unused pages holding other K/V (perm[800:] are free)

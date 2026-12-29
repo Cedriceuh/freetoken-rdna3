@@ -121,6 +121,29 @@ def test_ram_cache_serves_rows_read_before_bitwise(tmp_path, use_io_uring):
     assert small.cache_rows == 16 and make(0).cache_rows == 0
 
 
+def test_table_in_ram_serves_the_disks_rows(tmp_path):
+    # extents of two files at unaligned offsets, out of order
+    per = 5000
+    table = _table(3 * per, seed=9)
+    (tmp_path / "a").write_bytes(b"h" * 123 + table[2 * per :].numpy().tobytes() + table[:per].numpy().tobytes())
+    (tmp_path / "b").write_bytes(b"h" * 4099 + table[per : 2 * per].numpy().tobytes())
+    geometry = dict(paths=[str(tmp_path / "a"), str(tmp_path / "b")], extent_file=[0, 1, 0],
+                    extent_base=[123 + per * ROW_BYTES, 4099, 123], rows_per_extent=per, row_bytes=ROW_BYTES, row_stride=ROW_BYTES)
+    store, held = _row_store.RowStore(**geometry, cache_rows=1024), _row_store.TableMap(**geometry)
+    store.use_map(held)
+    many = torch.randint(0, 3 * per, (9000,), dtype=torch.int64, generator=torch.Generator().manual_seed(10))
+    assert not held.ready and torch.equal(_stage(store, many), table[many])  # from the disk until it is loaded
+    held.load()
+    assert held.ready and held.bytes >= 3 * per * ROW_BYTES
+    hits = store.cache_hits
+    assert torch.equal(_stage(store, many), table[many]) and store.cache_hits == hits
+    assert torch.equal(_stage(store, many[:7], dst_stride=ROW_BYTES + 8)[:, :ROW_BYTES], table[many[:7]])
+    with pytest.raises(IndexError):
+        _stage(store, torch.tensor([3 * per], dtype=torch.int64))
+    with pytest.raises(RuntimeError, match="past its file"):
+        _row_store.TableMap(**{**geometry, "extent_base": [124 + per * ROW_BYTES, 4099, 123]})
+
+
 def test_geometry_and_bounds_are_checked_up_front(tmp_path):
     table = _table(64, seed=3)
     path = tmp_path / "t.bin"

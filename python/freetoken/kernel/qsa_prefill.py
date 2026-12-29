@@ -12,7 +12,8 @@ from freetoken.utils.arch import get_rocm_gfx_arch
 
 from .utils import load_jit
 
-# FREETOKEN_QSA_NATIVE (default 0): 1 for prompt reads, 2 for decode steps too
+# FREETOKEN_QSA_NATIVE (default 0): 1 for prompt reads, 2 for decode steps too (K/V in VRAM), 3: decode steps through
+# kernel/qsa_step.py, wherever the K/V is
 LEVEL = int(os.environ.get("FREETOKEN_QSA_NATIVE", "0"))
 # waves a (row, K/V head): 8 below this many programs, 4 from it on (1,376 rows after 23k tokens 0.89 against 1.19 ms,
 # 4,096 rows 2.80 against 2.92 on a 7900 XT)
@@ -28,7 +29,8 @@ def available() -> bool:
 
 @lru_cache(maxsize=None)
 def _module():
-    return load_jit("qsa_prefill", "v3", cuda_files=["qsa_prefill.cuh"], cuda_wrappers=[("run", "&QsaPrefill::run")])
+    return load_jit("qsa_prefill", "v5", cuda_files=["qsa_ops.cuh", "qsa_prefill.cuh"],
+                    cuda_wrappers=[("run", "&QsaPrefill::run")])
 
 
 def supports(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> bool:

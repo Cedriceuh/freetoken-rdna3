@@ -99,6 +99,7 @@ struct CopyQueue {
     };
     std::vector<hsa_signal_t> go, done;
     int64_t next_go = 0, next_done = 0;
+    std::atomic<int64_t> reported{0};  // `done` signals the report thread has seen end, in the order they were taken
     std::mutex mutex;
     std::condition_variable wake;
     std::deque<Report> reports;
@@ -156,6 +157,13 @@ struct CopyQueue {
         return s;
     }
 
+    // The next signal of `done`, once its last end is reported too: armed again before the report thread has read it, that
+    // thread would wait for the new copy, which can depend on a flag it has not raised yet
+    hsa_signal_t take_done(hsa_signal_value_t value) {
+        while (reported.load(std::memory_order_acquire) <= next_done - kSignals) nap();
+        return take(done, next_done, value);
+    }
+
     void loop() {
         prctl(PR_SET_NAME, "copy-report");
         prctl(PR_SET_TIMERSLACK, 1000);
@@ -179,6 +187,7 @@ struct CopyQueue {
                 std::abort();  // a stream waits for the flag: nothing after it may run on missing bytes
             }
             __atomic_store_n(r.flag, r.value, __ATOMIC_RELEASE);
+            reported.fetch_add(1, std::memory_order_release);
         }
     }
 
@@ -278,6 +287,7 @@ struct OrderedCopy {
                 pieces.push_back({d[i] + off, s[i] + off, b[i] - off < step ? b[i] - off : step});
         const int64_t n = static_cast<int64_t>(pieces.size());
         RuntimeCheck(n > 0 && (each == 0 || n == copies), "ordered copy: an empty copy");
+        RuntimeCheck(n < CopyQueue::kSignals / 2, "ordered copy: too many copies in one call");
         hsa_signal_t go = q->last_go = q->take(q->go, q->next_go, 1);
         auto launch = LaunchKernel(1, 1, anchor.device());
         launch(copy_go_kernel, const_cast<int64_t*>(reinterpret_cast<const volatile int64_t*>(
@@ -288,7 +298,7 @@ struct OrderedCopy {
         hsa_signal_t done{0}, deps[2] = {go, go};
         for (int64_t i = 0; i < n; ++i) {
             if (each || i == 0) {
-                done = q->take(q->done, q->next_done, each ? 1 : n);
+                done = q->take_done(each ? 1 : n);
                 reports.push_back({done, static_cast<uint64_t>(first + i), q->flag});
             }
             if (beside != 0 && i % kGroup == 0) {
@@ -322,17 +332,17 @@ struct OrderedCopy {
         q->messages.push_back({q->last_go, reinterpret_cast<const uint64_t*>(read), static_cast<uint64_t>(last)});
     }
 
-    // Both ways of a two-rank message on one engine, piece by piece: `out` (VRAM) to `mine` (host), and `theirs` (host)
+    // Both ways of a two-rank message on one engine (or the way in on `engine_in`, if it is not 0), piece by piece: `out` (VRAM) to `mine` (host), and `theirs` (host)
     // to `into` (VRAM) once the host flag `ready` counts the other rank's piece; no kernel reads the bus, so the running
     // one keeps its waves. The pieces sent are counted in this queue's flag, the pieces read in the host flag `read`, both
     // from `base` on. Everything waits for the current stream's work, and for `after` as in copy()
     static void swap(int64_t handle, tvm::ffi::TensorView anchor, int64_t mine, int64_t out, int64_t into, int64_t theirs,
                      int64_t bytes_out, int64_t bytes_in, int64_t piece, int64_t base, int64_t ready, int64_t read, int64_t after,
-                     int64_t engine) {
+                     int64_t engine, int64_t engine_in) {
         using namespace host;
         auto* q = reinterpret_cast<CopyQueue*>(handle);
         const int64_t n = ((bytes_out > bytes_in ? bytes_out : bytes_in) + piece - 1) / piece;
-        RuntimeCheck(n > 0, "ordered copy: an empty message");
+        RuntimeCheck(n > 0 && 2 * n < CopyQueue::kSignals, "ordered copy: an empty message, or too many pieces");
         hsa_signal_t go = q->last_go = q->take(q->go, q->next_go, 1);
         auto launch = LaunchKernel(1, 1, anchor.device());
         launch(copy_go_kernel, const_cast<int64_t*>(reinterpret_cast<const volatile int64_t*>(
@@ -344,7 +354,7 @@ struct OrderedCopy {
             const int64_t bytes = sends ? bytes_out : bytes_in, off = i * piece < bytes ? i * piece : 0;
             const size_t size = i * piece >= bytes ? 16 : static_cast<size_t>(bytes - off < piece ? bytes - off : piece);
             hsa_signal_t deps[2] = {go, go};
-            hsa_signal_t done = q->take(q->done, q->next_done, 1);
+            hsa_signal_t done = q->take_done(1);
             const uint64_t count = static_cast<uint64_t>(base + i + 1);
             if (!sends) {
                 deps[1] = q->take(q->go, q->next_go, 1);
@@ -354,7 +364,7 @@ struct OrderedCopy {
             const auto err = q->hsa.copy_on(reinterpret_cast<void*>((sends ? mine : into) + off), sends ? q->cpu : q->gpu,
                                             reinterpret_cast<const void*>((sends ? out : theirs) + off), sends ? q->gpu : q->cpu,
                                             size, sends ? 1 : 2, deps, done,
-                                            static_cast<hsa_amd_sdma_engine_id_t>(engine), false);
+                                            static_cast<hsa_amd_sdma_engine_id_t>(sends || engine_in == 0 ? engine : engine_in), false);
             RuntimeCheck(err == HSA_STATUS_SUCCESS, "ordered copy: hsa_amd_memory_async_copy_on_engine failed");
         };
         // a piece comes in behind the next one out: its wait on the other rank is over by then

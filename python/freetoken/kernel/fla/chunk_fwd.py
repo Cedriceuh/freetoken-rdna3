@@ -13,6 +13,7 @@ from freetoken.kernel.fla.utils import (
     is_tf32_supported,
 )
 from freetoken.kernel.fla.wy_fast import recompute_w_u_fwd
+from freetoken.kernel.no_spill import ENABLED as NO_SPILL
 
 # TF32 for the block-merge dot products (16x16 matmuls) is safe and ~2x faster on SM90.
 # The numerically sensitive forward-substitution uses scalar ops, not tl.dot.
@@ -31,8 +32,8 @@ else:
 @triton.autotune(
     configs=[
         triton.Config({"BK": BK}, num_warps=num_warps)
-        for BK in [32, 64]
-        for num_warps in [1, 2, 4]
+        for BK in ([32] if NO_SPILL else [32, 64])
+        for num_warps in ([4, 8] if NO_SPILL else [1, 2, 4])  # the others spill 96-1,344 bytes a lane on RDNA3
     ],
     key=["H", "Hg", "K", "BC"],
     **autotune_cache_kwargs,

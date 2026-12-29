@@ -8,7 +8,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from freetoken.distributed import DistributedInfo
-from freetoken.utils import init_logger, limit_torch_threads, prime_streams
+from freetoken.utils import init_logger, limit_torch_threads, plain_segments, prime_streams
 
 if TYPE_CHECKING:
     from .args import ServerArgs
@@ -82,7 +82,9 @@ def _run_scheduler(args: ServerArgs, ack_queue: mp.Queue[str]) -> None:
 
     with torch.inference_mode():
         try:
+            plain_segments(True)
             scheduler = Scheduler(args)
+            plain_segments(False)
             scheduler.map_prompt_memory()
             prime_streams()
             scheduler.sync_all_ranks()

@@ -64,8 +64,8 @@ warning, report the machine: kernel version, cards, the lines from the log.
   that code on a streamed request): a card had less
   VRAM left than a whole prefill chunk takes (1.2 GiB for 16,384 tokens), usually because a program started beside the
   server took some on the card that drives the display. The server reads the prompt in smaller chunks (slower: 38k
-  tokens in 14 s instead of 10.6 with 1.3 GiB taken, ~400 tok/s in chunks of 256 with 2.1 GiB taken) and refuses it
-  under 288 MiB instead of running out of memory; full chunks come back when the VRAM does. The line names what is left
+  tokens in 14 s instead of 10.6 with 1.3 GiB taken, ~400 tok/s in chunks of 256 with 2.1 GiB taken). Under 288 MiB it
+  waits up to 60 s for the VRAM to come back (`FREETOKEN_PREFILL_VRAM_WAIT_S`), then refuses the prompt; full chunks come back when the VRAM does. The line names what is left
   and what is held outside the server ([options-internals.md](options-internals.md#vram-a-prompt-may-take)). If it
   shows from the first prompt on with nothing else running, lower `--memory-ratio`.
 - On ROCm the torch allocator is capped 512 MiB short of the card (`FREETOKEN_VRAM_MARGIN_MIB`; the log's `VRAM at
@@ -155,7 +155,7 @@ when it stops.
 
 Seen once with Qwen3.8-Flash-Next NVFP4 on one card with `--no-mtp`. `sudo dmesg` then shows `sq_intr: error` lines from `amdgpu` and
 no page fault. Stop the server and start it again; the same command then ran normally. The cause is not known
-([journey.md](journey.md#70-still-open)).
+([journey.md](journey.md#72-still-open)).
 
 ## The server stops answering and one card's VRAM empties
 

@@ -12,7 +12,8 @@ import torch
 import triton
 import triton.language as tl
 
-from freetoken.kernel import qsa_prefill
+from freetoken.kernel import no_spill as spill
+from freetoken.kernel import qsa_prefill, qsa_step
 from freetoken.kernel.triton.e4m3_compat import e4m3_u8_to_f32
 from freetoken.kvcache.format import FP8_DS_MLA, NONE, KVFormat
 
@@ -588,6 +589,11 @@ def qsa_sparse_paged_attention(
     if not q.shape[0]:
         return out
 
+    if decode and not (kv_int8 or kv_fp8) and qsa_step.supports(q, k_cache, v_cache, logical_indices):
+        if gate is not None:
+            assert gate.shape == q.shape and gate.dtype == q.dtype and gate.stride(2) == 1
+        done = qsa_step.attend(q, k_cache, v_cache, logical_indices, block_table, token_to_req, gate, dcache, _DC_MARGIN)
+        return done if gate is None else done.view(q.shape[0], -1)
     if (qsa_prefill.LEVEL > (1 if decode else 0) and dcache is None and not (kv_int8 or kv_fp8 or kv_host)
             and out.stride(0) % 8 == 0 and out.stride(1) % 8 == 0 and qsa_prefill.supports(q, k_cache, v_cache)):
         if gate is not None:
@@ -644,6 +650,10 @@ def qsa_sparse_paged_attention(
     if no_spill:
         # with several splits the fp8 rows' scales take registers too: 260 bytes a lane at 16
         block_n = 8 if kv_fp8 and not wide else 16
+    # FREETOKEN_NO_SPILL: the profile's own tiles over 8 warps, one stage, no lookahead
+    keep_tiles = spill.ENABLED and not no_spill and head_dim >= 256 and not (kv_int8 or kv_fp8)
+    if keep_tiles:
+        partial_warps = 8 if wide else 16  # Triton 3.9 spills 100 bytes a lane on the narrow tiles at 8
 
     num_tiles = triton.cdiv(logical_indices.shape[1], block_n)
     # Avoid empty splits when the selection width is smaller than the profile.
@@ -722,9 +732,9 @@ def qsa_sparse_paged_attention(
         KV_INT8=kv_int8,
         KV_FP8=kv_fp8,
         SCALE_GROUPS=scale_groups,
-        PREFETCH_ROWS=wide and _PREFILL_PREFETCH,
+        PREFETCH_ROWS=wide and _PREFILL_PREFETCH and not keep_tiles,
         num_warps=partial_warps,
-        num_stages=(_PREFILL_STAGES if wide else 1 if no_spill else _DECODE_HOST_STAGES if decode and kv_host
+        num_stages=(1 if no_spill or keep_tiles else _PREFILL_STAGES if wide else _DECODE_HOST_STAGES if decode and kv_host
                     else 2),
         **dc,
     )
@@ -753,7 +763,7 @@ def qsa_sparse_paged_attention(
         stride_gate_row=0 if gate is None else gate.stride(0),
         stride_gate_head=0 if gate is None else gate.stride(1),
         HAS_GATE=gate is not None,
-        num_warps=4 if no_spill else 2,  # 68 bytes a lane at 2
+        num_warps=4 if no_spill or (keep_tiles and num_splits > 8) else 2,  # 68 bytes a lane at 2, none at 8 splits
         num_stages=1,
     )
     return out if gate is None else gated

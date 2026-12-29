@@ -240,6 +240,10 @@ The Qwen3.8 vision tower (27 ViT blocks, ~0.45 B parameters) is upstream's, and 
 
 Numbers: [benchmarks.md](benchmarks.md#images---vision-xtx-xt).
 
+Mistral 5 Nano's tower (30 ViT blocks, ~1.7 B parameters) is this build's own and runs the same way: whole on rank 0, streamed
+from RAM, its embeddings broadcast. The text model has no positions to adapt
+([mistral5-nano.md](mistral5-nano.md#images---vision-off-by-default)).
+
 ## EXL3 checkpoints
 
 [exllamav3](https://github.com/turboderp-org/exllamav3)'s EXL3 format is read directly: a variant of QTIP where each

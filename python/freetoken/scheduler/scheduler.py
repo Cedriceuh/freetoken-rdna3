@@ -52,6 +52,10 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 _DECODE_INTERLEAVE = int(os.environ.get("FREETOKEN_DECODE_INTERLEAVE", "0"))
 _VRAM_STARVED_PASSES = 600
+# FREETOKEN_PREFILL_VRAM_WAIT_S (default 0: refused at once): how long a prompt waits when no card has the VRAM to read
+# one, before the 503. Another program often takes it for a moment only
+_VRAM_WAIT = float(os.environ.get("FREETOKEN_PREFILL_VRAM_WAIT_S", "0") or 0)
+_VRAM_WAIT_ASK = 8  # passes between two questions meanwhile: the answer is a collective, and decode steps go on
 # FREETOKEN_DECODE_INTERLEAVE_LONG=1: the credit follows only a chunk that leaves prompt to read (a long read), so a
 # turn read in one chunk (an agent's tool output) never waits behind other requests' decode steps
 _INTERLEAVE_LONG = os.environ.get("FREETOKEN_DECODE_INTERLEAVE_LONG", "0") == "1"
@@ -189,6 +193,7 @@ class Scheduler(SchedulerIOMixin):
         self._vram_budget_age = 0
         self._vram_pass = 0
         self._vram_starved = 0  # passes in a row without the VRAM for any prefill chunk
+        self._vram_waiting: dict[int, float] = {}  # uid -> guard.clock when its wait for VRAM began
         cap = getattr(self.engine, "vram_cap", None)
         if cap is not None and os.environ.get("FREETOKEN_PREFILL_VRAM_GUARD", "1") != "0":
             tp = config.tp_info
@@ -1168,28 +1173,49 @@ class Scheduler(SchedulerIOMixin):
             self._vram_budget = None  # asked again for the next prompt: the cards moved meanwhile
             return self.prefill_budget
         self._vram_budget_age += 1
-        if self._vram_budget is None or self._vram_budget_age >= 32:
+        if self._vram_budget is None or self._vram_budget_age >= (_VRAM_WAIT_ASK if self._vram_budget == 0 else 32):
             self._vram_budget = guard.budget(self.prefill_budget)
             self._vram_budget_age = 0
+        if self._vram_budget == 0 and _VRAM_WAIT > 0:
+            self._wait_for_vram(guard)
+            return 0
         if self._vram_budget == 0:
             self._vram_starved += 1
             self._refuse_prefills(guard.starved_reason(), give_up=self._vram_starved >= _VRAM_STARVED_PASSES)
             self._vram_budget = None  # a refusal is never kept: the next pass, or the next prompt, asks the cards again
             return 0
         self._vram_starved = 0
+        if _VRAM_WAIT > 0 and self._vram_waiting:
+            waited = guard.clock - min(self._vram_waiting.values())
+            logger.info_rank0(f"VRAM back after {waited:.1f} s: {len(self.prefill_manager.pending_list)} prompt(s) go on")
+            self._vram_waiting.clear()
         return min(self._vram_budget, self.prefill_budget)
 
-    def _refuse_prefills(self, reason: str, give_up: bool) -> None:
+    def _wait_for_vram(self, guard: PrefillVramGuard) -> None:
+        """FREETOKEN_PREFILL_VRAM_WAIT_S: every pending prompt keeps its place until it has waited that long, on the clock
+        the ranks agreed on with the answer (a rank's own clock would let them refuse different prompts)."""
+        waiting, uids = self._vram_waiting, [p.uid for p in self.prefill_manager.pending_list]
+        new = [uid for uid in uids if uid not in waiting]
+        if new:
+            waiting.update(dict.fromkeys(new, guard.clock))
+            logger.warning_rank0(f"{len(new)} prompt(s) wait up to {_VRAM_WAIT:g} s for VRAM: {guard.starved_reason()}")
+        late = [uid for uid in uids if guard.clock - waiting[uid] >= _VRAM_WAIT]
+        for uid in late:
+            del waiting[uid]
+        self._refuse_prefills(guard.starved_reason(), give_up=False, late=late)
+
+    def _refuse_prefills(self, reason: str, give_up: bool, late: list[int] | None = None) -> None:
         """No card has the VRAM for a prefill chunk: the prompts not started get an error now (a forward that runs out of
         memory would end the rank and every request with it); one already read in part waits for the VRAM to come back,
-        _VRAM_STARVED_PASSES scheduling passes at most (~30 s on an otherwise idle server), then gets the error too."""
+        _VRAM_STARVED_PASSES scheduling passes at most (~30 s on an otherwise idle server), then gets the error too.
+        ``late``: the prompts to refuse instead, those that waited FREETOKEN_PREFILL_VRAM_WAIT_S."""
         pending = self.prefill_manager.pending_list
-        refused = [p.uid for p in pending if p.chunked_req is None or give_up]
+        refused = late if late is not None else [p.uid for p in pending if p.chunked_req is None or give_up]
+        for p in [p for p in pending if p.chunked_req is not None and p.uid in refused]:
+            # as a client's abort: the chunks already read give their pages and slots back
+            self._process_one_msg(AbortBackendMsg(uid=p.uid))
+            self._pending_abort_acks.discard(p.uid)
         if give_up:
-            for p in [p for p in pending if p.chunked_req is not None]:
-                # as a client's abort: the chunks already read give their pages and slots back
-                self._process_one_msg(AbortBackendMsg(uid=p.uid))
-                self._pending_abort_acks.discard(p.uid)
             self._vram_starved = 0
         self.prefill_manager.pending_list = [p for p in self.prefill_manager.pending_list if p.uid not in refused]
         if refused:

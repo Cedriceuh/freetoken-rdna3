@@ -36,9 +36,11 @@ from .torch_utils import (
     maybe_run_parallel,
     note_vram_release_race,
     nvtx_annotate,
+    plain_segments,
     prime_streams,
     release_cached_vram,
     side_stream,
+    starts_plain,
     torch_dtype,
 )
 
@@ -70,9 +72,11 @@ __all__ = [
     "note_vram_release_race",
     "float_dtype_name",
     "nvtx_annotate",
+    "plain_segments",
     "prime_streams",
     "release_cached_vram",
     "side_stream",
+    "starts_plain",
     "aux_stream",
     "if_runs_in_parallel",
     "maybe_run_parallel",

@@ -23,7 +23,7 @@ def _merged(full: torch.Tensor, tp: int, k: int):
     return merge_candidates(torch.cat(packed), tp, k, full.shape[0])
 
 
-@pytest.mark.parametrize("tp,k,vocab,rows", [(2, 1, 248320, 4), (2, 20, 248320, 8), (2, 256, 248320, 3),
+@pytest.mark.parametrize("tp,k,vocab,rows", [(1, 1, 248320, 4), (1, 20, 248320, 1), (1, 20, 248320, 4), (2, 1, 248320, 4), (2, 20, 248320, 8), (2, 256, 248320, 3),
                                              (2, 1, 1001, 5), (3, 40, 30011, 6), (4, 7, 4099, 2)])
 def test_candidates_are_the_rows_top_k(tp, k, vocab, rows):
     g = torch.Generator(device="cuda").manual_seed(tp * 1000 + k)
@@ -185,3 +185,16 @@ def test_draft_head_scores_its_rows_with_the_lm_heads_int8_gemv(tmp_path):
     vals, ids, amax = head.candidates(logits, 5, 2)
     ref_vals, ref_pos = torch.topk(logits.float(), 5, dim=-1)
     assert torch.equal(ids, keep[ref_pos]) and torch.equal(amax, keep[logits.float().argmax(-1)])
+
+
+def test_one_card_draws_from_its_own_candidates():
+    """The LM head of one card gathers nothing: no communicator is asked for."""
+    from freetoken.layers.embedding import ParallelLMHead
+
+    head = ParallelLMHead.__new__(ParallelLMHead)
+    head.__dict__.update(tp_size=1, vocab_range=(0, 30011), num_embeddings=30011, vocab_shards=None)
+    logits = torch.randn(4, 30011, device="cuda", dtype=torch.bfloat16)
+    assert head.gather_full(logits) is logits
+    vals, ids, amax = head.candidates(logits, 20, 4)
+    want = torch.topk(logits.float(), 20, dim=-1)
+    assert torch.equal(vals, want.values) and torch.equal(ids, want.indices) and torch.equal(amax, logits.argmax(-1))

@@ -81,6 +81,32 @@ _streams: list = []
 _primed = False
 
 
+_plain_start = False
+
+
+def plain_segments(on: bool) -> bool:
+    """While the server starts on ROCm, plain segments (FREETOKEN_PLAIN_START, default 1): their call returns once the card
+    sees the pages. Then expandable ones again. False when the allocator's settings are not ours to change."""
+    import torch
+
+    global _plain_start
+    conf = os.environ.get("PYTORCH_ALLOC_CONF") or os.environ.get("PYTORCH_CUDA_ALLOC_CONF") or "expandable_segments:True"
+    if (torch.version.hip is None or conf.replace(" ", "") != "expandable_segments:True"
+            or os.environ.get("FREETOKEN_PLAIN_START", "1") != "1"):
+        return False
+    change = getattr(torch._C, "_accelerator_setAllocatorSettings", None) or torch.cuda.memory._set_allocator_settings
+    try:
+        change(f"expandable_segments:{not on}")
+    except Exception:  # depends on the torch build
+        return False
+    _plain_start = on
+    return True
+
+
+def starts_plain() -> bool:
+    return _plain_start
+
+
 def side_stream(**kwargs):
     """A ``torch.cuda.Stream`` whose first pages are mapped ahead of its use (``prime_streams``)."""
     import torch

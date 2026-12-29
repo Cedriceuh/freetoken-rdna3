@@ -27,12 +27,24 @@ def gdn_prefill_chunk_fla(
     cu_seqlens: torch.Tensor,    # [num_seqs+1] int64
     scale: float,
     return_h: bool = False,
+    prepared: bool = False,
 ) -> torch.Tensor:
     """Chunked gated-delta-rule prefill (the vendored fla kernel): GQA and the q/k l2norm in-kernel, each sequence's
     state read from and written back to ``state_source[indices]`` in place (fresh sequences pre-zeroed by the caller).
     Returns ``o [total, num_v_heads, head_v_dim]``; with ``return_h`` also the per-chunk states
     ``h [1, NT_total, num_v_heads, head_v_dim, head_k_dim]`` (``h[0, boh_i + c]``: the state after ``c * 64`` tokens of
-    sequence ``i``, ``[V, K]``), which the hybrid-radix track snapshots read."""
+    sequence ``i``, ``[V, K]``), which the hybrid-radix track snapshots read. ``prepared``: q and k are l2-normalized and g is
+    summed over its 64-token chunks already (kernel/triton/gdn_prompt.py)."""
+    if prepared:
+        from freetoken.kernel.fla.chunk import CHUNK_SIZE, chunk_gated_delta_rule_fwd
+        from freetoken.kernel.fla.index import prepare_chunk_indices
+
+        starts = cu_seqlens.to(torch.int64)
+        _, o, _, _, h, _ = chunk_gated_delta_rule_fwd(
+            q, k, v, g, beta, scale, state_source, indices.to(torch.int32), starts, prepare_chunk_indices(starts, CHUNK_SIZE),
+            g_summed=True)
+        o = o.to(q.dtype)
+        return (o[0], h) if return_h else o[0]
     from freetoken.kernel.fla import chunk_gated_delta_rule
 
     o, _, h = chunk_gated_delta_rule(
@@ -101,6 +113,10 @@ _SPLIT_OK: dict = {}  # (rows, out, in) -> whether F.linear's rows by blocks equ
 # the check runs a bf16 F.linear: what these methods run at a prefill's row counts (int8: dequantize, then F.linear)
 _CHECKED_METHODS = ("UnquantizedLinearMethod", "Int8WeightOnlyLinearMethod")
 assert _GDN_PREFILL_BLOCK % 64 == 0, "FREETOKEN_GDN_PREFILL_BLOCK must be a multiple of the 64-token chunk"
+# FREETOKEN_GDN_PROMPT (default 0): a prompt's conv with the q / k norms, and its gates with their sum over each 64-token
+# chunk, in two launches (kernel/triton/gdn_prompt.py) instead of ~15 a layer: under ~800 tokens a read waits for the
+# launches. The conv's products are summed in fp32, before rounded to bf16 one by one
+_GDN_PROMPT = os.environ.get("FREETOKEN_GDN_PROMPT", "0") == "1"
 # [(recurrent [layers, states, ...], conv [layers, m-1, reqs, ...])] once allocated. The recurrent states are flat: a
 # step of m rows keeps request b's state after its row j at b * (m - 1) + j, so the buffer holds the most states a
 # step keeps (two requests x 3 with SPEC_BS_DEEP=2, four x 1 past it: 6) instead of requests x (SPEC_M - 1) (12)
@@ -276,6 +292,21 @@ class GatedDeltaNet(BaseOP):
             start += dim
         return outs
 
+    def _prompt_front(self, conv_in, a, b, pool, li: int, fla):
+        """FREETOKEN_GDN_PROMPT: (q, k, v, g, beta) as the delta rule reads them (``prepared``), or None."""
+        d, weight, states = self.head_k_dim, self._conv_weight(), pool.conv_states[li]
+        if not (_GDN_PROMPT and fla.seq_bounds is not None and fla.has_initial_state is not None and d == self.head_v_dim
+                and d & (d - 1) == 0 and conv_in.dtype is torch.bfloat16 and states.stride(2) == 1 and weight.stride(1) == 1
+                and states.shape[2] == weight.shape[1] - 1 and a.stride() == b.stride()):
+            return None
+        from freetoken.kernel.triton import gdn_prompt
+
+        longest = max(y - x for x, y in fla.seq_bounds)
+        q, k, v = gdn_prompt.conv_qkv(conv_in, weight, states, fla.cu_seqlens, fla.cache_indices, fla.has_initial_state,
+                                      longest, self.num_k_heads, self.num_v_heads, d)
+        g, beta = gdn_prompt.gates(a, b, self.A_log, self.dt_bias, fla.cu_seqlens, _chunk_table(fla, a.device))
+        return q, k, v, g, beta
+
     def _conv_decode(self, conv_in: torch.Tensor, table_idx: torch.Tensor, pool) -> torch.Tensor:
         """Single-token causal conv update (fused sgl_kernel) by ``table_idx`` slot;
         updates conv state in place, no host loop -> CUDA-graph capturable.
@@ -404,32 +435,37 @@ class GatedDeltaNet(BaseOP):
                     intermediate_indices=None if inter is None else self._spec_rows[: inter.shape[0]],
                 )
         else:
+            front = self._prompt_front(conv_in, a, b, pool, li, fla)
             # the rows kernel addresses tokens with int32 offsets (token * projection width): past 2^31 the
             # channel-major path, which keeps int64 feature offsets (a forward of ~175k+ tokens; chunks are 16k)
-            if _CONV_ROWS and not _sgl_conv() and (total + 1) * conv_in.stride(0) < 2**31:
-                qf, kf, vf = self._conv_prefill_rows(
-                    conv_in, pool, fla.cu_seqlens, fla.cache_indices, fla.has_initial_state, fla.seq_bounds)
+            if front is not None:
+                q, k, v, g, beta = front
             else:
-                mixed = self._conv_prefill(
-                    conv_in, pool, fla.cu_seqlens, fla.cache_indices, fla.has_initial_state)
-                qf, kf, vf = torch.split(mixed, [self.key_dim, self.key_dim, self.value_dim], dim=-1)
-            # fla chunk handles GQA in-kernel: q/k stay at num_k_heads, v at num_v_heads.
-            q = qf.reshape(1, total, self.num_k_heads, self.head_k_dim).to(dtype)
-            k = kf.reshape(1, total, self.num_k_heads, self.head_k_dim).to(dtype)
-            v = vf.reshape(1, total, self.num_v_heads, self.head_v_dim).to(dtype)
-            g, beta = self._gate_params(a, b)
-            g = g.reshape(1, total, self.num_v_heads)
-            beta = beta.float().reshape(1, total, self.num_v_heads)
+                if _CONV_ROWS and not _sgl_conv() and (total + 1) * conv_in.stride(0) < 2**31:
+                    qf, kf, vf = self._conv_prefill_rows(
+                        conv_in, pool, fla.cu_seqlens, fla.cache_indices, fla.has_initial_state, fla.seq_bounds)
+                else:
+                    mixed = self._conv_prefill(
+                        conv_in, pool, fla.cu_seqlens, fla.cache_indices, fla.has_initial_state)
+                    qf, kf, vf = torch.split(mixed, [self.key_dim, self.key_dim, self.value_dim], dim=-1)
+                # fla chunk handles GQA in-kernel: q/k stay at num_k_heads, v at num_v_heads.
+                q = qf.reshape(1, total, self.num_k_heads, self.head_k_dim).to(dtype)
+                k = kf.reshape(1, total, self.num_k_heads, self.head_k_dim).to(dtype)
+                v = vf.reshape(1, total, self.num_v_heads, self.head_v_dim).to(dtype)
+                g, beta = self._gate_params(a, b)
+                g = g.reshape(1, total, self.num_v_heads)
+                beta = beta.float().reshape(1, total, self.num_v_heads)
+            prepared = front is not None
             # The chunk kernel reads + writes back initial_state[cache_indices] in place;
             # fresh sequences (cached_len==0) must start from a zeroed slot.
             if fla.fresh_state_indices is not None:
                 pool.recurrent_states[li].index_fill_(0, fla.fresh_state_indices, 0.0)
             track = fla.track_dst is not None
             if self._overlap_out(total, fla, dtype):
-                return self._prefill_overlapped(q, k, v, g, beta, pool, li, fla, conv_in, z, track)
+                return self._prefill_overlapped(q, k, v, g, beta, pool, li, fla, conv_in, z, track, prepared)
             if _GDN_PREFILL_BLOCK > 0 and fla.seq_bounds is not None and total > _GDN_PREFILL_BLOCK:
                 core_out, h_rows = _gdn_prefill_blocked(q, k, v, g, beta, pool.recurrent_states[li], fla,
-                                                        self.head_k_dim ** -0.5, track)
+                                                        self.head_k_dim ** -0.5, track, prepared=prepared)
                 if track:
                     self._write_track_snapshot(pool, li, conv_in, None, fla, h_rows=h_rows)
             else:
@@ -437,7 +473,7 @@ class GatedDeltaNet(BaseOP):
                     q, k, v, g, beta,
                     state_source=pool.recurrent_states[li], indices=fla.cache_indices,
                     cu_seqlens=fla.cu_seqlens, scale=self.head_k_dim ** -0.5,
-                    return_h=track,
+                    return_h=track, prepared=prepared,
                 )
                 if track:
                     core_out, h = result
@@ -454,7 +490,7 @@ class GatedDeltaNet(BaseOP):
             # grouped value heads (k-head major) -> tiled (k-head minor), the column order of a GGUF ssm_out
             r = self.num_v_heads // self.num_k_heads
             out = out.view(total, self.num_k_heads, r, self.head_v_dim).transpose(1, 2).reshape(total, -1)
-        return self.out_proj.forward(out)
+        return prefill_hooks.project(self.out_proj, out)
 
 
     def _step(self, x: torch.Tensor, batch, pool, fla) -> torch.Tensor | None:
@@ -491,13 +527,14 @@ class GatedDeltaNet(BaseOP):
 
         return (not self._split_in_proj and not self._out_heads_tiled and pool.verify_scratch is None
                 and pool.max_requests is not None and max(pool.max_requests, requests) <= gdn_step.REQUESTS
+                and max(pool.max_requests, requests) * self.num_k_heads <= gdn_step.PROGRAMS
                 and SPEC_M <= gdn_step.ROWS and pool.num_slots <= 256  # StepTerms.settle packs a slot in 8 bits
                 and all(isinstance(p.quant_method, Int8WeightOnlyLinearMethod) and p.bias is None
                         for p in (self.in_proj, self.out_proj))
                 and self.norm.activation in ("silu", "sigmoid") and self.norm.norm_before_gate and self.norm.group_size is None
                 and self.norm.weight.dtype is torch.bfloat16 and self.conv1d.weight.dtype is torch.bfloat16
                 and x.is_cuda and x.dtype is torch.bfloat16 and x.shape[1] == 2048 and self.conv_kernel_size == 4
-                and self.num_k_heads in (9, 7) and self.num_v_heads == 2 * self.num_k_heads and self.head_k_dim == 128
+                and self.num_k_heads in gdn_step.HEADS and self.num_v_heads == 2 * self.num_k_heads and self.head_k_dim == 128
                 and pool.recurrent_states.dtype is torch.float32 and pool.conv_states.dtype is torch.bfloat16)
 
     def _overlap_out(self, total: int, fla, dtype: torch.dtype) -> bool:
@@ -520,7 +557,7 @@ class GatedDeltaNet(BaseOP):
 
         _SPLIT_OK[key] = agree(_rows_split_equal(total, *key[1:], self.out_proj.weight.device))
 
-    def _prefill_overlapped(self, q, k, v, g, beta, pool, li, fla, conv_in, z, track) -> torch.Tensor:
+    def _prefill_overlapped(self, q, k, v, g, beta, pool, li, fla, conv_in, z, track, prepared=False) -> torch.Tensor:
         """The blocked delta rule with each block's gated norm, output projection and all-reduce started as the block
         finishes (FREETOKEN_GDN_AR_OVERLAP); returns the all-reduced projection."""
         from freetoken.kernel.fla.layernorm_gated import calc_rows_per_block
@@ -535,16 +572,13 @@ class GatedDeltaNet(BaseOP):
             zb = z[a:b] if _FEWER_COPIES else z[a:b].reshape(-1, vd)
             o = self.norm.forward(res.reshape(-1, vd), zb, rows_per_block=rpb).reshape(b - a, -1)
             out[a:b] = self.out_proj.quant_method.apply(self.out_proj, o)
-            works.append(comm.all_reduce_async(out[a:b]))
+            works.append([a, b, comm.all_reduce_async(out[a:b])])
 
         _, h_rows = _gdn_prefill_blocked(q, k, v, g, beta, pool.recurrent_states[li], fla, self.head_k_dim ** -0.5,
-                                         track, block_done=block_done)
+                                         track, block_done=block_done, prepared=prepared)
         if track:
             self._write_track_snapshot(pool, li, conv_in, None, fla, h_rows=h_rows)
-        for work in works:
-            if work is not None:
-                work.wait()
-                prefill_hooks.ASYNC_AR[0] = True
+        prefill_hooks.finish(works)
         return out
 
 
@@ -565,6 +599,16 @@ def _sgl_conv() -> bool:
     return is_sgl_kernel_installed()
 
 
+def _chunk_table(fla, device: torch.device) -> torch.Tensor:
+    """(request, chunk) of every 64-token chunk of the prefill's rows, [n, 2]; built once per forward from the host bounds."""
+    table = getattr(fla, "_chunk_table", None)
+    if table is None:
+        rows = [(i, c) for i, (a, b) in enumerate(fla.seq_bounds) for c in range((b - a + 63) // 64)]
+        table = fla._chunk_table = torch.tensor(rows, dtype=torch.int32, pin_memory=torch.cuda.is_available()).to(
+            device, non_blocking=True)
+    return table
+
+
 def _gdn_blocks(fla, device: torch.device) -> list:
     """(start, end, request, cu_seqlens) per block of each request's prefill rows; built once per forward from the host
     bounds (one pinned non-blocking copy) and shared by every GDN layer."""
@@ -578,7 +622,8 @@ def _gdn_blocks(fla, device: torch.device) -> list:
     return blocks
 
 
-def _gdn_prefill_blocked(q, k, v, g, beta, state: torch.Tensor, fla, scale: float, track: bool, block_done=None):
+def _gdn_prefill_blocked(q, k, v, g, beta, state: torch.Tensor, fla, scale: float, track: bool, block_done=None,
+                         prepared: bool = False):
     """``gdn_prefill_chunk_fla`` over the whole prefill, a block of one request at a time (the state chained through its
     slot); returns (o, the h rows of the track entries or None). ``block_done(start, end, o_block)``: called as each
     block's output is queued (then o is not assembled: None)."""
@@ -594,7 +639,8 @@ def _gdn_prefill_blocked(q, k, v, g, beta, state: torch.Tensor, fla, scale: floa
     o = rows = None
     for j, (a, b, i, cu) in enumerate(blocks):
         res = gdn_prefill_chunk_fla(q[:, a:b], k[:, a:b], v[:, a:b], g[:, a:b], beta[:, a:b], state_source=state,
-                                    indices=fla.cache_indices[i:i + 1], cu_seqlens=cu, scale=scale, return_h=j in want)
+                                    indices=fla.cache_indices[i:i + 1], cu_seqlens=cu, scale=scale, return_h=j in want,
+                                    prepared=prepared)
         if j in want:
             res, h = res
             if rows is None:

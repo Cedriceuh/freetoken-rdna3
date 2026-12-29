@@ -14,10 +14,11 @@ from freetoken.scheduler.scheduler import Scheduler
 
 class FakeGuard:
     def __init__(self, answers):
-        self.answers, self.asked = list(answers), 0
+        self.answers, self.asked, self.clock = list(answers), 0, 100.0
 
     def budget(self, max_tokens):
         self.asked += 1
+        self.clock += 1.0
         return min(self.answers.pop(0) if len(self.answers) > 1 else self.answers[0], max_tokens)
 
     def starved_reason(self):
@@ -27,7 +28,7 @@ class FakeGuard:
 def _stub(guard, pending, decoding=False):
     sent, aborted = [], []
     stub = SimpleNamespace(
-        _vram_guard=guard, _vram_budget=None, _vram_budget_age=0, _vram_starved=0, prefill_budget=16384,
+        _vram_guard=guard, _vram_budget=None, _vram_budget_age=0, _vram_starved=0, _vram_waiting={}, prefill_budget=16384,
         prefill_manager=SimpleNamespace(pending_list=list(pending)),
         decode_manager=SimpleNamespace(runnable=decoding),
         send_result=sent.extend, _pending_abort_acks=set(),
@@ -40,7 +41,8 @@ def _stub(guard, pending, decoding=False):
         stub._pending_abort_acks.add(msg.uid)
 
     stub._process_one_msg = process
-    stub._refuse_prefills = lambda reason, give_up: Scheduler._refuse_prefills(stub, reason, give_up)
+    stub._refuse_prefills = lambda *a, **k: Scheduler._refuse_prefills(stub, *a, **k)
+    stub._wait_for_vram = lambda g: Scheduler._wait_for_vram(stub, g)
     return stub, sent, aborted
 
 
@@ -101,3 +103,35 @@ def test_the_wait_ends_when_the_vram_comes_back(monkeypatch):
     stub, sent, _ = _stub(guard, [_req(1, started=True)])
     assert Scheduler._prefill_budget_now(stub) == 0 and stub._vram_starved == 1
     assert Scheduler._prefill_budget_now(stub) == 4096 and stub._vram_starved == 0 and not sent
+
+
+def _passes(stub, n):
+    return [Scheduler._prefill_budget_now(stub) for _ in range(n)]
+
+
+def test_with_a_wait_every_prompt_keeps_its_place_until_the_vram_is_back(monkeypatch):
+    monkeypatch.setattr(sched.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(sched, "_VRAM_WAIT", 10.0)
+    guard = FakeGuard([0, 0, 0, 4096])
+    stub, sent, aborted = _stub(guard, [_req(1, started=True), _req(2)])
+    ask = sched._VRAM_WAIT_ASK
+    assert _passes(stub, 3 * ask) == [0] * (3 * ask) and guard.asked == 3  # not a collective at every decode step
+    assert _passes(stub, 1) == [4096]
+    assert not sent and not aborted and not stub._vram_waiting
+    assert [p.uid for p in stub.prefill_manager.pending_list] == [1, 2]
+
+
+def test_each_prompt_is_refused_after_its_own_wait(monkeypatch):
+    monkeypatch.setattr(sched.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(sched, "_VRAM_WAIT", 3.0)
+    stub, sent, aborted = _stub(FakeGuard([0]), [_req(1, started=True)])
+    ask = sched._VRAM_WAIT_ASK
+    _passes(stub, 2 * ask)  # asked twice: one second of the fake clock
+    stub.prefill_manager.pending_list.append(_req(2))
+    _passes(stub, ask)
+    assert aborted == [] and not sent  # 1 has waited two seconds, 2 none
+    _passes(stub, ask)
+    assert aborted == [1] and [(m.uid, m.code) for m in sent] == [(1, "insufficient_vram")]
+    assert [p.uid for p in stub.prefill_manager.pending_list] == [2]
+    _passes(stub, 3 * ask)
+    assert [m.uid for m in sent] == [1, 2] and not stub.prefill_manager.pending_list and not stub._vram_waiting

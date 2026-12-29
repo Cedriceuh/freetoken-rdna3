@@ -25,6 +25,9 @@ Env:
   FREETOKEN_PREFILL_EXPERTS_YIELD=0    with "out": they no longer pause while the caller waits for a message
   FREETOKEN_DMA_ALLREDUCE_MIN_KB       smallest message taken (default 20480: a 4096-token block); smaller ones stay on
                                        RCCL / the host path (a short prefill streams its experts over PCIe meanwhile)
+  FREETOKEN_DMA_ALLREDUCE_SMALL_KB     with "1" (default 0: off): the messages from this size up to MIN_KB go both ways at
+                                       once, each way on a copy engine of its own, in pieces of SMALL_PIECE_KB (1024):
+                                       a short prompt's, where no expert crosses PCIe meanwhile
   FREETOKEN_DMA_ALLREDUCE_SLOT_MB      largest message (default 80: a 16k-token chunk of hidden 2560 in bf16)
   FREETOKEN_DMA_ALLREDUCE_PIECE_KB     piece size (default 8192); the VRAM ring holds 4 pieces
 """
@@ -85,13 +88,19 @@ def _check(err: int, what: str) -> None:
 
 
 class _Done:
-    """``wait()``: the current stream waits for the sum (the all_reduce_async handle)."""
+    """``wait()``: the current stream waits for the sum (the all_reduce_async handle). ``parts``: an event a piece."""
 
-    def __init__(self, event: torch.cuda.Event) -> None:
-        self.event = event
+    def __init__(self, event: torch.cuda.Event, parts: list | None = None, piece: int = 0, size: int = 0) -> None:
+        self.event, self.parts, self.piece, self.size = event, parts, piece, size
 
     def wait(self) -> None:
         torch.cuda.current_stream().wait_event(self.event)
+
+    def wait_part(self, num: int, of: int) -> None:
+        """The current stream waits for the first ``num`` of ``of`` equal rows of the message only."""
+        if self.parts is None:
+            return self.wait()
+        torch.cuda.current_stream().wait_event(self.parts[(self.size // of * num - 1) // self.piece])
 
 
 class DmaAllReduce:
@@ -159,6 +168,12 @@ class DmaAllReduce:
             self._zero = torch.zeros(1, dtype=torch.int64, device=device)
         else:
             self._ring = torch.empty(_RING * self.piece, dtype=torch.uint8, device=device)
+        self.small_bytes = 0 if self._shader_in else int(os.environ.get("FREETOKEN_DMA_ALLREDUCE_SMALL_KB", "0")) << 10
+        if self.small_bytes:
+            self.small_piece = int(os.environ.get("FREETOKEN_DMA_ALLREDUCE_SMALL_PIECE_KB", "1024")) << 10
+            self._sender, self._experts = OrderedCopier(self._host + self.rank * 64), None
+            self._small_slot = [int(dev.value) + _HDR + r * self.slot_bytes for r in range(2)]  # the copy engines' addresses
+            self._stage = torch.empty(self.min_bytes, dtype=torch.uint8, device=device)
         self._pieces = 0  # pieces each rank has sent so far: the same count on both ranks
         dist.barrier(group=cpu_group)
 
@@ -178,11 +193,30 @@ class DmaAllReduce:
 
     def supports(self, x: torch.Tensor) -> bool:
         n = x.numel() * x.element_size()
-        return (x.dtype in (torch.bfloat16, torch.float32) and x.is_contiguous() and self.min_bytes <= n <= self.slot_bytes
+        return (x.dtype in (torch.bfloat16, torch.float32) and x.is_contiguous()
+                and (self.small_bytes or self.min_bytes) <= n <= self.slot_bytes
                 and not torch.cuda.is_current_stream_capturing())
 
-    def all_reduce_async(self, x: torch.Tensor) -> _Done:
-        """Queue the in-place sum of ``x`` on both ranks; ``x`` must stay alive and untouched until ``wait()``."""
+    def is_small(self, x: torch.Tensor) -> bool:
+        return 0 < self.small_bytes and x.numel() * x.element_size() < self.min_bytes
+
+    def _reduce_small(self, x: torch.Tensor) -> None:
+        """The sum on the current stream, its two halves on the two copy engines at once (FREETOKEN_DMA_ALLREDUCE_SMALL_KB)."""
+        n, base = x.numel() * x.element_size(), self._pieces
+        self._pieces = base + (n + self.small_piece - 1) // self.small_piece
+        self._sender.swap(x, self._stage[:n], self._small_slot[self.rank], self._small_slot[self.peer], self.small_piece, base,
+                          ready=self._host + self.peer * 64, read=self._host + 256 + self.rank * 64,
+                          after=self._read[self.peer].value, engine_in=2)
+        # the other rank's bytes are here, and this rank's have left (the sum overwrites them)
+        self._sender.wait(self._read[self.rank].value, self._pieces, self._ready[self.rank].value, self._pieces)
+        x.view(-1).add_(self._stage[:n].view(x.dtype))
+
+    def all_reduce_async(self, x: torch.Tensor) -> _Done | None:
+        """Queue the in-place sum of ``x`` on both ranks; ``x`` must stay alive and untouched until ``wait()``. None: a small
+        message, queued on the current stream."""
+        if self.is_small(x):
+            self._reduce_small(x)
+            return None
         if self._shader_in:
             return self._reduce_swap(x) if self._swap and prefill_hooks.SIDE_AR[0] else self._reduce_out(x)
         hip = _hip()
@@ -196,6 +230,7 @@ class DmaAllReduce:
         # the other rank has copied in every piece of this rank's earlier messages: the slot can be written again
         _check(hip.hipStreamWaitValue64(so, self._read[self.peer], base, _GTE, _ALL), "hipStreamWaitValue64")
         flat, ring, src, dst = x.view(-1), self._ring.view(x.dtype), x.data_ptr(), self._ring.data_ptr()
+        parts = [] if prefill_hooks.LATE_AR[0] is not None else None
         for i, off in enumerate(range(0, n, self.piece)):
             ln, g, k = min(self.piece, n - off), base + i + 1, i % _RING
             _check(hip.hipMemcpyAsync(ctypes.c_void_p(mine + off), ctypes.c_void_p(src + off), ln, _D2H, so), "D2H")
@@ -210,10 +245,12 @@ class DmaAllReduce:
             with torch.cuda.stream(self._in):
                 p0 = k * self.piece // el
                 flat[off // el:(off + ln) // el].add_(ring[p0:p0 + ln // el])
+            if parts is not None:
+                parts.append(self._in.record_event())
         self._pieces = base + (n + self.piece - 1) // self.piece
         done = torch.cuda.Event()
         done.record(self._in)
-        return _Done(done)
+        return _Done(done, parts, self.piece, n)
 
     def _announce(self, base: int, pieces: int) -> None:
         """The caller waits for the message whose copies were just queued: the expert copies pause meanwhile. Not for a
@@ -301,5 +338,7 @@ class DmaAllReduce:
         self._sender.wait(self._ready[self.rank].value, self._pieces)
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
-        self.all_reduce_async(x).wait()
+        done = self.all_reduce_async(x)
+        if done is not None:
+            done.wait()
         return x

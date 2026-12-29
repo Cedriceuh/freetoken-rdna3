@@ -28,6 +28,19 @@ __device__ __forceinline__ uint32_t score_unpack(uint32_t codes) {
     return ((codes & 0x00800080u) << 8) | ((codes & 0x007F007Fu) << 7);
 }
 
+// p, known only once `done` is computed: the query words read through it wait, where all of them loaded ahead would
+// overflow the scalar registers into scratch memory
+__device__ __forceinline__ score_words score_after(score_words p, float done) {
+#if defined(__HIP_DEVICE_COMPILE__) && __HIP_DEVICE_COMPILE__
+    __asm__("" : "+s"(p) : "v"(done));
+#endif
+    return p;
+}
+
+#ifndef FT_SCORE_PAIRS
+#define FT_SCORE_PAIRS (ROWS <= 3 ? 8 : 4)
+#endif
+
 template <int ROWS>
 __global__ void __launch_bounds__(kScoreThreads) sdsa_score_kernel(
     const uint32_t* q, const float* weights, const uint8_t* slab, const int32_t* table, int64_t stride_table,
@@ -55,7 +68,7 @@ __global__ void __launch_bounds__(kScoreThreads) sdsa_score_kernel(
 #pragma unroll
     for (int i = 0; i < kKeyDim / 16; ++i) codes[i] = reinterpret_cast<const uint4*>(key)[i];
     const float scale = __uint_as_float(key[kKeyDim / 4]) * 256.0f;
-    const score_words qw = (score_words)(q + static_cast<int64_t>(row0) * 4 * (kKeyDim / 2));
+    score_words qw = (score_words)(q + static_cast<int64_t>(row0) * 4 * (kKeyDim / 2));
     float acc[ROWS * 4];
 #pragma unroll
     for (int h = 0; h < ROWS * 4; ++h) acc[h] = 0.f;
@@ -68,6 +81,10 @@ __global__ void __launch_bounds__(kScoreThreads) sdsa_score_kernel(
             const uint32_t lo = score_unpack((w & 0xFFu) | ((w & 0xFF00u) << 8));
             const uint32_t hi = score_unpack(((w >> 16) & 0xFFu) | ((w >> 8) & 0xFF0000u));
             const int pair = i * 8 + j * 2;
+            if (pair && pair % (FT_SCORE_PAIRS) == 0) {
+#pragma unroll
+                for (int h = 0; h < ROWS * 4; ++h) qw = score_after(qw, acc[h]);
+            }
 #pragma unroll
             for (int h = 0; h < ROWS * 4; ++h) {
                 acc[h] = score_dot2(lo, qw[h * (kKeyDim / 2) + pair], acc[h]);

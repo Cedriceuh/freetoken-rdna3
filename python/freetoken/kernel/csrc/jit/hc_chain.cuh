@@ -7,7 +7,7 @@
 //
 // The programs come in four groups, in this order: 1 all-reduces (2 past 32 KB); one a row combines; 17 a 16 rows (272 / 16) project
 // down; hidden / 64 a 16 rows project up and mix. A group waits for a count of the group before; programs start in
-// order, so those waited for are always running already. While they wait, the projections' programs bring their
+// order, so those waited for are always running already. On one card there is no all-reduce, and no program of it. While they wait, the projections' programs bring their
 // weights into the L2 cache. The last program to finish clears the counts for the next launch (stream order).
 namespace {
 
@@ -476,7 +476,7 @@ struct HostAllReduceHcChain {
                     int64_t timeout_ticks, int64_t wait_log, tvm::ffi::TensorView res, tvm::ffi::TensorView inj,
                     tvm::ffi::TensorView nw, tvm::ffi::TensorView rn, double eps, tvm::ffi::TensorView wd,
                     tvm::ffi::TensorView sd, tvm::ffi::TensorView down, tvm::ffi::TensorView wu, tvm::ffi::TensorView su,
-                    tvm::ffi::TensorView out, tvm::ffi::TensorView sync, int64_t exact) {
+                    tvm::ffi::TensorView out, tvm::ffi::TensorView sync, int64_t exact, int64_t alone) {
         using namespace host;
         for (const auto* t : {&x, &res, &rn, &wd, &down, &wu, &out}) {
             RuntimeCheck(t->ndim() == 2 && t->stride(1) == 1 && reinterpret_cast<uintptr_t>(t->data_ptr()) % 16 == 0,
@@ -493,10 +493,10 @@ struct HostAllReduceHcChain {
         RuntimeCheck(sd.size(0) == ND && su.size(0) == 4 * HD && sync.size(0) == 4 && inj.size(1) >= 4, "hc chain: operands");
         RuntimeCheck(res.stride(0) % 8 == 0 && rn.stride(0) % 8 == 0 && down.stride(0) % 8 == 0 && wd.stride(0) % 16 == 0 &&
                      wu.stride(0) % 16 == 0, "hc chain: 16-byte row strides");
-        RuntimeCheck(int64_t{2} * M * HD <= slot_bytes && streams(int64_t{2} * M * HD, 2) && (rank == 0 || rank == 1),
+        RuntimeCheck(alone || (int64_t{2} * M * HD <= slot_bytes && streams(int64_t{2} * M * HD, 2) && (rank == 0 || rank == 1)),
                      "hc chain: slot, ranks");
         const int64_t bytes = int64_t{2} * M * HD;
-        const int progs = bytes > 32768 ? 2 : 1;
+        const int progs = alone ? 0 : bytes > 32768 ? 2 : 1;
         const HcChainArgs p{ptr<bf16_bits>(x), int64_t{1} * M * HD, reinterpret_cast<char*>(base), static_cast<int>(rank),
                             slot_bytes, ptr<unsigned long long>(counter), timeout_ticks,
                             reinterpret_cast<unsigned long long*>(wait_log), ptr<uint16_t>(res), ptr<const uint16_t>(inj),

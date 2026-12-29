@@ -63,6 +63,14 @@ _PLAN_KERNEL = os.environ.get("FREETOKEN_QSA_PLAN_KERNEL", "1") != "0"
 # norm+rope and the pending-ring store in one launch (qsa_index_writes) instead of three: the same code on the same
 # tiles, the same bits; two launches fewer per QSA layer
 _FUSED_WRITES = os.environ.get("FREETOKEN_QSA_FUSED_WRITES", "1") != "0"
+# FREETOKEN_QSA_FUSED_POOL (default 1, with FREETOKEN_QSA_FUSED_WRITES): on decode that launch also compresses the groups
+# (qsa_compress_groups' code on the same rows, the same bits): one launch fewer per QSA layer
+_FUSED_POOL = os.environ.get("FREETOKEN_QSA_FUSED_POOL", "1") != "0"
+# FREETOKEN_QSA_SELECT_LIVE (default 1): a prefill scores and selects over logits as wide as its longest request's blocks
+# (1,024, 4,096 or 16,384 columns), not as the whole context: the same blocks, without the top-k's empty splits and with
+# more rows a launch; 0: always the whole context
+_SELECT_LIVE = os.environ.get("FREETOKEN_QSA_SELECT_LIVE", "1") != "0"
+_SELECT_WIDTHS = (1024, 4096, 16384)
 # FREETOKEN_QSA_DECODE_CACHE (default 1; host K/V only, FREETOKEN_QSA_KV_HOST): each layer keeps in VRAM slots the K/V
 # rows its decode calls selected lately; a call first copies from the host the rows no slot holds (each token once a
 # request), then the attention reads them from their slots: the same values, the same bits. The slots live in the
@@ -99,6 +107,7 @@ class QSASparseMetadata(BaseAttnMetadata):
     seq_lens:         torch.Tensor | None = None  # [bs] int32, device_len
     ring_slots:       torch.Tensor | None = None  # [bs] int32, Req.table_idx
     block_table:      torch.Tensor | None = None  # [bs, W//page_size] int32, physical page ids
+    live_blocks:      int | None = None           # prefill: complete blocks of the longest request (FREETOKEN_QSA_SELECT_LIVE)
     # Per-forward scatter plans, built once by the first QSA layer and reused by the rest.
     # positions is bound here (not in prepare_metadata) because a capture batch has none yet.
     cmp_rows:         torch.Tensor | None = None  # [T] int32, compressed slab destination
@@ -251,6 +260,8 @@ class QSASparseAttnBackend(BaseAttnBackend):
             kv_len_cpu=kv_len,
         )
         batch.attn_metadata = md
+        if _SELECT_LIVE and getattr(batch, "phase", None) == "prefill":
+            md.live_blocks = max(seqlens_k) // self.ratio
         if not is_decode:
             table_idx = torch.tensor([r.table_idx for r in reqs], **_CPU_PINNED)
             md.cu_seqlens = qo_indptr.to(self.device, non_blocking=True)
@@ -459,17 +470,23 @@ class QSASparseAttnBackend(BaseAttnBackend):
         ring = self.kvcache.pending_ring(slot)
         pooled = self._scratch("pooled", rows, self.index_head_dim, dtype=self.dtype)
         first = self._scratch("first_pos", rows, dtype=torch.int32)
-        qsa_compress_groups(
-            index.k,
-            ring,
-            md.ring_slots,
-            md.token_to_req,
-            md.cu_seqlens,
-            md.positions,
-            self.ratio,
-            pooled,
-            first,
-        )
+        # a decode step has the same rows for each request; few enough, no group reads a ring row this step writes
+        pool = None
+        if (_FUSED_POOL and _FUSED_WRITES and queries and md.is_decode
+                and rows <= (self.ring_capacity - self.ratio + 1) * md.ring_slots.shape[0]):
+            pool = (md.ring_slots, md.token_to_req, md.cu_seqlens, md.positions, self.ratio, first)
+        else:
+            qsa_compress_groups(
+                index.k,
+                ring,
+                md.ring_slots,
+                md.token_to_req,
+                md.cu_seqlens,
+                md.positions,
+                self.ratio,
+                pooled,
+                first,
+            )
         if md.k_rope_cache is None:
             rope_positions, rope_cache = first, self._index_rope_cache()
         else:
@@ -479,7 +496,7 @@ class QSASparseAttnBackend(BaseAttnBackend):
             # the ring store after the compression read, as below: the launch's parts touch disjoint memory
             qsa_index_writes(pooled, rope_positions, rope_cache, index.k_norm_weight, self.kvcache.cmp_k_cache(slot),
                              md.cmp_rows, q, q_positions, q_rope, index.q_norm_weight, q_index.view(-1, self.index_head_dim),
-                             self.index_heads, ring, md.ring_rows, index.k, index.eps)
+                             self.index_heads, ring, md.ring_rows, index.k, index.eps, pool=pool)
             return q_index
         qsa_index_norm_rope(
             pooled,
@@ -531,6 +548,8 @@ class QSASparseAttnBackend(BaseAttnBackend):
             )
         cmp_pages = self._cmp_pages(slot)
         columns = md.block_table.shape[1] * self.cmp_page_size
+        if md.live_blocks is not None:
+            columns = min([columns, *(w for w in _SELECT_WIDTHS if w >= md.live_blocks)])
         indices = self._scratch("indices", rows, self.select_width, dtype=torch.int32)
         rows_per_chunk = max(1, _LOGITS_WORKSPACE_BYTES // max(columns * 4, 1))
         for start in range(0, rows, rows_per_chunk):

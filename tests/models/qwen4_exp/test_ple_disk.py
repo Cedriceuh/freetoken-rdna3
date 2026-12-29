@@ -168,6 +168,33 @@ def test_store_stages_bitwise_rows(tmp_path):
     assert int(flag[0]) == 1, "empty flush must still signal"
 
 
+def test_table_in_ram_stages_the_same_rows(tmp_path):
+    store, table, args = _make_store(tmp_path)
+    held = _row_store.TableMap([str(tmp_path / "ple-table.bin")], [0], [0], table.shape[0], args.ngram_head_dim, args.ngram_head_dim)
+    gen = torch.Generator().manual_seed(29)
+    runs = [torch.randint(0, EOS + 1, (n,), generator=gen, dtype=torch.int64).tolist() for n in (1, 5, 16, 17, 150, 3000)]
+    want = [_fill(store, args, (3, EOS), run) for run in runs]
+    store.use_map(held)
+    held.load()
+    for run, rows in zip(runs, want):
+        assert torch.equal(_fill(store, args, (3, EOS), run), rows)
+
+
+@pytest.mark.parametrize("keep, held", [("0", True), ("1000000", False)])
+def test_the_table_goes_to_ram_where_it_fits(tmp_path, monkeypatch, keep, held):
+    from freetoken.models.qwen4_exp import ple_disk
+
+    store, table, args = _make_store(tmp_path)
+    monkeypatch.setattr(ple_disk, "_TABLE_RAM_KEEP_GIB", float(keep))
+    disk = SimpleNamespace(_map=_row_store.TableMap([str(tmp_path / "ple-table.bin")], [0], [0], table.shape[0],
+                                                    args.ngram_head_dim, args.ngram_head_dim))
+    thread = ple_disk.DiskRowTable.load_in_ram(disk)
+    assert (thread is not None) == held
+    if held:
+        thread.join()
+    assert disk._map.ready == held
+
+
 def test_layouts_readers_and_errors(tmp_path):
     # 4 extents in 2 files, out of order, unaligned junk between; the last extent ends at EOF
     sizes, offsets = [500, 400, 300, 800], [0, 500, 900, 1200]

@@ -1,5 +1,5 @@
-"""FREETOKEN_QK_NORM_ROPE: the attention layer's q / k RMSNorms and 3-axis rope in one launch give the bits of the
-three launches they replace (GemmaPlusOneRMSNorm.forward_strided twice, then MRotaryEmbedding)."""
+"""FREETOKEN_QK_NORM_ROPE: the attention layer's q / k RMSNorms and rope (3 axes, or one position a row) in one launch
+give the bits of the three launches they replace (GemmaPlusOneRMSNorm.forward_strided twice, then the rope)."""
 
 from __future__ import annotations
 
@@ -80,4 +80,44 @@ def test_kv_store_matches_store_cache(rows, hq, hk, seed):
     got = qk_norm_rope(q, k, wq, wk, 1e-6, True, pos, cache, section,
                        kv_store=(kc.view(slots, -1), vc.view(slots, -1), loc, v))
     assert torch.equal(got[0], ref[0]) and torch.equal(got[1], ref[1])
+    assert torch.equal(kc, kc_ref) and torch.equal(vc, vc_ref)
+
+
+@pytest.mark.parametrize("rows", [1, 2, 3, 4, 6, 16, 24])
+@pytest.mark.parametrize("hq,hk", [(8, 1), (12, 1), (16, 2), (24, 2)])
+@pytest.mark.parametrize("seed", range(3))
+def test_plain_rope_matches_the_four_launches(rows, hq, hk, seed):
+    """Without a section table (a server without ``--vision``): the plain NeoX rope's bits, and store_cache's rows."""
+    from freetoken.kernel import store_cache
+    from freetoken.kernel.triton.norm import gemma_rmsnorm
+    from freetoken.kernel.triton.qk_norm_rope import qk_norm_rope
+    from freetoken.kernel.triton.rope import apply_rope_with_cos_sin_cache_inplace
+
+    dev = torch.device("cuda")
+    g = torch.Generator(device=dev).manual_seed(seed * 100 + rows + 13)
+    H, rotary_dim, slots = 256, 64, 4096
+    qkv = torch.randn(rows, hq * 2 * H + 2 * hk * H, generator=g, device=dev).to(torch.bfloat16) * 3
+    q = qkv[:, : hq * 2 * H].view(rows, hq, 2 * H)[..., :H]
+    k = qkv[:, hq * 2 * H: hq * 2 * H + hk * H].view(rows, hk, H)
+    v = qkv[:, hq * 2 * H + hk * H:].view(rows, hk, H)
+    wq = (torch.randn(H, generator=g, device=dev) * 0.1).to(torch.bfloat16)
+    wk = (torch.randn(H, generator=g, device=dev) * 0.1).to(torch.bfloat16)
+    pos = torch.randint(0, 200000, (rows,), generator=g, device=dev, dtype=torch.int32)
+    inv = 1.0 / (10000000 ** (torch.arange(0, rotary_dim, 2, device=dev, dtype=torch.float32) / rotary_dim))
+    freqs = torch.outer(torch.arange(262144, device=dev, dtype=torch.float32), inv)
+    cache = torch.cat([freqs.cos(), freqs.sin()], dim=-1).contiguous()
+    loc = torch.randperm(slots, generator=torch.Generator().manual_seed(seed))[:rows].to(dev)
+    q_ref = torch.empty(q.shape, dtype=q.dtype, device=dev)
+    k_ref = torch.empty(k.shape, dtype=k.dtype, device=dev)
+    gemma_rmsnorm(q, wq, 1e-6, out=q_ref)
+    gemma_rmsnorm(k, wk, 1e-6, out=k_ref)
+    apply_rope_with_cos_sin_cache_inplace(pos, q_ref.view(rows, -1), k_ref.view(rows, -1), H, cache)
+    kc_ref = torch.randn(slots, hk, H, generator=g, device=dev).to(torch.bfloat16)
+    vc_ref = torch.randn(slots, hk, H, generator=g, device=dev).to(torch.bfloat16)
+    kc, vc = kc_ref.clone(), vc_ref.clone()
+    store_cache(kc_ref, vc_ref, loc, k_ref.view(rows, -1), v.reshape(rows, -1))
+    got = qk_norm_rope(q, k, wq, wk, 1e-6, True, pos, cache, None,
+                       kv_store=(kc.view(slots, -1), vc.view(slots, -1), loc, v))
+    assert got is not None
+    assert torch.equal(got[0], q_ref) and torch.equal(got[1], k_ref)
     assert torch.equal(kc, kc_ref) and torch.equal(vc, vc_ref)

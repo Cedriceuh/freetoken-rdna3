@@ -271,6 +271,40 @@ def test_row_chunked_scoring_matches_one_chunk(monkeypatch):
 
 
 @requires_cuda
+def test_selection_as_wide_as_the_text_matches_the_whole_context(monkeypatch):
+    """FREETOKEN_QSA_SELECT_LIVE: a prefill's logits take the narrowest width that holds its longest request's blocks, the same bits; decode steps keep the context's."""
+    import freetoken.attention.qsa_sparse as qsa_sparse
+
+    config = parsed_config()
+    fixture = Fixture(config, num_pages=1024)
+    attn = fixture.layer(QSA_LAYER)
+    full = fixture.page_table.shape[1] // config.qwen4_args.index_ratio
+    assert (full, config.qwen4_args.index_ratio) == (16384, 4)
+    scratch, widths = type(fixture.backend)._scratch, []
+
+    def spy(self, name, rows, *shape, dtype):
+        if name == "logits":
+            widths.append(shape[0])
+        return scratch(self, name, rows, *shape, dtype=dtype)
+
+    monkeypatch.setattr(type(fixture.backend), "_scratch", spy)
+    for slot, (length, width) in enumerate(((600, 1024), (9000, 4096), (17000, 16384))):
+        x = _inputs(fixture, [length], extra=1)[0]
+        outs = []
+        for live, table in ((False, 2 * slot), (True, 2 * slot + 1)):
+            monkeypatch.setattr(qsa_sparse, "_SELECT_LIVE", live)
+            req = fixture.req(table, 0, length)
+            out = [attn.forward(x[:length], fixture.batch([req], "prefill"))]
+            assert set(widths) == {width if live else full}
+            widths.clear()
+            fixture.step(req)
+            outs.append(out + [attn.forward(x[length:], fixture.batch([req], "decode"))])
+            assert set(widths) == {full}
+            widths.clear()
+        assert all(torch.equal(a, b) for a, b in zip(*outs))
+
+
+@requires_cuda
 def test_two_qsa_layers_keep_separate_slab_slots(monkeypatch):
     """Both QSA layers of one forward must hit their own slab slot and ring slice."""
     config = parsed_config(num_layers=8)

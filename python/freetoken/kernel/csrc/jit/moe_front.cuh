@@ -3,6 +3,10 @@
 // FREETOKEN_MOE_FRONT: all that a decode MoE layer computes beside its routed experts, in one launch: the router's logits
 // (bf16 weight) with their softmax top-k, the shared expert (int8 gate | up with its activation, int8 down) and its gate.
 //
+// On a cache that does not hold every expert (run_admit) the program that ends the routing also gives the picked experts
+// their slots, while the others compute the shared expert: kernel/triton/ensure_copy.py's admission, the same slots,
+// victims, plan and clock.
+//
 // Programs of 16 waves in four groups, in this order: the router's logits (32 experts each), gate | up (16 activation
 // columns each), the top-k with the shared gate (a wave a row), the down projection (256 rows each). The last two wait
 // for the counts of the first two; programs start in order, so those waited for are always running already. The last
@@ -15,6 +19,18 @@ namespace {
 
 constexpr int kMfThreads = 512;
 constexpr int kMfHidden = 2048, kMfExperts = 256, kMfTopk = 8;
+constexpr int kMfStripes = 128;  // FREETOKEN_MOE_ENSURE_STRIPES
+
+struct MfAdmit {          // none without slot_of_id
+    int* slot_of_id;      // [layers * E] -1: not in the cache
+    int* id_of_slot;      // [slots]
+    int64_t* usage;       // [slots]
+    int64_t* step;
+    int* src;             // the plan: the missing experts, their slots, their count
+    int* dst;
+    int64_t* count;
+    int slots, base, bonus;
+};
 
 struct MfArgs {
     const uint16_t* x;       // [M, HD] the block's input
@@ -30,9 +46,10 @@ struct MfArgs {
     float* gate;             // [M] out
     float* weights;          // [M, topk] out
     int* ids;                // [M, topk] out
-    int* sync;               // [3] counts of finished programs, zero between two launches
+    int* sync;               // [4] counts of finished programs, zero between two launches
     int M, I, renorm;
     int64_t sx, srouter, sgu, sdn;
+    MfAdmit a;
 };
 
 __device__ __forceinline__ void mf_wait(int* count, int target) {
@@ -53,7 +70,7 @@ __device__ __forceinline__ int mf_done(int* count) {
 __device__ __forceinline__ void mf_last(int* sync, int programs) {
     if (mf_done(sync + 2) == programs - 1) {
 #pragma unroll
-        for (int i = 0; i < 3; ++i) __hip_atomic_store(sync + i, 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        for (int i = 0; i < 4; ++i) __hip_atomic_store(sync + i, 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
     }
 }
 
@@ -146,9 +163,112 @@ __device__ __forceinline__ uint32_t mf_max32(uint32_t v) {
 
 __device__ __forceinline__ float mf_exp(float x) { return __builtin_amdgcn_exp2f(x * 1.44269502162933349609375f); }
 
+// the stores of every thread of the program, seen by all of them
+__device__ __forceinline__ void mf_seen() {
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+    __syncthreads();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+}
+
+// the step's experts in ids become slots; the oldest slot of a stripe each makes room for the missing ones, or the oldest
+// of all where a stripe has none to give
+__device__ __forceinline__ void mf_admit(const MfAdmit& a, int* ids, int K, float* room) {
+    constexpr int kRoutes = 256, kWays = 16;
+    constexpr int64_t kNone = 0x7FFFFFFFFFFFFFFFll;
+    int64_t* best = reinterpret_cast<int64_t*>(room);  // [stripes]
+    int* q = reinterpret_cast<int*>(best + kMfStripes);
+    int *first = q + kRoutes, *gone = first + kRoutes, *slot = gone + kRoutes, *n = slot + kRoutes;  // n: [3]
+    const int t = threadIdx.x;
+    const int64_t now = *a.step + 1;
+    const bool live = t < K;
+    const int id = live ? ids[t] + a.base : -1, s = live ? a.slot_of_id[id] : 0;
+    if (live) q[t] = id;
+    if (t < 3) n[t] = 0;
+    __syncthreads();
+    if (s < 0) __hip_atomic_store(n, 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP);
+    if (live && s >= 0) {
+        a.usage[s] = now + a.bonus;
+        ids[t] = s;
+    }
+    __syncthreads();
+    if (t == 0) *a.step = now;
+    if (n[0] == 0) {
+        if (t == 0) *a.count = 0;
+        return;
+    }
+    bool lead = s < 0;
+    for (int j = 0; j < t && lead; ++j) lead = q[j] != id;
+    if (live) first[t] = lead;
+    if (lead) __hip_atomic_fetch_add(n + 1, 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP);
+    if (t < kMfStripes) best[t] = kNone;
+    mf_seen();
+    const int missing = n[1];
+    int rank = 0;
+    if (s < 0) {
+        for (int j = 0; j < K; ++j) rank += first[j] && q[j] < id;
+    }
+    if (lead) {
+        gone[rank] = id;
+        a.src[rank] = id - a.base;
+    }
+    if (t == 0) *a.count = missing;
+    // the hits carry this call's stamp: never victims
+    auto oldest = [&](int64_t* to, int taken) {
+        int64_t low = kNone;
+        for (int c0 = t; c0 < a.slots; c0 += kWays * kMfThreads) {
+            int64_t u[kWays];
+#pragma unroll
+            for (int w = 0; w < kWays; ++w) {
+                const int c = c0 + w * kMfThreads;
+                u[w] = a.usage[c < a.slots ? c : t];
+            }
+#pragma unroll
+            for (int w = 0; w < kWays; ++w) {
+                const int c = c0 + w * kMfThreads;
+                bool ok = c < a.slots && u[w] != now + a.bonus;
+                for (int i = 0; i < taken && ok; ++i) ok = slot[i] != c;
+                const int64_t key = ok ? u[w] << 20 | c : kNone;
+                low = key < low ? key : low;
+            }
+        }
+        if (low != kNone) __hip_atomic_fetch_min(to, low, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP);
+        __syncthreads();
+    };
+    bool striped = a.slots > kMfStripes && missing <= kMfStripes;
+    if (striped) {
+        oldest(best + t % kMfStripes, 0);
+        const int i = static_cast<int>(((t - now * 79) % kMfStripes + kMfStripes) % kMfStripes);
+        if (t < kMfStripes && i < missing) {
+            if (best[t] == kNone) __hip_atomic_store(n + 2, 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP);
+            slot[i] = static_cast<int>(best[t] & 0xFFFFF);
+        }
+        __syncthreads();
+        striped = n[2] == 0;
+    }
+    if (!striped) {
+        for (int i = 0; i < missing; ++i) {
+            __syncthreads();
+            if (t == 0) best[0] = kNone;
+            __syncthreads();
+            oldest(best, i);
+            if (t == 0) slot[i] = static_cast<int>(best[0] & 0xFFFFF);
+            __syncthreads();
+        }
+    }
+    if (t < missing) {
+        const int to = slot[t], old = a.id_of_slot[to];
+        if (old >= 0) a.slot_of_id[old] = -1;
+        a.id_of_slot[to] = gone[t];
+        a.slot_of_id[gone[t]] = to;
+        a.usage[to] = now;
+        a.dst[t] = to;
+    }
+    if (s < 0) ids[t] = slot[rank];
+}
+
 // a wave a row: the shared expert's gate, then the row's top-k (softmax over all experts, the lowest id first among
 // equal logits, the picked weights renormalized)
-__device__ __forceinline__ void mf_route(const MfArgs& p, int m0, int routers, int programs) {
+__device__ __forceinline__ void mf_route(const MfArgs& p, int m0, int routers, int programs, int routes, float* lds) {
     const int lane = threadIdx.x % 32, m = m0 + threadIdx.x / 32;
     const bool live = m < p.M;
     if (live) {
@@ -222,6 +342,15 @@ __device__ __forceinline__ void mf_route(const MfArgs& p, int m0, int routers, i
             p.ids[m * kMfTopk + lane] = e;
         }
     }
+    if (p.a.slot_of_id != nullptr) {
+        const int before = mf_done(p.sync + 3);  // the last of the routing's programs has every row's experts
+        if (threadIdx.x == 0) reinterpret_cast<int*>(lds)[0] = before;
+        __syncthreads();
+        if (reinterpret_cast<int*>(lds)[0] == routes - 1) {
+            mf_seen();
+            mf_admit(p.a, p.ids, p.M * kMfTopk, lds);
+        }
+    }
     mf_last(p.sync, programs);
 }
 
@@ -237,6 +366,36 @@ __device__ __forceinline__ void mf_down(const MfArgs& p, int n0, int target, int
     for (int s = 0; s < STEPS; ++s) wq[s] = *reinterpret_cast<const uint4*>(p.dn + (n0 + l16) * p.sdn + s * 16);
     mf_wait(p.sync + 1, target);
     wm_f8 sum[MT];
+    if (STEPS > 18) {  // the weights fill 128 registers: the activations of a few steps at a time
+        constexpr int J = 4 / MT;
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            wm_f8 acc[MT];
+#pragma unroll
+            for (int t = 0; t < MT; ++t) acc[t] = wm_f8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+            for (int j0 = 0; j0 < KP; j0 += J) {
+                wm_s16 x[J][MT];
+#pragma unroll
+                for (int j = 0; j < J; ++j)
+#pragma unroll
+                    for (int t = 0; t < MT; ++t) {
+                        const int m = t * 16 + l16, s = q * KP + j0 + j;
+                        if (s < STEPS) x[j][t] = wm_load_bf16(p.act + (m < p.M ? m : p.M - 1) * p.I + s * 16);
+                    }
+#pragma unroll
+                for (int j = 0; j < J; ++j) {
+                    const int s = q * KP + j0 + j;
+                    if (s >= STEPS) continue;
+                    const wm_s16 v = wm_widen(wq[s]);
+#pragma unroll
+                    for (int t = 0; t < MT; ++t) acc[t] = wm_bf16(v, x[j][t], acc[t]);
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < MT; ++t) sum[t] = q ? sum[t] + acc[t] : acc[t];
+        }
+    } else {
     constexpr int QS = MT == 1 ? 4 : 1;  // parts whose activations are loaded together
 #pragma unroll
     for (int q0 = 0; q0 < 4; q0 += QS) {
@@ -264,6 +423,7 @@ __device__ __forceinline__ void mf_down(const MfArgs& p, int n0, int target, int
 #pragma unroll
             for (int t = 0; t < MT; ++t) sum[t] = q0 + q ? sum[t] + acc[t] : acc[t];
         }
+    }
     }
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
@@ -305,7 +465,7 @@ __global__ void __launch_bounds__(kMfThreads) moe_front_kernel(MfArgs p) {
     }
     b -= ng;
     if (b == MT) ft_code_warm<MT * 100 + STEPS>(code, 25600, threadIdx.x, kMfThreads);  // while it would only wait
-    if (b < MT) return mf_route(p, b * 16, nr, MT + nd);
+    if (b < MT) return mf_route(p, b * 16, nr, MT + nd, MT, lds);
     mf_down<MT, STEPS>(p, (b - MT) * 256, ng, MT + nd);
 }
 
@@ -317,6 +477,34 @@ struct MoeFront {
                     tvm::ffi::TensorView dn, tvm::ffi::TensorView dns, tvm::ffi::TensorView gw, tvm::ffi::TensorView logits,
                     tvm::ffi::TensorView act, tvm::ffi::TensorView shared, tvm::ffi::TensorView gate,
                     tvm::ffi::TensorView weights, tvm::ffi::TensorView ids, tvm::ffi::TensorView sync, bool renorm) {
+        launch(x, router, gu, gus, dn, dns, gw, logits, act, shared, gate, weights, ids, sync, renorm, MfAdmit{});
+    }
+
+    // the ids come back as the slots of a cache that may not hold every expert
+    static void run_admit(tvm::ffi::TensorView x, tvm::ffi::TensorView router, tvm::ffi::TensorView gu, tvm::ffi::TensorView gus,
+                          tvm::ffi::TensorView dn, tvm::ffi::TensorView dns, tvm::ffi::TensorView gw, tvm::ffi::TensorView logits,
+                          tvm::ffi::TensorView act, tvm::ffi::TensorView shared, tvm::ffi::TensorView gate,
+                          tvm::ffi::TensorView weights, tvm::ffi::TensorView ids, tvm::ffi::TensorView sync, bool renorm,
+                          tvm::ffi::TensorView slot_of_id, tvm::ffi::TensorView id_of_slot, tvm::ffi::TensorView usage,
+                          tvm::ffi::TensorView step, tvm::ffi::TensorView src, tvm::ffi::TensorView dst,
+                          tvm::ffi::TensorView count, int base, int bonus) {
+        const int slots = static_cast<int>(id_of_slot.size(0)), K = static_cast<int>(x.size(0)) * kMfTopk;
+        host::RuntimeCheck(slots >= 2 * K && slots < 1 << 20 && usage.size(0) == slots && base >= 0 &&
+                               slot_of_id.size(0) >= base + kMfExperts && src.size(0) >= K && dst.size(0) >= K && bonus >= 0,
+                           "moe front: the expert cache's shapes");
+        for (const auto* t : {&slot_of_id, &id_of_slot, &usage, &src, &dst}) {
+            host::RuntimeCheck(t->ndim() == 1 && t->stride(0) == 1, "moe front: the expert cache's arrays in one piece");
+        }
+        launch(x, router, gu, gus, dn, dns, gw, logits, act, shared, gate, weights, ids, sync, renorm,
+               MfAdmit{ptr<int>(slot_of_id), ptr<int>(id_of_slot), ptr<int64_t>(usage), ptr<int64_t>(step), ptr<int>(src),
+                       ptr<int>(dst), ptr<int64_t>(count), slots, base, bonus});
+    }
+
+    static void launch(tvm::ffi::TensorView x, tvm::ffi::TensorView router, tvm::ffi::TensorView gu, tvm::ffi::TensorView gus,
+                       tvm::ffi::TensorView dn, tvm::ffi::TensorView dns, tvm::ffi::TensorView gw, tvm::ffi::TensorView logits,
+                       tvm::ffi::TensorView act, tvm::ffi::TensorView shared, tvm::ffi::TensorView gate,
+                       tvm::ffi::TensorView weights, tvm::ffi::TensorView ids, tvm::ffi::TensorView sync, bool renorm,
+                       const MfAdmit& a) {
         using namespace host;
         for (const auto* t : {&x, &router, &gu, &dn, &logits, &act, &shared}) {
             RuntimeCheck(t->ndim() == 2 && t->stride(1) == 1 && reinterpret_cast<uintptr_t>(t->data_ptr()) % 16 == 0,
@@ -331,17 +519,18 @@ struct MoeFront {
                      "moe front: the shared expert's shapes");
         RuntimeCheck(logits.size(0) == M && logits.stride(0) == kMfExperts && act.size(0) == M && act.stride(0) == I &&
                      shared.size(0) == M && shared.stride(0) == kMfHidden && gate.size(0) == M && weights.size(0) == M &&
-                     weights.stride(0) == kMfTopk && ids.size(0) == M && ids.stride(0) == kMfTopk && sync.size(0) == 3,
+                     weights.stride(0) == kMfTopk && ids.size(0) == M && ids.stride(0) == kMfTopk && sync.size(0) == 4,
                      "moe front: the outputs' shapes");
         const MfArgs p{ptr<const uint16_t>(x), ptr<const uint16_t>(router), ptr<const int8_t>(gu), ptr<const float>(gus),
                        ptr<const int8_t>(dn), ptr<const float>(dns), ptr<const uint16_t>(gw), ptr<uint16_t>(logits),
                        ptr<uint16_t>(act), ptr<uint16_t>(shared), ptr<float>(gate), ptr<float>(weights), ptr<int>(ids),
                        ptr<int>(sync), M, I, static_cast<int>(renorm), x.stride(0), router.stride(0), gu.stride(0),
-                       dn.stride(0)};
+                       dn.stride(0), a};
         const int mt = M <= 16 ? 1 : 2;
-        auto launch = LaunchKernel(kMfExperts / 32 + I / 16 + mt + kMfHidden / 256, kMfThreads, x.device());
-        if (I == 288) launch(mt == 1 ? moe_front_kernel<1, 18> : moe_front_kernel<2, 18>, p);
-        else if (I == 224) launch(mt == 1 ? moe_front_kernel<1, 14> : moe_front_kernel<2, 14>, p);
+        auto go = LaunchKernel(kMfExperts / 32 + I / 16 + mt + kMfHidden / 256, kMfThreads, x.device());
+        if (I == 288) go(mt == 1 ? moe_front_kernel<1, 18> : moe_front_kernel<2, 18>, p);
+        else if (I == 224) go(mt == 1 ? moe_front_kernel<1, 14> : moe_front_kernel<2, 14>, p);
+        else if (I == 512) go(mt == 1 ? moe_front_kernel<1, 32> : moe_front_kernel<2, 32>, p);
         else RuntimeCheck(false, "moe front: no such shared expert");
     }
 };

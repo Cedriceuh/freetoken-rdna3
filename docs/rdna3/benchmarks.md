@@ -308,6 +308,8 @@ passes (first token in 3.2-3.3 s).
   (`--mm-encoder-weights gpu`) takes 1034 MiB and gains nothing (106 against 107 ms at 1024 tokens on the XT).
 - **Both cards agree.** The XTX and the XT gave bit-identical embeddings at nine sizes from 64 to 8192 tokens.
 
+Mistral 5 Nano's tower, larger, is timed on [its page](mistral5-nano.md#images---vision-off-by-default).
+
 **Requests** (thinking off, 16 to 120 output tokens):
 
 - **Small print.** A 1920x1080 screenshot of 30 lines of 16-pixel text becomes 1055 prompt tokens at the 1024 cap. 3

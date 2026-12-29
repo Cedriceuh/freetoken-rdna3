@@ -169,7 +169,10 @@ little faster than with the K/V in VRAM (more expert slots). How it works and wh
 a step chosen from its measured times (`FREETOKEN_SPEC_STEP_COSTS`), a long read leaves decode steps to the requests
 that write (`FREETOKEN_DECODE_INTERLEAVE`), and its decode steps and prompts run in fused kernels written for gfx11
 (`FREETOKEN_INT8_WMMA`, `_NVFP4_GROUPED`, `_MOE_FRONT`, `_HC_CHAIN`, `_GDN_STEP`, `_QSA_NATIVE`, `_NVFP4_PROMPT`:
-[options.md](options.md)): [qwen4-35b.md](qwen4-35b.md#several-requests-at-once).
+[options.md](options.md)): [qwen4-35b.md](qwen4-35b.md#several-requests-at-once). Its prompts take fewer launches
+(`_GDN_PROMPT`, `_INT8_WMMA_MAX`), blocks of 2,048 rows in the hyper-connections (`_HC_BLOCK`) and the copy engines for
+the smaller exchanges between the cards (`_DMA_ALLREDUCE_MIN_KB`, `_SMALL_KB`:
+[options-internals.md](options-internals.md#qwen38-flash-next-specifics)).
 
 ## One card (`one-card.env`)
 
@@ -177,7 +180,7 @@ Measured on an RX 7900 XTX and on an RX 7900 XT, each alone.
 
 Same settings minus the two-card ones (split, imbalance, host all-reduce, 4 requests and the verify of several at once,
 the 8192-token prefill blocks). `FREETOKEN_NVFP4_DECODE_TUNED`
-stays set but its table has no one-card shapes: it only logs a note. The MTP head gains less on one card (+14 %: its
+stays set but its table has no one-card shapes: it only logs a note. Qwen3.8-Flash-Next's MTP head gains less on one card (+14 %: its
 verify steps mostly stay at 2 rows, the extra rows' missing experts crossing PCIe). Plus:
 
 | Setting | Value | Why |
@@ -191,9 +194,15 @@ verify steps mostly stay at 2 rows, the extra rows' missing experts crossing PCI
 
 RAM: ~74 GiB while serving, locked (EXL3 3.05 bpw: ~53 GiB).
 
-**Qwen4-35B-A3B on one card** (`[35b]`): the prompts' sparse attention and experts and a decode step's attention in
-those kernels too (`FREETOKEN_QSA_NATIVE=2`, `FREETOKEN_NVFP4_PROMPT=1`), and `FREETOKEN_INT8_WMMA=5`, which serves
-several requests; the others are written for two cards' shares of the layers.
+**Qwen4-35B-A3B on one card** (`[35b]`): the fused kernels of the two cards, for prompts and for decode steps
+(`FREETOKEN_QSA_NATIVE=3`, `FREETOKEN_NVFP4_PROMPT=1`, `FREETOKEN_GDN_STEP=1`, `FREETOKEN_MOE_FRONT=1`,
+`FREETOKEN_HC_CHAIN=1`, `FREETOKEN_NVFP4_GROUPED=1`, `FREETOKEN_INT8_WMMA=5`), their settings for prompts that do not
+concern an exchange (`FREETOKEN_GDN_PROMPT=1`, `FREETOKEN_INT8_WMMA_MAX=512`, `FREETOKEN_HC_BLOCK=2048`), up to 5
+drafts a request (`FREETOKEN_SPEC_VERIFY_M=6` with this card count's own `FREETOKEN_SPEC_STEP_COSTS`) drawn from the
+candidates (`FREETOKEN_SPARSE_LOGITS=1`) and scored over the Latin-script tokens (`FREETOKEN_DRAFT_VOCAB=latin`), the
+expert cache filled at the start (`FREETOKEN_MOE_WARM_PART=1`: the first answers after a start only) and the n-gram table
+in RAM where it fits (`FREETOKEN_PLE_RAM=1`). The cache holds about three quarters of the experts, and once a conversation
+runs a decode step misses about seven of its several hundred: the missing ones no longer set the speed.
 
 The one-card settings were measured for speed, not run on the agentic benchmark.
 

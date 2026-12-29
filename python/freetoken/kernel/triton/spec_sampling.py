@@ -19,6 +19,8 @@ import torch
 import triton
 import triton.language as tl
 
+from freetoken.kernel.no_spill import ENABLED as NO_SPILL
+
 MAX_K = 64  # torch's sum order above is checked up to here (wider rows: it changes with the row count)
 
 
@@ -300,13 +302,18 @@ def spec_sample_from_candidates(vals: torch.Tensor, ids: torch.Tensor, drafts: t
     n_acc = torch.empty(B, dtype=torch.int64, device=dev)
     geo = _geometry(K, B * M)
     KQ = q[0].shape[-1] if q is not None else 1
+    KQP = max(2, triton.next_power_of_2(KQ))
+    cells = geo["P"] * max(2, triton.next_power_of_2(M))
+    warps = 1 if cells <= 256 else 4
+    if NO_SPILL:  # the [MP, P, KQP] match of q's ids spills 248-1,984 bytes a lane past 4096 elements a warp
+        warps = max(warps, cells * KQP // 4096)
     _spec_kernel[(B,)](
         vals.contiguous(), ids.contiguous(), temperature, top_k if top_k is not None else temperature,
         top_p if top_p is not None else temperature, drafts.contiguous(),
         q[0].contiguous() if q is not None else ids, q[1].contiguous() if q is not None else vals,
         u, ur, ul, tok, n_acc, vocab, M=M, MP=max(2, triton.next_power_of_2(M)), K=K, **geo,
-        KQ=KQ, KQP=max(2, triton.next_power_of_2(KQ)), HAS_TOPK=top_k is not None, HAS_TOPP=top_p is not None,
-        HAS_Q=q is not None, num_warps=1 if geo["P"] * max(2, triton.next_power_of_2(M)) <= 256 else 4,
+        KQ=KQ, KQP=KQP, HAS_TOPK=top_k is not None, HAS_TOPP=top_p is not None,
+        HAS_Q=q is not None, num_warps=warps,
         enable_fp_fusion=False,
     )
     return tok, n_acc

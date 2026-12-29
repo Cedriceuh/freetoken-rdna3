@@ -3917,7 +3917,72 @@ ROCm 10.0 wheel over ROCm 10.1). PyTorch 2.16 is out too, without an AMD image: 
 - **Not looked at:** HIP ignores stream priorities since 10.1 unless `DEBUG_HIP_IGNORE_STREAM_PRIORITY=0`
   (read in its source), so the priorities this tree gives to its side streams probably do nothing.
 
-## 70. Still open
+## 70. Images for Mistral 5 Nano (2026-12-28)
+
+The checkpoint's vision encoder is served (`--vision`). What was learned on the way:
+
+- **Which reference.** mistral-common 1.13.1 resizes with a cubic filter, 2.0.0rc1 with OpenCV's `INTER_AREA`, and only the second is this
+  model's. OpenCV's area filter blends two pixels on both axes as soon as one axis grows: averaging the axis that shrinks was wrong on
+  images that shrink one way and grow the other. After that, 28 conversations of 28 had the reference's tokens and pixels.
+- **The size limit.** The launcher's 1,024 tokens of the Qwen models cost too much here: 50 ids of 90 read right instead of
+  82. A limit of 2,048 still scaled down a 2560x2100 picture and lost a character. The limit is now the encoder's own.
+- **RAM.** The encoder first locked 6.9 GiB for 3.1 of weights. Three causes: `pin_memory` rounds a bank up to a power of two (4 GiB),
+  PyTorch keeps the pinned buffers of the load (2.3 GiB), and the heap keeps the loader's freed buffers, which `mlockall`
+  then locks. `malloc_trim` before the lock gave nothing back; `MALLOC_MMAP_THRESHOLD_=1048576` did (61.0 -> 54.8 GiB with images). The
+  heap was not the encoder's alone: without images the server went from 55.1 to 51.6 GiB on two cards.
+
+## 71. One card's decode, short prompts, and two ways a server could stop (2026-12-29)
+
+Qwen4-35B-A3B NVFP4, answers the model composes at temperature 0.6. The released image with its own profiles (ROCm 10.1) and this
+build on ROCm 10.2, on two cards:
+
+| | released image | this build |
+|---|---:|---:|
+| four conversations of 262k, K/V in RAM (`xtx-xt-4x262k --vision`): one request, at 0 / 60k tokens | 264 / 251 tok/s | 283 / 278 |
+| two requests together / four | 370 / 569 tok/s | 422 / 651 |
+| first token, new prompts of 156 / 370 / 1,042 tokens | 128 / 130 / 184 ms | 73 / 98 / 147 |
+| first token, new prompts of 4.5k / 16.1k tokens | 616 / 1,861 ms | 466 / 1,377 |
+| K/V in VRAM: one request, at 0 / 60k tokens | 271 / 255 tok/s | 286 / 272 |
+| K/V in VRAM: four requests together | 602 tok/s | 646 |
+| the RX 7900 XTX alone: one request, at 0 / 60k tokens | 151 / 146 tok/s | 198 / 195 |
+| the XTX alone: first token, 156 / 370 / 1,042 tokens | 170 / 198 / 266 ms | 178 / 216 / 256 |
+| the XTX alone: first token, 4.5k / 16.1k tokens | 771 / 2,548 ms | 690 / 2,263 |
+
+One card reads its shortest prompts 5-9 % slower than before; which of the new prompt kernels costs it was not looked for.
+Two one-card servers at once, one on each card, served four agents each for 4 minutes: 390 requests, none failed.
+The first setup of the table then served four agents for 12 minutes: 1,609 requests, none failed, 447 codes of 458 hidden in earlier turns given
+back (the wrong answers read are the model refusing, taking the code for a trap), the longest silence 5.2 s, the locked RAM 48.5 -> 48.6 GiB.
+
+- **One card was left behind.** The fused decode kernels of section 67 were written for each card's share of a layer: the 7900
+  XTX alone still made ~1,060 launches a step. They have its shapes now, and its missing experts are read by the kernel that uses
+  them (579 launches). Two settings were two-card only for no reason: the candidates' sampling asked for two cards, and the
+  drafts a step were chosen from Qwen3.8-Flash-Next's step times, so that this model hardly ever checked a second one. The XTX
+  alone, each image on ROCm 10.1 and without `--vision`: 152 and 150 tok/s -> 204 and 204, and at 60k tokens 147 and 145 -> 199 and 198; a
+  step 11.1 -> 9.5 ms, 1.68 -> 1.98 tokens kept.
+- **Two cards.** The attention layer's fill, attention, merge and gate in one launch gave most of it (a step 7.96 -> 7.50 ms), the last
+  fusions 2 %. What is left of a step is the experts' own reads and the exchange between the cards.
+- **Short prompts** are paced by launches and by exchanges, not by arithmetic: two launches instead of about fifteen for a
+  linear-attention layer's inputs, the matrix cores up to 512 rows, the small exchanges on both copy engines at once. Long ones: the
+  hyper-connections by blocks that stay in the last-level cache, the selection over a table as wide as the prompt and not as the
+  context, the n-gram table in RAM.
+- **Two causes of a stuck server, fixed.** (1) While a model loads, a kernel could start before the card saw the memory it was given:
+  section 64 had covered the end of the start only. In a reproduction with 32 streams, expandable segments faulted on both cards in
+  each of 2 runs, plain ones never in 2,304 first writes a card; the start uses plain ones now. The kernel of the start that failed
+  was not identified. (2) The copies between the cards take their completion signals from a ring of 4,096, and one could be armed
+  again before its end had been read: both ranks then waited for each other. It takes two 16k chunks of Qwen3.8-Flash-Next queued
+  one behind the other. A bench found it, and the test hangs on the code before. Whether a served hang ever came from it is not known.
+- **Kernels that spill to scratch memory** (section 65) can be found without a card: Triton and the runtime compiler both build for gfx1100 on
+  the CPU, and the compiled object says how much it needs. Qwen4-35B-A3B's sparse attention no longer goes through Triton; the other
+  kernels have settings without scratch (`FREETOKEN_NO_SPILL`), 2-4 % slower, so off by default. Mistral 5 Nano's indexer scores need none
+  any more.
+- **PyTorch 2.15** takes the 80 MiB workspace of a matrix product at each call where 2.14 kept it: the allocator hands the same block
+  back, but a peak measured around one call now includes it.
+- **Not kept.** The matrix cores for a prompt's dense layers, tried again (3 times slower than the library, as section 67 said); a prompt's
+  linear-attention layers by blocks (no gain: they are bound by arithmetic); the scores, the top-k and the expansion of the
+  selection in one launch (30 -> 28 us a layer in a bench, nothing in the server); the native attention over the decode cache as a
+  launch of its own (replaced by the one above).
+
+## 72. Still open
 
 - A server that froze once in the middle of an answer (2026-12-28): Qwen3.8-Flash-Next NVFP4 on the RX 7900 XTX alone, `--no-mtp`,
   at 17k tokens. Its log stops, with no error; at that second the kernel's log has `sq_intr: error` of type 1 with `priv 1`, as for

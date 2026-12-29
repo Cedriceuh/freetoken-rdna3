@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import os
 import time
+from types import SimpleNamespace
 from typing import Any
 
 import torch
@@ -64,19 +65,36 @@ class Int8WeightOnlyLinearMethod:
             # one row per decoding request; beyond rows_max rows (prefill) the dequantized GEMM below is cheaper
             if x.shape[0] == 1 or (1 < x.shape[0] <= rows_max(*layer.weight.shape) and x.is_contiguous()):
                 return gemv_int8(x, layer.weight, layer.weight_scale)
-        # int8 * fp32 computes in fp32 and rounds once into the activation dtype: the bits of
-        # (weight.float() * scale).to(dtype), without the full-size fp32 temporary
-        w = torch.empty(layer.weight.shape, dtype=x.dtype, device=layer.weight.device)
-        if _TRITON_DEQUANT and x.dtype is torch.bfloat16 and layer.weight.is_cuda and layer.weight.is_contiguous():
+        return F.linear(x, self.dense(layer, x.dtype), layer.bias.to(x.dtype) if layer.bias is not None else None)
+
+    def dense(self, layer: Any, dtype: torch.dtype) -> torch.Tensor:
+        """The weight a prompt's product reads, in ``dtype``. int8 * fp32 computes in fp32 and rounds once: the bits of
+        (weight.float() * scale).to(dtype), without the full-size fp32 temporary."""
+        w = torch.empty(layer.weight.shape, dtype=dtype, device=layer.weight.device)
+        if _TRITON_DEQUANT and dtype is torch.bfloat16 and layer.weight.is_cuda and layer.weight.is_contiguous():
             from freetoken.kernel.triton.int8_dequant import dequant_int8_rows
 
             dequant_int8_rows(layer.weight, layer.weight_scale, w)
         else:
             torch.mul(layer.weight, layer.weight_scale[:, None], out=w)
-        return F.linear(x, w, layer.bias.to(x.dtype) if layer.bias is not None else None)
+        return w
 
     def finalize(self, layer: Any) -> None:
         pass
+
+
+def dense_weight(op: Any) -> torch.Tensor | None:
+    """The bf16 weight of a projection without bias, dequantized if it is int8: for a prompt whose products run by blocks
+    of rows. None for another scheme."""
+    from freetoken.layers.quantization.linear.unquantized import UnquantizedLinearMethod
+
+    if op.bias is not None:
+        return None
+    if isinstance(op.quant_method, Int8WeightOnlyLinearMethod):
+        return op.quant_method.dense(op, torch.bfloat16)
+    if isinstance(op.quant_method, UnquantizedLinearMethod) and op.weight.dtype is torch.bfloat16:
+        return op.weight
+    return None
 
 
 def quantize_rows(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -163,13 +181,65 @@ def convert_model(root: Any) -> tuple[int, int]:
     return converted, freed
 
 
+# FREETOKEN_INT8_JOIN (default 1): two int8 projections of the same input that a module names (``int8_joined``) lie one after
+# the other in VRAM after the compaction, so a decode step reads both in one launch: each output row is its own sum over
+# the same tile, so the same bits
+_JOIN = os.environ.get("FREETOKEN_INT8_JOIN", "1") != "0"
+JOIN_ROWS = 8
+
+
+def _joined_keys(root: Any, state: dict[str, torch.Tensor]) -> dict[str, str]:
+    """State key of a module's first joined int8 tensor -> the key of the one to place right after it."""
+    from freetoken.layers.base import iter_ops
+
+    key_of = {id(v): k for k, v in state.items() if v.is_cuda}
+    pairs: dict[str, str] = {}
+    for op in iter_ops(root) if _JOIN else ():
+        ops = op.int8_joined() if hasattr(op, "int8_joined") else ()
+        if len(ops) != 2 or not all(isinstance(o.quant_method, Int8WeightOnlyLinearMethod) and o.bias is None for o in ops):
+            continue
+        (a, b), names = ops, ("weight", "weight_scale")
+        if a.weight.shape[1] == b.weight.shape[1] and all(id(getattr(o, n)) in key_of for o in ops for n in names):
+            pairs.update({key_of[id(getattr(a, n))]: key_of[id(getattr(b, n))] for n in names})
+    return pairs
+
+
+def joined_weight(a: Any, b: Any) -> Any:
+    """What ``Int8WeightOnlyLinearMethod.apply`` reads as one layer whose output is ``a``'s then ``b``'s, when the
+    compaction placed ``b`` right after ``a`` and the three shapes take the same tiles; else None."""
+    if not all(isinstance(o.quant_method, Int8WeightOnlyLinearMethod) and o.bias is None and o.weight.is_cuda
+               for o in (a, b)):
+        return None
+    from freetoken.kernel.triton.int8_gemv import _config
+
+    (na, k), (nb, kb) = a.weight.shape, b.weight.shape
+    if k != kb or not _config(na, k) == _config(nb, k) == _config(na + nb, k):
+        return None
+    for first, second in ((a.weight, b.weight), (a.weight_scale, b.weight_scale)):
+        if (not first.is_contiguous() or not second.is_contiguous()
+                or first.untyped_storage().data_ptr() != second.untyped_storage().data_ptr()
+                or second.data_ptr() != first.data_ptr() + first.numel() * first.element_size()):
+            return None
+    return SimpleNamespace(weight=a.weight.as_strided((na + nb, k), (k, 1)), bias=None,
+                           weight_scale=a.weight_scale.as_strided((na + nb,), (1,)))
+
+
+def joined_takes(joint: Any, x: torch.Tensor) -> bool:
+    """Whether ``x``'s rows run on the decode GEMVs, whose bits do not depend on the joined shape."""
+    from freetoken.kernel import int8_gemm_wmma
+
+    return (joint is not None and x.dim() == 2 and x.shape[0] <= JOIN_ROWS and x.dtype is torch.bfloat16
+            and x.is_contiguous() and not int8_gemm_wmma.takes(x, joint.weight))
+
+
 def compact_device_tensors(root: Any) -> None:
     """Re-allocate every device tensor of the model's state in one pass, largest first.
 
     Freeing the bf16 weights leaves holes in allocator segments that still hold neighbouring weights; the pools
     sized next are large single allocations that cannot use those holes, and the free-memory reading does not
     count them. A host round trip of the model state (``load_state_dict`` assigns, it does not copy) rebuilds
-    the segments densely. Tensors shared between keys stay shared (moved once by identity).
+    the segments densely. Tensors shared between keys stay shared (moved once by identity). The int8 projections a
+    module reads together (FREETOKEN_INT8_JOIN) are placed one after the other.
     """
     if not torch.cuda.is_available():
         return
@@ -185,14 +255,22 @@ def compact_device_tensors(root: Any) -> None:
         if v.is_cuda and id(v) not in host_by_id:  # copy each shared tensor once (setdefault would copy every key)
             host_by_id[id(v)] = v.to("cpu")
         host[k] = host_by_id[id(v)] if v.is_cuda else v
+    after = _joined_keys(root, state)
     del state
     root.load_state_dict(dict(host))
     release_cached_vram()
     dev_by_id: dict[int, torch.Tensor] = {}
     order = sorted(host, key=lambda k: -(host[k].numel() * host[k].element_size()))
     placed = {}
+    for a, b in after.items():
+        order.remove(b)
+        order.insert(order.index(a) + 1, b)
     for k in order:
         v = host[k]
+        if k in after and id(v) not in dev_by_id and id(host[after[k]]) not in dev_by_id:
+            second = host[after[k]]
+            both = torch.cat([v, second]).to(device)
+            dev_by_id[id(v)], dev_by_id[id(second)] = both[: v.shape[0]], both[v.shape[0]:]
         if k in device_keys and id(v) not in dev_by_id:  # one device allocation per shared tensor, no throwaway copy
             dev_by_id[id(v)] = v.to(device)
         placed[k] = dev_by_id[id(v)] if k in device_keys else v
@@ -245,4 +323,4 @@ def _verify_copies(placed: dict[str, torch.Tensor], host: dict[str, torch.Tensor
         "reliable on this machine; start with FREETOKEN_INT8_COMPACT=0 and report it")
 
 
-__all__ = ["compact_device_tensors", "convert_model", "enabled", "quantize_rows", "Int8WeightOnlyLinearMethod"]
+__all__ = ["compact_device_tensors", "convert_model", "dense_weight", "enabled", "quantize_rows", "Int8WeightOnlyLinearMethod"]

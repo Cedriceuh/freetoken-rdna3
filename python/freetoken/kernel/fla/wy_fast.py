@@ -11,6 +11,7 @@ import triton.language as tl
 from freetoken.kernel.triton.block_ptr import block_1d, block_2d
 from freetoken.kernel.fla.index import prepare_chunk_indices
 from freetoken.kernel.fla.utils import GDN_PREFILL_WARPS
+from freetoken.kernel.no_spill import ENABLED as NO_SPILL
 
 
 # @triton.autotune(
@@ -117,8 +118,8 @@ def recompute_w_u_fwd(
         BK=BK,
         BV=BV,
         IS_VARLEN=cu_seqlens is not None,
-        num_warps=GDN_PREFILL_WARPS or 4,
-        num_stages=1 if GDN_PREFILL_WARPS else 3,
+        num_warps=16 if NO_SPILL else GDN_PREFILL_WARPS or 4,  # 52-64 bytes a lane at 8
+        num_stages=1 if GDN_PREFILL_WARPS or NO_SPILL else 3,
     )
     return w, u
 

@@ -19,6 +19,7 @@ from freetoken.kernel.pinned import alloc_pinned_tensor
 
 RowStore = _row_store.RowStore
 PleStore = _row_store.PleStore
+TableMap = _row_store.TableMap
 
 
 def alloc_sync_flag() -> torch.Tensor:
@@ -99,4 +100,4 @@ def signal(flag: torch.Tensor) -> None:
     _row_store.signal_flag(flag.data_ptr())
 
 
-__all__ = ["RowStore", "PleStore", "alloc_sync_flag", "probe_wait_sync", "wait_reset", "signal"]
+__all__ = ["RowStore", "PleStore", "TableMap", "alloc_sync_flag", "probe_wait_sync", "wait_reset", "signal"]

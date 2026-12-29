@@ -209,6 +209,8 @@ class MoELayer(BaseOP):
 
 
 class OffloadMoELayer(MoELayer):
+    admitted = False  # set by front_admission: the ids of the next decode call are slots already
+
     def __init__(
         self,
         layer_id: int,
@@ -345,6 +347,8 @@ class OffloadMoELayer(MoELayer):
             return False
         if self.layer_id == 0:
             limit = prefill_cached_limit(self)
+            if limit > 0 and _PREFILL_CACHED_SET is None and cache.prefill_needs_no_copy():
+                limit = num_tokens
             cache.prefill_chunk_cached = (0 < num_tokens <= limit and self.quant_method is not None
                                           and self.quant_method.kernel.supports_prefill_slot_map
                                           and cache.prefill_cached_all_ok())
@@ -431,6 +435,21 @@ class OffloadMoELayer(MoELayer):
     # which kernel runs is decided afterwards, in ``_expert_gemm``.
     # ------------------------------------------------------------------
 
+    def front_admission(self, x: torch.Tensor) -> tuple | None:
+        """For the router's launch to give the decode rows ``x``'s experts their slots itself (kernel/moe_front.py), where
+        this layer's kernel then reads every bank of the missing ones: what it needs from the cache, else None."""
+        from freetoken.moe.legacy_format import canonical_role
+
+        cache, routes = self.offload_cache, x.shape[0] * self.top_k
+        reads = getattr(getattr(self.quant_method, "kernel", None), "reads_every_miss", None)
+        if (cache is None or reads is None or cache.is_cpu_layer(self.layer_id) or cache.can_decode_by_map()
+                or cache.pool_slots(self.layer_id) < 2 * routes
+                or not reads(self, x, routes, dict(zip(map(canonical_role, cache.bank_schema), cache.pool_bank_views(self.layer_id))))):
+            return None
+        plan = cache.front_admission(self.layer_id)
+        self.admitted = plan is not None
+        return plan
+
     def _decode_routed(
         self,
         hidden_states: torch.Tensor,
@@ -471,6 +490,12 @@ class OffloadMoELayer(MoELayer):
                     cache, hidden_states, topk_weights, topk_ids, views=views, n=None, alphas=None, is_prefill=False,
                     slot_map=cache.slot_for_id[self.layer_id],
                 )
+        if self.admitted:  # the router's launch gave the experts their slots (kernel/moe_front.py)
+            self.admitted = False
+            return self._expert_gemm(
+                cache, hidden_states, topk_weights, topk_ids, views=cache.pool_bank_views(self.layer_id), n=None, alphas=None,
+                is_prefill=False, misses=cache.miss_reads(self.layer_id, tuple(cache.bank_schema)),
+            )
         # a kernel that reads the slots being filled from host memory itself: the cache copies only the other banks
         reads = getattr(getattr(self.quant_method, "kernel", None), "decode_reads_misses", ())
         misses = cache.miss_reads(self.layer_id, reads) if reads else None

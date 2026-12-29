@@ -171,7 +171,7 @@ def _hc_gate_mix_kernel(
     tl.store(y_ptr + row * stride_y + offs_inner, acc, mask)
 
 
-def hc_gate_mix(x: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch.Tensor:
+def hc_gate_mix(x: torch.Tensor, gate: torch.Tensor, hc_count: int, out: torch.Tensor | None = None) -> torch.Tensor:
     N, DIM = gate.shape
     assert x.shape == gate.shape
     assert DIM % hc_count == 0
@@ -179,8 +179,11 @@ def hc_gate_mix(x: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch.Ten
     assert gate.stride(1) == 1
 
     HC_DIM = DIM // hc_count
-    out = x.new_empty(N, HC_DIM)
-    BLOCK_SIZE = 512
+    if out is None:
+        out = x.new_empty(N, HC_DIM)
+    assert out.shape == (N, HC_DIM) and out.stride(1) == 1 and out.dtype is x.dtype
+    # a prompt's rows: half the work items take half the time on an RX 7900 XTX (hidden 2048), the same bits
+    BLOCK_SIZE = 512 if N <= 64 else 1024
     _hc_gate_mix_kernel[(N, triton.cdiv(HC_DIM, BLOCK_SIZE))](
         x,
         gate,

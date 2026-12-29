@@ -7,6 +7,9 @@ import torch
 import triton
 import triton.language as tl
 from flashlib.kernels.slot_cache import lru_ensure
+from flashlib.kernels.slot_cache.triton.lru_ensure import _lru_ensure_kernel
+
+from freetoken.kernel.no_spill import ENABLED as NO_SPILL
 
 # Hybrid backend: which of a step's missing experts to fetch (when capped below the miss
 # count). "recency" (default) fetches the experts most-recently active before this step
@@ -38,6 +41,17 @@ def ensure_experts(cache, layer_id: int, expert_ids: torch.Tensor) -> None:
     downstream GEMM depends on.
     """
     id_of_slot, usage = cache.pool_state(layer_id)
+    k = expert_ids.numel()
+    if NO_SPILL and k > 128 and not cache.collect_stats:
+        # lru_ensure's launch at 32 warps: its [K, K] dedup spills 64-936 bytes a lane at 8 or 16
+        num_cached = id_of_slot.numel()
+        _lru_ensure_kernel[(1,)](
+            expert_ids, cache.slot_for_id.view(-1), id_of_slot, usage, cache.step, expert_ids, cache.src_indices,
+            cache.evict_slots, cache.num_indices, None, k, num_cached, layer_id * cache.num_experts,
+            BLOCK_K=triton.next_power_of_2(k), BLOCK_C=triton.next_power_of_2(num_cached),
+            USAGE_MAX=torch.iinfo(usage.dtype).max, COLLECT_STATS=False, num_warps=32,
+        )
+        return
     lru_ensure(
         expert_ids,
         cache.slot_for_id.view(-1),

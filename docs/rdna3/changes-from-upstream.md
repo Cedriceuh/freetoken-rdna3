@@ -567,6 +567,9 @@ above). Measurements: [mistral5-nano.md](mistral5-nano.md).
 | `python/freetoken/engine/engine.py`, `engine/graph.py`, `engine/spec_protocol.py`, `scheduler/scheduler.py` | 52/23, 5/1, 4/0, 7/2 | the scheduler picks a verify or plain decode phase from the proposer's `use_verify`; the engine captures a second target decode graph family (`decode_graph_runner`, `graph_runner_for`, `GraphRunner(init_attn_capture=False)` sharing the SDSA capture scratch) for the fallback, and tears both down on shutdown/rebuild |
 | `python/freetoken/layers/embedding.py`, `tests/layers/test_lm_head_dump.py` | 4/2, 3/3 | `ParallelLMHead.forward` keeps a verify step's logits local like a decode row under `FREETOKEN_SPARSE_LOGITS` (`phase == "verify"`), so the spec runner gathers once, contiguous, outside the verify graph; a second `gather_full` returned a non-contiguous slice whose row stride made the sampling kernels write past `probs`; test covers the verify phase |
 | `docs/rdna3/mistral5-nano.md`, `docs/rdna3/options.md`, `docs/rdna3/options-internals.md`, `docs/rdna3/README.md`, `docs/rdna3/journey.md`, `llms.txt`, `llms-full.txt`, `progress-mistral5-nano.md` | new (208), 43/1, 2/2, 4/4, 107/1, 8/7, 431/24, new (1,787) | the model page, Mistral options and journey section, index/llms-full and the port's progress/task log (working file); MTP opt-in measurements, verify-logits fix and concurrency fallback |
+| `python/freetoken/models/mistral5_nano/vision.py`, `python/freetoken/mm/processors/mistral5_nano.py`, `python/freetoken/tokenizer/renderers/mistral5.py`, `tests/models/test_mistral5_nano_vision.py` | new (138), new (153), new (17), new (249) | image input for Mistral 5 Nano: the vision encoder, the resizing and normalization of mistral-common 2.0.0rc1 without OpenCV, the renderer that places the images in the prompt |
+| `python/freetoken/models/mistral5_nano/{args,config,weight,model}.py`, `models/register.py`, `mm/processor.py`, `tokenizer/mistral_chat.py`, `tokenizer/tekken.py`, `server/args.py` | edited | the encoder's configuration and tensors, built on rank 0 only; images in user messages and tool results, tool results in the order of their calls, control tokens written in a text read as text |
+| `python/freetoken/models/weight_stream.py` | 5/1 | every streamed vision tower: its bank takes its own size in RAM instead of the next power of two, and the load's pinned buffers are given back |
 
 ## On upstream up to `7406070`
 
@@ -603,6 +606,24 @@ Line counts against this repository's `0a37e0e`.
 | `python/freetoken/kernel/csrc/jit/code_warm.cuh` | new | those kernels read their own code ahead |
 | `python/freetoken/kernel/triton/ensure_copy.py`, `moe/offload_cache.py`, `layers/moe.py` | 68/54, 33/3, 11/0 | a step whose experts all hold a slot skips the deduplication; experts that lost their slot are back before a decode that reads the slot map |
 | `python/freetoken/kernel/triton/fast_launch.py` | 88/42 | a Triton launch in 9.5 us of host time instead of 14.5 (the same bits) |
+
+## Qwen4-35B-A3B: one card's decode in the fused kernels, short prompts, two causes of a stuck server
+
+| File | Change |
+|---|---|
+| `python/freetoken/kernel/qsa_step.py`, `kernel/csrc/jit/qsa_step.cuh`, `kernel/csrc/jit/qsa_ops.cuh` (new), `kernel/csrc/jit/qsa_prefill.cuh` | `FREETOKEN_QSA_NATIVE=3`: a decode step's K/V fill, sparse attention, merge and gate in one launch, over K/V in host RAM too |
+| `python/freetoken/kernel/gdn_step.py`, `moe_front.py`, `nvfp4_grouped.py`, `host_allreduce.py` and their `.cuh`, `models/qwen4_exp/hc.py`, `tests/kernels/test_hc_chain_alone.py` | the fused decode kernels at one card's shapes: every head, whole columns, the hyper-connection's chain without an exchange, missing experts read where they are used |
+| `python/freetoken/kernel/moe_front.py`, `moe/offload_cache.py`, `tests/kernels/test_moe_front_admission.py` | `FREETOKEN_MOE_FRONT_ADMIT`: the expert cache's admission in the routing launch |
+| `python/freetoken/kernel/triton/qk_norm_rope.py`, `kernel/triton/qsa/compress.py`, `attention/qsa_sparse.py`, `models/qwen4_exp/attention.py` | the norms and the rope in one launch without `--vision` too; `FREETOKEN_QSA_FUSED_POOL`: the group compression in the launch that writes the K/V |
+| `python/freetoken/layers/quantization/int8_weight_only.py`, `tests/kernels/test_int8_join.py` (new) | `FREETOKEN_INT8_JOIN`: two projections of the same input read as one matrix |
+| `python/freetoken/kernel/triton/gdn_prompt.py`, `layers/linear_attn/gdn.py`, `tests/kernels/test_gdn_prompt.py` | `FREETOKEN_GDN_PROMPT`: a prompt's linear-attention inputs in two launches |
+| `python/freetoken/models/qwen4_exp/hc.py`, `moe/prefill_hooks.py`, `layers/moe.py`, `tests/models/qwen4_exp/test_hc_blocks.py`, `tests/moe/test_late_all_reduce.py` | `FREETOKEN_HC_BLOCK`, `FREETOKEN_PREFILL_LATE_AR`: a prompt's hyper-connections by blocks, started on the blocks already exchanged |
+| `python/freetoken/kernel/row_store.py`, `kernel/csrc/row_store/row_store_ext.cpp`, `models/qwen4_exp/ple_disk.py` | `FREETOKEN_PLE_RAM`: the n-gram table mapped and locked in RAM, one copy for every rank |
+| `python/freetoken/kernel/dma_allreduce.py` | `FREETOKEN_DMA_ALLREDUCE_SMALL_KB`: a short prompt's exchanges both ways at once on the copy engines |
+| `python/freetoken/kernel/csrc/jit/ordered_copy.cuh`, `kernel/ordered_copy.py`, `utils/torch_utils.py`, `engine/engine.py` | a completion signal is armed again only once its end was read; `FREETOKEN_PLAIN_START` |
+| `python/freetoken/engine/vram_guard.py`, `scheduler/scheduler.py` | `FREETOKEN_PREFILL_VRAM_WAIT_S`: prompts wait for VRAM another program took |
+| `python/freetoken/kernel/no_spill.py`, `tests/kernels/test_no_spill.py` (new), `kernel/triton/{qsa/attend,spec_sampling,ensure_copy,exl3}.py`, `kernel/fla/{chunk_fwd,wy_fast}.py`, `moe/{offload_kernels,fused_nvfp4}.py` | `FREETOKEN_NO_SPILL` (off by default): no Triton kernel of the Qwen path in scratch memory |
+| `python/freetoken/kernel/sdsa_score.py`, `kernel/csrc/jit/sdsa_score.cuh` | Mistral 5 Nano's indexer scores without scratch memory |
 
 ## Tooling and documentation
 

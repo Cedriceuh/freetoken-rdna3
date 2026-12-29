@@ -83,7 +83,7 @@ def test_rows_do_not_depend_on_each_other(experts):
     assert torch.equal(h, h2) and torch.equal(d, d2)
 
 
-@pytest.mark.parametrize("I", [288, 224])
+@pytest.mark.parametrize("I", [512, 288, 224])
 @pytest.mark.parametrize("experts", [9, 64])
 def test_one_launch(I, experts):
     """Both projections with the epilogue in one launch: the bits of the two launches, the counters left zero."""
@@ -102,3 +102,42 @@ def test_one_launch(I, experts):
         assert want.shape == (M, H)
         assert torch.equal(ng.experts(x, gu, dn, ids, tw, slot_map, (shared, gate)), want), M
         assert int(ng._done(x.device).abs().sum()) == 0
+
+
+@pytest.mark.parametrize("I", [512, 288])
+@pytest.mark.parametrize("globals_too", [True, False])
+@pytest.mark.parametrize("missing", [0, 1, 7, 40])
+def test_missing_experts_come_from_host_memory(I, globals_too, missing):
+    """Slots being filled: the bits of an up-to-date cache, and every row of the experts read stored in their slots."""
+    from freetoken.kernel import nvfp4_grouped as ng
+
+    g = torch.Generator().manual_seed(missing)
+    H, top_k, S, M = 2048, 8, 48, 7
+    roles = ("gate_up", "gate_up_scale", "gate_up_global", "down", "down_scale", "down_global")
+    full = [*_bank(S, 2 * I, H, g), *_bank(S, H, I, g)]
+    host_row = torch.randperm(S, generator=g).to(torch.int32)  # a slot's row in the host banks
+    order = torch.argsort(host_row)
+    host = [t.cpu()[order].contiguous().pin_memory() for t in full]
+    ids = torch.stack([torch.randperm(40, generator=g)[:top_k] for _ in range(M)]).to(torch.int32).cuda()
+    used = ids.unique()
+    gone = used[torch.randperm(used.numel(), generator=g).cuda()[:missing]]
+    slots = [t.clone() for t in full]
+    for role, t in zip(roles, slots):
+        if globals_too or not role.endswith("global"):
+            t.view(torch.uint8)[gone.long()] = 0x33
+    room = torch.full((M * top_k,), 5, dtype=torch.int32)  # entries past the count mean nothing
+    evict, src = room.clone(), room.clone()
+    evict[: gone.numel()], src[: gone.numel()] = gone.cpu(), host_row[gone.cpu().long()]
+    plan = (evict.cuda(), src.cuda(), torch.tensor([gone.numel()], dtype=torch.int64).cuda(),
+            torch.tensor([t.data_ptr() for t in host], dtype=torch.int64).cuda())
+    misses = plan, {r: (k, 0) for k, r in enumerate(roles) if globals_too or not r.endswith("global")}
+    x, shared = (torch.randn(M, H, generator=g).to(torch.bfloat16).cuda() for _ in range(2))
+    tw, gate = torch.rand(M, top_k, generator=g).cuda(), torch.rand(M, generator=g).cuda()
+    want = ng.experts(x, full[:3], full[3:], ids, tw, None, (shared, gate))
+    apart = [t.clone() for t in slots]
+    assert torch.equal(ng.experts(x, slots[:3], slots[3:], ids, tw, None, (shared, gate), misses), want)
+    h = ng.gate_up_act(x, *apart[:3], ids, misses=misses)
+    assert torch.equal(ng.down(h, *apart[3:], ids, tw, epilogue=(shared, gate), misses=misses), want)
+    for got in (slots, apart):
+        for role, a, b in zip(roles, got, full):
+            assert torch.equal(a.view(torch.uint8), b.view(torch.uint8)), role

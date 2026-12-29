@@ -170,9 +170,20 @@ class TritonNvfp4MoEKernel(MoEKernel):
         ``ExpertView.slot_map``, on banks that hold every expert."""
         from freetoken.kernel import nvfp4_grouped
 
+        return self._grouped(layer, x, topk_ids.numel(), views)
+
+    def reads_every_miss(self, layer, x, routes: int, views) -> bool:
+        """Whether ``apply`` reads all the banks of a missing expert from host memory, given its copy plan: nothing is
+        left to copy once the experts have their slots."""
+        return self._grouped(layer, x, routes, views)
+
+    @staticmethod
+    def _grouped(layer, x, routes: int, views) -> bool:
+        from freetoken.kernel import nvfp4_grouped
+
         return (nvfp4_grouped.available() and x.dtype is torch.bfloat16 and layer.activation == "silu"
                 and not layer.apply_router_weight_on_input
-                and nvfp4_grouped.takes(topk_ids.numel(), views["gate_up"], views["down"]))
+                and nvfp4_grouped.takes(routes, views["gate_up"], views["down"]))
 
 
 class W4a4Nvfp4MoEKernel(TritonNvfp4MoEKernel):

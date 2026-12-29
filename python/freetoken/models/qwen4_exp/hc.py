@@ -24,6 +24,7 @@ from freetoken.kernel.triton.hc import (
     hc_silu,
 )
 from freetoken.layers import BaseOP, LinearReplicated
+from freetoken.moe.prefill_hooks import settle
 
 if TYPE_CHECKING:
     from freetoken.models.config import ModelConfig
@@ -40,11 +41,16 @@ _HC_MIX_IN_GEMV = os.environ.get("FREETOKEN_HC_MIX_IN_GEMV", "1") != "0"
 # launch (kernel/int8_gemv_exact.py, the same bits)
 _HC_DOWN_MIX = os.environ.get("FREETOKEN_HC_DOWN_MIX", "1") == "1"
 
-# FREETOKEN_HC_CHAIN (default 0): with the host all-reduce, a decode step of up to 32 rows runs a block's closing
-# all-reduce, the combine, the norm and the next hyper-connection's two int8 projections with the mix in one launch
+# FREETOKEN_HC_CHAIN (default 0): a decode step of up to 32 rows runs a block's closing (host) all-reduce, where there is
+# one, the combine, the norm and the next hyper-connection's two int8 projections with the mix in one launch
 # (kernel/csrc/jit/hc_chain.cuh): two to three launches less a block; up to 4 rows the bits of the separate GEMVs, past
 # them the projections' sums are taken in an order of their own (a rounding change)
 _HC_CHAIN = os.environ.get("FREETOKEN_HC_CHAIN", "0") == "1"
+
+# FREETOKEN_HC_BLOCK (default 0: off): a prompt's hyper-connections run by blocks of about this many rows, from the
+# combine to the mixed streams: a block stays in the card's last-level cache from one launch to the next, and the normed
+# streams and the gates of a whole chunk are never in VRAM (512 MiB at 16k tokens). The products round differently
+_HC_BLOCK = int(os.environ.get("FREETOKEN_HC_BLOCK", "0"))
 
 
 def grouped_plus_one_rms_norm(
@@ -157,11 +163,15 @@ class GatedResidual(BaseOP):
         return down[:, : self.lowrank], down[:, self.lowrank : self.lowrank + self.hc_count]
 
     def _mix_kernel(self, R: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor | None]:
+        norm = lambda a, b: grouped_gemma_rmsnorm(R[a:b], self.hc_norm.weight, self.hc_norm.eps, self.hc_count)  # noqa: E731
+        by_blocks = self._mix_blocks(R, norm)
+        if by_blocks is not None:
+            return by_blocks
         return self.mix_normed(grouped_gemma_rmsnorm(R, self.hc_norm.weight, self.hc_norm.eps, self.hc_count))
 
     def mix_normed(self, rn: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor | None]:
         """``mix`` from the already normed streams (``combine_norm`` of the block before computed them)."""
-        if isinstance(rn, tuple):  # FREETOKEN_HC_CHAIN: the launch before mixed them too
+        if isinstance(rn, tuple):  # FREETOKEN_HC_CHAIN, FREETOKEN_HC_BLOCK: mixed with the norm already
             return rn
         fused = self._mix_int8(rn)
         if fused is not None:
@@ -169,6 +179,37 @@ class GatedResidual(BaseOP):
         lora, s = self._down(rn)
         gate = self.input_mix_weight_up.forward(hc_silu(lora, self.hc_count))
         return hc_gate_mix(rn, gate, self.hc_count), s
+
+    def takes_blocks(self, rows: int) -> bool:
+        """Whether a prompt of ``rows`` rows goes by blocks (FREETOKEN_HC_BLOCK), from its length alone."""
+        return _HC_BLOCK > 0 and (rows + _HC_BLOCK // 2) // _HC_BLOCK >= 2
+
+    def _mix_blocks(self, R: torch.Tensor, norm) -> Tuple[torch.Tensor, torch.Tensor | None] | None:
+        """``mix`` of a prompt's rows by blocks (FREETOKEN_HC_BLOCK), ``norm(a, b)`` giving the normed streams of rows
+        [a, b); None when it does not apply. The weights are dequantized once for all the blocks."""
+        rows = R.shape[0]
+        if not self.takes_blocks(rows) or self.inject_apart or R.dtype is not torch.bfloat16 or R.stride(-1) != 1:
+            return None
+        from freetoken.layers.quantization.int8_weight_only import dense_weight
+
+        weights = [dense_weight(op) for op in (
+            self.input_mix_weight_down_block_inject if self.use_combine else self.input_mix_weight_down,
+            self.input_mix_weight_up)]
+        if any(w is None for w in weights):
+            return None
+        mixed = R.new_empty(rows, self.hidden_size)
+        inject = R.new_empty(rows, self.hc_count) if self.use_combine else None
+        step = -(-rows // ((rows + _HC_BLOCK // 2) // _HC_BLOCK)) + 15 & ~15
+        for a in range(0, rows, step):
+            b = min(a + step, rows)
+            rn = norm(a, b)
+            cols = F.linear(rn, weights[0])
+            gate = F.linear(hc_silu(cols[:, : self.lowrank], self.hc_count), weights[1])
+            hc_gate_mix(rn, gate, self.hc_count, out=mixed[a:b])
+            if inject is not None:
+                inject[a:b] = cols[:, self.lowrank : self.lowrank + self.hc_count]
+            del rn, cols, gate  # the next block takes the same memory: it is in the cache
+        return mixed, inject
 
     def _mix_int8(self, rn: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor | None] | None:
         """Int8 decode rows: the down GEMV stores the lora columns through ``hc_silu`` (FREETOKEN_HC_SILU_EPILOGUE) and
@@ -261,9 +302,43 @@ class GatedResidual(BaseOP):
         """Return the block input ``x [T, hidden]`` and the inject logits ``s [T, hc_count]`` (None if no combine)."""
         return self._mix_kernel(R) if R.is_cuda else self._mix_torch(R)
 
-    def combine_norm(self, R: torch.Tensor, y: torch.Tensor, s: torch.Tensor, nxt: "GatedResidual"):
-        """``combine``, then the normed streams ``nxt.mix`` starts from, in one kernel: (R', Rn') for ``nxt.mix_normed``."""
+    def combine_norm(self, R: torch.Tensor, y: torch.Tensor, s: torch.Tensor, nxt: "GatedResidual", mix: bool = True,
+                     works: list | None = None):
+        """``combine``, then the normed streams ``nxt.mix`` starts from, in one kernel: (R', Rn') for ``nxt.mix_normed``.
+        A prompt under FREETOKEN_HC_BLOCK (and ``mix``): (R', what ``nxt.mix`` returns), which ``nxt.mix_normed`` hands on.
+        ``works``: the all-reduces of ``y`` still on their way (moe/prefill_hooks.py LATE_AR), waited for as its rows are read."""
+        works = works or []
+        if _HC_BLOCK and _HC_INPLACE and mix:
+            def norm(a: int, b: int) -> torch.Tensor:
+                settle(works, b)
+                return hc_combine_rmsnorm(R[a:b], y[a:b], s[a:b], nxt.hc_norm.weight, nxt.hc_norm.eps, self.hc_count,
+                                          inplace=True)[1]
+
+            by_blocks = nxt._mix_blocks(R, norm)
+            if by_blocks is not None:
+                return R, by_blocks
+        settle(works)
+        if mix and _HC_CHAIN:
+            chained = self._chain_alone(R, y, s, nxt)
+            if chained is not None:
+                return R, chained
         return hc_combine_rmsnorm(R, y, s, nxt.hc_norm.weight, nxt.hc_norm.eps, self.hc_count, inplace=_HC_INPLACE)
+
+    def _chain_alone(self, R: torch.Tensor, y: torch.Tensor, s: torch.Tensor, nxt: "GatedResidual"):
+        """FREETOKEN_HC_CHAIN where no all-reduce closes the block (one card): the combine, the norm and what ``nxt.mix``
+        returns from one launch, up to 32 rows; else None."""
+        w = nxt.hc_norm.weight
+        if not (_HC_INPLACE and 1 <= R.shape[0] <= 32 and self.hidden_size > 1024 and s is not None
+                and R.dtype is y.dtype is w.dtype is torch.bfloat16 and R.is_contiguous() and y.is_contiguous()
+                and R.data_ptr() % 16 == 0 and y.data_ptr() % 16 == 0):
+            return None
+        ops = nxt.chain_operands()
+        if ops is None:
+            return None
+        from freetoken.kernel.host_allreduce import hc_chain_alone
+
+        out = hc_chain_alone(y, R, s, w, nxt.hc_norm.eps, *ops)
+        return None if out is None else nxt.chained(*out)
 
     def combine(self, R: torch.Tensor, y: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
         """Inject the block output ``y [T, hidden]`` back into every stream of ``R``."""

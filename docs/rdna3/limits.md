@@ -26,8 +26,9 @@ What the server locks after its start ([how these figures are taken](#how-the-ra
 | one card | 74 GiB | 53 GiB |
 
 Qwen4-35B-A3B NVFP4 locks 32 GiB on two cards, 26 GiB on one and 47 GiB with four requests of 262k
-([every layout](qwen4-35b.md#contexts-and-concurrent-requests)). Mistral 5 Nano locks 54 GiB on two
-cards, 52 GiB on one and 63 GiB with four requests of 262k ([its layouts](mistral5-nano.md#running-it)). The rest
+([every layout](qwen4-35b.md#contexts-and-concurrent-requests)), and its n-gram table takes 19 GiB more where 30 GiB stay
+free beside it. Mistral 5 Nano locks 52 GiB on two
+cards, 49 GiB on one and 61 GiB with four requests of 262k ([its layouts](mistral5-nano.md#running-it)). The rest
 of this section is Qwen3.8-Flash-Next's ([its layouts](qwen3.8-flash-next.md#contexts-and-concurrent-requests)). What each option
 adds or frees: [options.md](options.md#at-a-glance-what-each-choice-costs-in-ram-and-vram).
 
@@ -162,14 +163,15 @@ only (more ranks would use RCCL). Nothing beyond two GPUs has been run.
 
 The settings are tuned for Qwen3.8-Flash-Next NVFP4 (the tuned kernel tiles, the chunk sizes and the memory ratios are
 this model's). Qwen4-35B-A3B NVFP4, the 35B model of the same family, runs on them with kernels of its own: 240-264 tok/s with room for
-four requests of 262k in ~47 GiB of RAM on two cards ([qwen4-35b.md](qwen4-35b.md)). Mistral 5 Nano (95B, text only)
+four requests of 262k in ~47 GiB of RAM on two cards ([qwen4-35b.md](qwen4-35b.md)). Mistral 5 Nano (95B)
 runs on one card or two with settings of its own ([mistral5-nano.md](mistral5-nano.md)). ERNIE 5.5 Flash Preview has a server
 of its own ([ernie55.md](ernie55.md)). Other models FreeToken supports ([models.md](../models.md)) should load with upstream's behavior plus
 the ROCm fixes (untested here); the tuning options may or may not apply to them.
 
 ## Images (vision)?
 
-The two Qwen models only: this build serves the text of Mistral 5 Nano, and `rdna3/serve.sh` refuses `--vision` with it.
+The two Qwen models and Mistral 5 Nano. What follows is the Qwen models'; Mistral 5 Nano has a tower and a size limit of its
+own ([its page](mistral5-nano.md#images---vision-off-by-default)).
 
 Off by default: `rdna3/serve.sh` passes `--text-model-only` unless it is started with `--vision`. Measured on
 `xtx-xt`, `xtx` and `xt`, up to each setup's full context ([benchmarks.md](benchmarks.md#images---vision-xtx-xt)).

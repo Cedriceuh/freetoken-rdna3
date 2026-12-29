@@ -1409,6 +1409,11 @@ class OffloadMoeCache:
             raise RuntimeError("MoE slot cache: experts without a slot before a decode step that reads the slot map")
         self._wait_side_copies()
 
+    def prefill_needs_no_copy(self) -> bool:
+        """Every expert of every layer keeps its slot from one prefill chunk to the next: a chunk of any length reads them
+        in place, where a full-layer one would copy each layer into the double buffers and lose the slots under them."""
+        return _WARM_ALL and _ALL_RESIDENT and self._holds_every_expert()
+
     def begin_cached_chunk(self, cached: bool) -> None:
         """Layer 0 of a prefill chunk, once its path is decided (``cached``: through the slot cache): whether every
         expert of every layer holds a slot (FREETOKEN_PREFILL_ALL_RESIDENT; one host sync). A full-layer chunk before
@@ -1838,6 +1843,21 @@ class OffloadMoeCache:
         plan = (self.evict_slots, self.src_indices, self.num_indices, self._copy_src_ptrs[layer_id])
         rows = self._row_bytes[self.layer_layout[layer_id]]
         return plan, {name: (k, rows[k]) for name, k in index.items()}
+
+    def front_admission(self, layer_id: int) -> tuple | None:
+        """What ``moe_front.run`` needs to give a decode step's experts their slots itself (FREETOKEN_MOE_FRONT_ADMIT),
+        for a layer whose kernel then reads every bank of the missing ones (``miss_reads``); the plan is staged as
+        ``ensure_experts`` would. None: the admission has something else to count or to copy."""
+        from freetoken.kernel.triton import ensure_copy
+
+        id_of_slot, usage = self.pool_state(layer_id)
+        if (self.decode_target != "gpu" or self.collect_stats or self.collect_decode_freq or self.gate_up_alpha is not None
+                or not ensure_copy.ENABLED or ensure_copy._STRIPES != 128 or self.miss_reads(layer_id, tuple(self.bank_schema)) is None):
+            return None
+        self._pending_src_layer = layer_id
+        self._pending_whole_layer = False
+        return (self.slot_for_id.view(-1), id_of_slot, usage, self.step.view(1), self.src_indices, self.evict_slots,
+                self.num_indices, layer_id * self.num_experts, ensure_copy._HIT_BONUS)
 
     def expert_dma(self):
         """The copy engine's host thread over this cache's banks and slots (kernel/expert_dma.py), or None where it cannot

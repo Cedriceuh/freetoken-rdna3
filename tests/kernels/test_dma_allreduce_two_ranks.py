@@ -81,8 +81,54 @@ def _run(rank, port, results, batches="1", yields="1"):
     dist.destroy_process_group()
 
 
+def _run_small(rank, port, results):
+    """FREETOKEN_DMA_ALLREDUCE_SMALL_KB: small messages between large ones, on the same flags."""
+    import torch.distributed as dist
+
+    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port), FREETOKEN_DMA_ALLREDUCE="1",
+                      FREETOKEN_DMA_ALLREDUCE_MIN_KB="8192", FREETOKEN_DMA_ALLREDUCE_SMALL_KB="256")
+    dist.init_process_group("gloo", rank=rank, world_size=2)
+    torch.cuda.set_device(rank)
+    from freetoken.kernel.dma_allreduce import DmaAllReduce
+
+    ar, ok = DmaAllReduce(rank, 2, dist.group.WORLD), True
+    g = torch.Generator().manual_seed(7)
+    for it in range(60):
+        rows, dt = ((150, torch.bfloat16), (1337, torch.bfloat16), (2048, torch.bfloat16), (333, torch.float32), (9000, torch.bfloat16))[it % 5]
+        pair = [(torch.randn((rows, 2048), generator=g) * (1 + r)).to(dt).cuda() for r in range(2)]
+        want = (pair[0].float() + pair[1].float()).to(dt)
+        x = torch.empty_like(want)
+        assert ar.supports(x) and ar.is_small(x) == (rows * 2048 * dt.itemsize < 8 << 20)
+        x.copy_(pair[rank])  # a launch right before the message
+        ar(x)
+        x.mul_(2)  # and one right behind it, then a second message at once
+        y = pair[rank].clone()
+        ar(y)
+        ok &= torch.equal(x, want * 2) and torch.equal(y, want)
+    assert not ar.supports(torch.empty(10, 2048, dtype=torch.bfloat16, device="cuda"))
+    # the host far ahead of the cards: more copies queued than the ring has signals
+    ar.small_piece, x = 64 << 10, pair[rank][:2000].clone()
+    want = (pair[0][:2000].float() + pair[1][:2000].float()).to(dt)
+    for _ in range(100):
+        ar(x)
+        x.copy_(pair[rank][:2000])
+    ar(x)
+    ok &= torch.equal(x, want)
+    results[rank] = bool(ok)
+    ar.close()
+    dist.destroy_process_group()
+
+
+def test_small_messages_both_ways_at_once():
+    _spawn(_run_small)
+
+
 @pytest.mark.parametrize("batches, yields", [("1", "1"), ("1", "0"), ("0", "0")])
 def test_dma_send_all_reduce_two_ranks(batches, yields):
+    _spawn(_run, batches, yields)
+
+
+def _spawn(target, *args):
     import torch.multiprocessing as mp
 
     with socket.socket() as s:
@@ -90,7 +136,7 @@ def test_dma_send_all_reduce_two_ranks(batches, yields):
         port = s.getsockname()[1]
     ctx = mp.get_context("spawn")
     results = ctx.Manager().dict()
-    procs = [ctx.Process(target=_run, args=(r, port, results, batches, yields)) for r in range(2)]
+    procs = [ctx.Process(target=target, args=(r, port, results, *args)) for r in range(2)]
     for p in procs:
         p.start()
     for p in procs:

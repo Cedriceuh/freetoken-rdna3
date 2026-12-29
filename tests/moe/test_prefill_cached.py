@@ -424,9 +424,9 @@ def test_path_is_decided_once_per_forward_for_every_layer(monkeypatch):
 
     monkeypatch.setattr(moe, "_PREFILL_CACHED_SET", None)  # the default threshold, whatever FREETOKEN_PREFILL_CACHED_MAX says
 
-    all_ok = [True]
+    all_ok, holds_all = [True], [False]
     cache = SimpleNamespace(prefill_chunk_cached=False, prefill_cached_all_ok=lambda: all_ok[0],
-                            begin_cached_chunk=lambda cached: None)
+                            begin_cached_chunk=lambda cached: None, prefill_needs_no_copy=lambda: holds_all[0])
     method = SimpleNamespace(kernel=SimpleNamespace(supports_prefill_slot_map=True))
 
     def layer(i):
@@ -435,6 +435,11 @@ def test_path_is_decided_once_per_forward_for_every_layer(monkeypatch):
     decide = OffloadMoELayer.prefill_cached
     assert not decide(layer(0), 4096) and not decide(layer(47), 4096) and not decide(layer(48), 1)
     assert decide(layer(0), 200) and decide(layer(47), 200) and decide(layer(48), 1)
+    holds_all[0] = True  # a slot for every expert: nothing to copy, whatever the length, unless a limit is set
+    assert decide(layer(0), 16384) and decide(layer(47), 16384)
+    monkeypatch.setattr(moe, "_PREFILL_CACHED_SET", 2400)
+    assert not decide(layer(0), 16384) and decide(layer(0), 2400)
+    monkeypatch.setattr(moe, "_PREFILL_CACHED_SET", None)
     all_ok[0] = False  # a CPU or unpinned layer anywhere: no layer takes it
     assert not decide(layer(0), 200) and not decide(layer(48), 1)
 

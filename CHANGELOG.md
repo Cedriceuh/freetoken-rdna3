@@ -16,10 +16,17 @@ What each change measured, and how it was found: [docs/rdna3/journey.md](docs/rd
   it starts, starts it with `serve.sh` and follows the server.
 - `rdna3/serve.sh --max-ram GIB`: the most RAM the server may take, less to keep room for other programs, more on a
   machine kept for it. `--check` lists how many requests fit, by context.
-- Mistral 5 Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, 95B, text only), on two cards or on one, with five profiles
+- Mistral 5 Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, 95B, text and images), on two cards or on one, with five profiles
   of its own, its MTP draft head on: 130-148 tok/s decode and 5,780-8,010 tok/s of prompt from 10k to 250k tokens on the
   XTX + XT, 54 GiB of RAM; four conversations of 262k in 63 GiB; up to 1M tokens. Agentic benchmark: 18 of 29 in one run
-  ([mistral5-nano.md](docs/rdna3/mistral5-nano.md)). `rdna3/serve.sh --check` suggests its profiles; `--vision` is refused.
+  ([mistral5-nano.md](docs/rdna3/mistral5-nano.md)). `rdna3/serve.sh --check` suggests its profiles; `--vision` serves its image encoder (+3 GiB of RAM).
+- Qwen4-35B-A3B answers sooner and writes faster than the release before: four conversations of 262k on two cards, new prompts' first
+  token 20-43 % sooner, one request 264 -> 283 tok/s, four together 569 -> 651; the RX 7900 XTX alone 151 -> 198 tok/s, its prompts under 400 tokens 5-9 % slower. Its n-gram table goes to
+  RAM where 30 GiB stay free beside it (+19 GiB, `FREETOKEN_PLE_RAM`)
+  ([journey.md](docs/rdna3/journey.md#71-one-cards-decode-short-prompts-and-two-ways-a-server-could-stop-2026-12-29)).
+- Two causes of a server that stops answering are fixed: memory used before the card could see it while a model loads
+  (`FREETOKEN_PLAIN_START`), and a completion signal used twice in the copies between two cards.
+- When another program takes a card's VRAM, prompts wait up to 60 s for it instead of being refused (`FREETOKEN_PREFILL_VRAM_WAIT_S`).
 - A start no longer takes twice as long on a host short of free memory (`FREETOKEN_MLOCK_EARLY`, on): the expert
   banks and the device-mapped host blocks are locked as they are filled instead of once the model is loaded, so the
   kernel's compaction no longer moves pages the driver has mapped while the rest loads. Qwen3.8-Flash-Next NVFP4 with a

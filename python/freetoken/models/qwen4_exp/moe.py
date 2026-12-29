@@ -57,14 +57,6 @@ def _block_tokens(kernel) -> int:
     return EXL3_PREFILL_BLOCK if isinstance(kernel, TritonExl3MoEKernel) else fused_nvfp4.NVFP4_PREFILL_BLOCK
 
 
-def _cached_limit(experts) -> int:
-    """The longest chunk the slot-cache path may take (FREETOKEN_PREFILL_CACHED_MAX), from the setting alone: whether a
-    chunk takes it also depends on each rank's cache, so a longer one surely takes the full-layer path on every rank."""
-    from freetoken.layers.moe import prefill_cached_limit
-
-    return prefill_cached_limit(experts)
-
-
 def _min_votes(cache) -> int:
     if _PREDICT_MIN_VOTES == "auto":
         return 2 if cache is not None and cache.quant_format == "nvfp4" else 1
@@ -153,10 +145,11 @@ class Qwen4ExpMoE(Qwen3_5MoE):
                     and self.experts.offload_cache.can_copy_async_prefill(self.experts.layer_id))
         if split_pf:
             routing = self.experts.prefill_select(hidden_states, router_logits)
-        # decided the same way on every rank (the chunk length, the cache path decided at layer 0, the agreed layer)
+        # decided the same way on every rank (the chunk length, the agreed layer), whichever path each rank's cache takes:
+        # both hand their blocks over
         block = _block_tokens(getattr(self.experts.quant_method, "kernel", None))
         blocks = (_AR_OVERLAP and self._comm is not None and get_global_ctx().batch.is_prefill and block > 0
-                  and num_tokens > max(block, _cached_limit(self.experts)) and self._ranks_agree_on_blocks())
+                  and num_tokens > block and self._ranks_agree_on_blocks())
         topk = self._down_topk(both) if both is not None and not split and not split_pf else None
         if front is not None:
             shared, topk = front[0], front[2:]
@@ -182,7 +175,7 @@ class Qwen4ExpMoE(Qwen3_5MoE):
                     rows = out[start:end]
                     shared_gate_sum_mul_add(routed[start:end].view(end - start, 1, hidden_dim), shared[start:end],
                                             hidden_states[start:end], gate_w, out=rows, warps_tokens=num_tokens)
-                    works.append(self._comm.all_reduce_async(rows))
+                    works.append([start, end, self._comm.all_reduce_async(rows)])
 
                 prefill_hooks.BLOCK_DONE[0] = block_done
             fused_nvfp4.PER_EXPERT_OUTPUT[0] = True
@@ -198,10 +191,7 @@ class Qwen4ExpMoE(Qwen3_5MoE):
                 prefill_hooks.BLOCK_DONE[0] = None
                 fused_exl3.DECODE_EPILOGUE[0] = fused_nvfp4.DECODE_EPILOGUE[0] = None
             if works:  # every block finished and all-reduced its rows
-                for work in works:
-                    if work is not None:
-                        work.wait()
-                        prefill_hooks.ASYNC_AR[0] = True
+                prefill_hooks.finish(works)
                 return out.view(num_tokens, hidden_dim)
             if fused_exl3.EPILOGUE_APPLIED[0] or fused_nvfp4.EPILOGUE_APPLIED[0]:  # the kernel returned the result
                 fused_exl3.EPILOGUE_APPLIED[0] = fused_nvfp4.EPILOGUE_APPLIED[0] = False
@@ -219,7 +209,10 @@ class Qwen4ExpMoE(Qwen3_5MoE):
                 routed = experts()
             out = shared_gate_mul_add(routed, shared, gate)
         if self._comm is not None:
-            out = self._comm.all_reduce(out)
+            if prefill_hooks.LATE_AR[0] is not None and out.shape[0] == num_tokens:
+                prefill_hooks.finish([[0, num_tokens, self._comm.all_reduce_async(out)]])
+            else:
+                out = self._comm.all_reduce(out)
         return out.view(num_tokens, hidden_dim)
 
     def _front(self, x: torch.Tensor):
@@ -241,8 +234,10 @@ class Qwen4ExpMoE(Qwen3_5MoE):
                               and moe_front.takes(x, gate.weight, gu.weight, down.weight, self.experts.top_k))
         if not self._front_ok:
             return None
+        admission = getattr(self.experts, "front_admission", None) if moe_front.ADMIT else None  # offload experts only
         return moe_front.run(x, gate.weight, (gu.weight, gu.weight_scale), (down.weight, down.weight_scale),
-                             self.shared_expert_gate.weight.view(-1), self.experts.renormalize)
+                             self.shared_expert_gate.weight.view(-1), self.experts.renormalize,
+                             admission(x) if admission is not None else None)
 
     def _router_shared(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | None:
         """FREETOKEN_ROUTER_SHARED, decode rows: the router's logits and the shared expert's activation from one launch

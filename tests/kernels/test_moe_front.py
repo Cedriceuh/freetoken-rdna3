@@ -22,7 +22,7 @@ def _operands(I: int, seed: int = 0):
     return x, bf16(E, H), int8(2 * I, H), int8(H, I), bf16(H)
 
 
-@pytest.mark.parametrize("I", [288, 224])
+@pytest.mark.parametrize("I", [512, 288, 224])
 @pytest.mark.parametrize("M", [1, 3, 4, 15, 16, 17, 24, 32])
 def test_against_the_separate_kernels(I, M):
     from freetoken.kernel import moe_front
@@ -49,7 +49,8 @@ def test_against_the_separate_kernels(I, M):
             assert bool(((weights.sum(1) - 1).abs() < 1e-5).all())
         want_gate = torch.sigmoid((x.double() * gw.double()).sum(1))
         assert bool(((gate.double() - want_gate).abs() < 1e-5).all())
-        act = silu_and_mul(gemm_int8_wmma(x, *gu))
+        # 16 waves over K whatever the shared expert's width: the order of the sums
+        act = silu_and_mul(gemm_int8_wmma(x, *gu, shape=(1, 16, 1, 4) if M <= 16 else (1, 16, 2, 2)))
         assert torch.equal(shared, gemm_int8_wmma(act, *dn))
         assert bool((moe_front._sync(x.device) == 0).all())
 
@@ -65,7 +66,7 @@ def test_the_topk_of_equal_logits_takes_the_lowest_ids():
     assert bool(((weights - 0.125).abs() < 1e-6).all())
 
 
-@pytest.mark.parametrize("I", [288, 224])
+@pytest.mark.parametrize("I", [512, 288, 224])
 def test_rows_do_not_depend_on_each_other(I):
     from freetoken.kernel import moe_front
 

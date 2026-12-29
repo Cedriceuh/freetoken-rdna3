@@ -11,7 +11,7 @@ from .utils import load_jit
 
 @lru_cache(maxsize=None)
 def _module():
-    return load_jit("ordered_copy", "v10", cuda_files=["ordered_copy.cuh"],
+    return load_jit("ordered_copy", "v11", cuda_files=["ordered_copy.cuh"],
                     cuda_wrappers=[(f, f"&OrderedCopy::{f}")
                                    for f in ("create", "copy", "swap", "announce", "wait", "busy", "destroy")])
 
@@ -33,13 +33,13 @@ class OrderedCopier:
         self._m.copy(self.handle, self._anchor, dst, src, sizes, int(to_host), first, int(each), *after, self.engine, beside)
 
     def swap(self, x: torch.Tensor, into: torch.Tensor, mine: int, theirs: int, piece: int, base: int, *, ready: int,
-             read: int, after: int) -> None:
+             read: int, after: int, engine_in: int = 0) -> None:
         """Queue ``x`` to host memory at ``mine`` and, as the host flag ``ready`` counts the other rank's pieces, the bytes at
         ``theirs`` to ``into`` (its size may differ), on the one engine and behind the current stream's work (and the device
-        flag ``after``, for ``base``). The pieces sent and read are counted from ``base`` in this copier's flag and the host
+        flag ``after``, for ``base``); ``engine_in``: the copies to ``into`` on that engine instead. The pieces sent and read are counted from ``base`` in this copier's flag and the host
         flag ``read``."""
         self._m.swap(self.handle, self._anchor, mine, x.data_ptr(), into.data_ptr(), theirs, x.numel() * x.element_size(),
-                     into.numel() * into.element_size(), piece, base, ready, read, after, self.engine)
+                     into.numel() * into.element_size(), piece, base, ready, read, after, self.engine, engine_in)
 
     def announce(self, read: int, last: int) -> None:
         """The copies queued last are half of a message; the other half is all there when the host flag ``read`` reaches

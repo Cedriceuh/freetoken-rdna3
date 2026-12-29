@@ -362,9 +362,9 @@ struct Int8HcMixWmma {
         launch(int8_hc_mix_wmma_kernel<KW, MT, U>, xa, wa, sa, ra, oa, m, k, hd, kpart, nblocks, sw, sx, sr, so); \
         return;                                                                                                   \
     }
-        FT_HC_MIX(1, 1, 4) FT_HC_MIX(2, 1, 1) FT_HC_MIX(2, 1, 2) FT_HC_MIX(2, 1, 4) FT_HC_MIX(2, 2, 1) FT_HC_MIX(2, 2, 2)
-        FT_HC_MIX(4, 1, 1) FT_HC_MIX(4, 1, 2) FT_HC_MIX(4, 1, 4) FT_HC_MIX(4, 2, 1) FT_HC_MIX(4, 2, 2)
-        FT_HC_MIX(8, 1, 1) FT_HC_MIX(8, 1, 2) FT_HC_MIX(8, 2, 1) FT_HC_MIX(8, 2, 2)
+        FT_HC_MIX(1, 1, 4) FT_HC_MIX(2, 1, 1) FT_HC_MIX(2, 1, 2) FT_HC_MIX(2, 1, 4) FT_HC_MIX(2, 2, 1)
+        FT_HC_MIX(4, 1, 1) FT_HC_MIX(4, 1, 2) FT_HC_MIX(4, 1, 4) FT_HC_MIX(4, 2, 1)
+        FT_HC_MIX(8, 1, 1) FT_HC_MIX(8, 1, 2) FT_HC_MIX(8, 2, 1)  // 32 rows by 2 steps spill to scratch memory
 #undef FT_HC_MIX
         RuntimeCheck(false, "int8 WMMA hc mix: no such tiles");
     }

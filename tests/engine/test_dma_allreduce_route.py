@@ -13,6 +13,11 @@ class _Path:
     def supports(self, x):
         return self.lo <= x.numel() <= self.hi
 
+    small_hi = 0  # FREETOKEN_DMA_ALLREDUCE_SMALL_KB: below it, a message queued on the current stream
+
+    def is_small(self, x):
+        return x.numel() < self.small_hi
+
     mid_hi = 0  # FREETOKEN_HOST_ALLREDUCE_MID_MB: the host path's mid slots, off by default
 
     def supports_mid(self, x):
@@ -71,4 +76,17 @@ def test_mid_slots_take_what_neither_the_slots_nor_the_copy_engines_do():
     assert [c[0] for c in calls] == ["host", "host-mid", "dma", "host-mid", "rccl"]
     calls.clear()
     assert impl.all_reduce_async(torch.zeros(50)) is None and calls == [("host-mid", "sync")]
+    prefill_hooks.ASYNC_AR[0] = False
+
+
+def test_a_small_message_leaves_no_copy_stream_to_wait_for():
+    calls = []
+    dma = _Path("dma", 20, 1000, calls)
+    dma.small_hi = 100
+    impl = HostStagedDistributedImpl(_Path("host", 0, 10, calls), _Path("rccl", 0, 1 << 30, calls), dma)
+    prefill_hooks.ASYNC_AR[0] = False
+    impl.all_reduce(torch.zeros(50))
+    assert calls == [("dma", "sync")] and not prefill_hooks.ASYNC_AR[0]
+    impl.all_reduce(torch.zeros(500))
+    assert prefill_hooks.ASYNC_AR[0]
     prefill_hooks.ASYNC_AR[0] = False

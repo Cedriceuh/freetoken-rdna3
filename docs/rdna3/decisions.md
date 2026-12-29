@@ -112,7 +112,7 @@ in two runs.
 
 | | |
 |---|---|
-| Choice | Off by default (`serve.sh --vision`). The vision tower is never split: rank 0 alone holds it and encodes, then broadcasts the embeddings. Weights stream from RAM, in bf16. Images are scaled down to 1024 tokens |
+| Choice | Off by default (`serve.sh --vision`). The vision tower is never split: rank 0 alone holds it and encodes, then broadcasts the embeddings. Weights stream from RAM, in bf16. Images are scaled down to 1024 tokens (Mistral 5 Nano: to its encoder's own limit, 1540 pixels a side) |
 | Alternatives | Split the tower like the text layers; keep a whole tower on both ranks; weights resident in VRAM; a larger image cap |
 | For | No all-reduce while encoding. Both ranks get the same embeddings whatever the cards round. Two-card speed is unchanged up to 255k of context, and text answers are identical |
 | Against | Rank 1 waits while rank 0 encodes. One-card profiles lose ~1.5-2 % of decode (the tower takes expert-cache room on the only card). The encode time grows faster than the image (0.1 s at 1024 tokens, 12 s at 16384) |

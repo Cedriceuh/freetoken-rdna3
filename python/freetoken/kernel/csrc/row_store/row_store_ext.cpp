@@ -8,11 +8,14 @@
 //   RowStore  -- hash-agnostic: stage_rows(row_ids) + flush(); callers supply row ids.
 //   PleStore  -- RowStore plus the Qwen3.8-Flash-Next PLE n-gram hash: stage(tokens).
 //                Hash reference: tests/models/qwen4_exp/test_ple_disk.py.
+//   TableMap  -- the whole table in RAM, loaded in the background; stores given it (use_map) copy rows
+//                from it once it is ready and read the disk until then.
 //
 // Platform seams: TableFile (O_DIRECT+pread; Win: NO_BUFFERING), BatchReader (io_uring,
 // pread-pool fallback = the portable shape), stream memops (CUDA driver or HIP signal memory).
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -32,12 +35,12 @@
 
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #if defined(__linux__) && __has_include(<linux/io_uring.h>)
 #include <linux/io_uring.h>
-#include <sys/mman.h>
 #include <sys/syscall.h>
 #define PLE_HAS_IO_URING 1
 #else
@@ -65,6 +68,8 @@ constexpr unsigned kRingsDefault = 4;
 constexpr unsigned kRingsMax = 16;
 // below this many rows a fill stays on one ring: the helpers' wake-up would cost more than it saves
 constexpr size_t kSplitMinRows = 256;
+// the same for rows copied from a TableMap, ~50 ns each
+constexpr size_t kSplitMinCopies = 4096;
 
 // ---- portability shims ----
 
@@ -286,6 +291,90 @@ class TableFile {
   int fd_ = -1;
   bool direct_ = false;
   int64_t size_ = 0;
+};
+
+// ---- TableMap: the table in RAM ----
+
+// The extents mapped read-only and shared: load() reads them through the page cache and locks them piece by piece (a
+// thread of the caller's), so the processes that map the same files hold one copy between them and no row faults later.
+class TableMap {
+ public:
+  TableMap(const std::vector<std::string> &paths, const std::vector<int64_t> &extent_file,
+           const std::vector<int64_t> &extent_base, int64_t rows_per_extent, int64_t row_bytes, int64_t row_stride)
+      : rows_per_extent_(rows_per_extent), row_stride_(row_stride) {
+    if (row_bytes <= 0 || row_stride < row_bytes || rows_per_extent <= 0 || extent_file.empty() ||
+        extent_file.size() != extent_base.size())
+      throw std::runtime_error("table map geometry: the row store's");
+    const int64_t extent_bytes = (rows_per_extent - 1) * row_stride + row_bytes;
+    try {
+      for (const std::string &p : paths) {
+        fds_.push_back(::open(p.c_str(), O_RDONLY | O_CLOEXEC));
+        if (fds_.back() < 0) throw std::runtime_error(p + ": " + std::strerror(errno));
+      }
+      for (size_t e = 0; e < extent_file.size(); e++) {
+        const int fd = fds_.at((size_t)extent_file[e]);
+        struct stat st{};
+        if (fstat(fd, &st) != 0 || extent_base[e] + extent_bytes > st.st_size)
+          throw std::runtime_error("table map: extent " + std::to_string(e) + " ends past its file");
+        const int64_t lo = extent_base[e] & ~(kPage - 1), len = extent_base[e] + extent_bytes - lo;
+        void *at = mmap(nullptr, (size_t)len, PROT_READ, MAP_SHARED, fd, lo);
+        if (at == MAP_FAILED) throw std::runtime_error(std::string("table map: mmap: ") + std::strerror(errno));
+        extents_.push_back(Extent{fd, lo, len, static_cast<uint8_t *>(at), static_cast<uint8_t *>(at) + (extent_base[e] - lo)});
+        bytes_ += len;
+      }
+    } catch (...) {
+      release();
+      throw;
+    }
+  }
+
+  ~TableMap() { release(); }
+
+  TableMap(const TableMap &) = delete;
+  TableMap &operator=(const TableMap &) = delete;
+
+  int64_t bytes() const { return bytes_; }
+  bool ready() const { return ready_.load(std::memory_order_acquire); }
+  void cancel() { cancel_.store(true, std::memory_order_relaxed); }
+
+  // Blocks until every page is in RAM and locked; throws where the lock is refused (the stores then keep to the disk).
+  void load() {
+    constexpr int64_t kPiece = 16 << 20;
+    for (size_t e = 0; e < extents_.size(); e++) {
+      for (size_t a = e; a < std::min(e + 2, extents_.size()); a++)  // the next extent's reads start under this one's lock
+        posix_fadvise(extents_[a].fd, extents_[a].file_off, extents_[a].len, POSIX_FADV_WILLNEED);
+      for (int64_t off = 0; off < extents_[e].len; off += kPiece) {
+        if (cancel_.load(std::memory_order_relaxed)) return;
+        if (mlock(extents_[e].map + off, (size_t)std::min(kPiece, extents_[e].len - off)) != 0)
+          throw std::runtime_error(std::string("table map: mlock: ") + std::strerror(errno));
+      }
+    }
+    ready_.store(true, std::memory_order_release);
+  }
+
+  const uint8_t *row(int64_t row_id) const {
+    return extents_[(size_t)(row_id / rows_per_extent_)].row0 + (row_id % rows_per_extent_) * row_stride_;
+  }
+
+ private:
+  struct Extent {
+    int fd;
+    int64_t file_off, len;
+    uint8_t *map, *row0;
+  };
+
+  void release() {
+    for (const Extent &x : extents_) munmap(x.map, (size_t)x.len);
+    for (int fd : fds_)
+      if (fd >= 0) ::close(fd);
+    extents_.clear();
+    fds_.clear();
+  }
+
+  std::vector<int> fds_;
+  std::vector<Extent> extents_;
+  int64_t rows_per_extent_, row_stride_, bytes_ = 0;
+  std::atomic<bool> ready_{false}, cancel_{false};
 };
 
 // ---- BatchReader: platform seam for parallel positioned reads ----
@@ -797,6 +886,9 @@ class RowStore {
       for (const Pending &p : pending_) cache_->put(p.row_id, p.dsts[0]);
   }
 
+  // Rows come from this map once it is loaded; set it before any other thread uses the store.
+  void use_map(std::shared_ptr<TableMap> map) { map_ = std::move(map); }
+
   int64_t cache_rows() const { return cache_ ? (int64_t)cache_->rows() : 0; }
   int64_t cache_hits() const { return cache_ ? cache_->hits() : 0; }  // not synchronized: read it when no fill runs
 
@@ -812,6 +904,17 @@ class RowStore {
   }
 
  protected:
+  const TableMap *loaded_map() const { return map_ && map_->ready() ? map_.get() : nullptr; }
+
+  // fn(0..parts-1), the first on this thread and the others on the rings' helpers; fn must not throw.
+  unsigned max_parts() const { return (unsigned)readers_.size(); }
+  void split(unsigned parts, const std::function<void(unsigned)> &fn) {
+    const std::function<void(unsigned)> helper = [&](unsigned i) { fn(i + 1); };
+    if (parts > 1) helpers_->run(&helper, parts - 1);
+    fn(0);
+    if (parts > 1) helpers_->wait();
+  }
+
   void drop_pending() {
     pending_.clear();
     pending_index_.clear();
@@ -819,6 +922,10 @@ class RowStore {
 
   // Queue dst on this fill's pending batch; duplicate rows fan out from one read.
   void request_row(int64_t row_id, uint8_t *dst) {
+    if (const TableMap *map = loaded_map()) {
+      std::memcpy(dst, map->row(row_id), row_bytes_);
+      return;
+    }
     auto pit = pending_index_.find(row_id);
     if (pit != pending_index_.end()) {
       pending_[pit->second].dsts.push_back(dst);
@@ -871,10 +978,7 @@ class RowStore {
         errors[i] = e.what();
       }
     };
-    const std::function<void(unsigned)> helper = [&](unsigned i) { range(i + 1); };
-    helpers_->run(&helper, (unsigned)rings - 1);
-    range(0);
-    helpers_->wait();
+    split((unsigned)rings, range);
     for (const std::string &e : errors)
       if (!e.empty()) throw std::runtime_error(e);
   }
@@ -977,6 +1081,7 @@ class RowStore {
   std::vector<uint8_t *> bounces_;                     // one bounce area per reader
   std::unique_ptr<RingHelpers> helpers_;               // drive readers_[1..]
   std::unique_ptr<RowCache> cache_;
+  std::shared_ptr<TableMap> map_;
 
   std::vector<Pending> pending_;
   std::unordered_map<int64_t, size_t> pending_index_;
@@ -1016,6 +1121,10 @@ class PleStore final : public RowStore {
     const int64_t *tokens = reinterpret_cast<const int64_t *>(tokens_addr);
     uint8_t *staging = reinterpret_cast<uint8_t *>(staging_addr);
     const size_t heads = sizes_.size();
+    if (const TableMap *map = loaded_map()) {
+      copy_mapped(*map, tokens, n, staging);
+      return;
+    }
     try {
       std::vector<int64_t> rows(heads);
       for (int64_t i = 0; i < n; i++) {
@@ -1030,6 +1139,29 @@ class PleStore final : public RowStore {
   }
 
  private:
+  // The rows of a run from RAM: hashed, prefetched and copied kGroup tokens at a time, a long run split over the helpers.
+  void copy_mapped(const TableMap &map, const int64_t *tokens, int64_t n, uint8_t *staging) {
+    constexpr int64_t kGroup = 16;
+    const int64_t heads = (int64_t)sizes_.size(), bytes = row_bytes();
+    const unsigned parts = (size_t)(n * heads) < kSplitMinCopies ? 1 : max_parts();
+    std::vector<int64_t> ids(parts * kGroup * heads);
+    std::vector<const uint8_t *> from(parts * kGroup * heads);
+    split(parts, [&](unsigned p) {
+      int64_t *id = ids.data() + p * kGroup * heads;
+      const uint8_t **src = from.data() + p * kGroup * heads;
+      const int64_t end = n * (p + 1) / parts;
+      for (int64_t i = n * p / parts; i < end; i += kGroup) {
+        const int64_t count = std::min(kGroup, end - i);
+        for (int64_t t = 0; t < count; t++) hash_rows(tokens + i + t, id + t * heads);
+        for (int64_t r = 0; r < count * heads; r++) {
+          src[r] = map.row(id[r]);
+          for (int64_t b = 0; b < bytes; b += 64) __builtin_prefetch(src[r] + b);
+        }
+        for (int64_t r = 0; r < count * heads; r++) std::memcpy(staging + (i * heads + r) * bytes, src[r], bytes);
+      }
+    });
+  }
+
   std::vector<int64_t> mult_, sizes_, offsets_;
   int64_t eos_;
 };
@@ -1037,6 +1169,15 @@ class PleStore final : public RowStore {
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  py::class_<TableMap, std::shared_ptr<TableMap>>(m, "TableMap")
+      .def(py::init<const std::vector<std::string> &, const std::vector<int64_t> &, const std::vector<int64_t> &, int64_t,
+                    int64_t, int64_t>(),
+           py::arg("paths"), py::arg("extent_file"), py::arg("extent_base"), py::arg("rows_per_extent"),
+           py::arg("row_bytes"), py::arg("row_stride"))
+      .def("load", &TableMap::load, py::call_guard<py::gil_scoped_release>())
+      .def("cancel", &TableMap::cancel)
+      .def_property_readonly("ready", &TableMap::ready)
+      .def_property_readonly("bytes", &TableMap::bytes);
   py::class_<RowStore>(m, "RowStore")
       .def(py::init<std::vector<std::string>, std::vector<int64_t>, std::vector<int64_t>,
                     int64_t, int64_t, int64_t, bool, int64_t>(),
@@ -1048,6 +1189,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
            py::call_guard<py::gil_scoped_release>())
       .def("flush", &RowStore::flush, py::arg("signal_addr") = 0,
            py::call_guard<py::gil_scoped_release>())
+      .def("use_map", &RowStore::use_map, py::arg("map"))
       .def("io_backend", &RowStore::io_backend)
       .def_property_readonly("cache_rows", &RowStore::cache_rows)
       .def_property_readonly("cache_hits", &RowStore::cache_hits)

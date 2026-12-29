@@ -14,6 +14,7 @@ import torch
 
 from freetoken.kernel import moe_sum_reduce_triton, nvfp4_grouped, nvfp4_moe, nvfp4_prompt
 from freetoken.kernel.backend import is_flashinfer_installed
+from freetoken.kernel.no_spill import ENABLED as NO_SPILL
 from freetoken.kernel.triton.nvfp4_act_quant import quantize_nvfp4
 from freetoken.layers import gated_act_and_mul
 from freetoken.kernel.triton.moe_align import moe_align_split
@@ -135,19 +136,27 @@ def fused_experts_decode_nvfp4_marlin(
     slot_map: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Decode inline-NVFP4 MoE using the Marlin-style int32 wide-load GEMV; with ``slot_map`` (expert id -> slot, a
-    cache that holds every expert, ``topk_ids`` still expert ids) the kernels of FREETOKEN_NVFP4_GROUPED."""
-    if slot_map is not None:
+    cache that holds every expert, ``topk_ids`` still expert ids) or ``misses`` the kernels of FREETOKEN_NVFP4_GROUPED."""
+    grouped = slot_map is not None
+    if grouped:
         assert misses is None and activation == "silu" and not apply_router_weight_on_input
+    elif (misses is not None and activation == "silu" and not apply_router_weight_on_input
+          and hidden_states.dtype is torch.bfloat16 and topk_ids.is_contiguous()
+          and nvfp4_grouped.takes(topk_ids.numel(), gate_up_packed, down_packed)):
+        grouped = True
+    if grouped:
         epi, DECODE_EPILOGUE[0] = DECODE_EPILOGUE[0], None
         if epi is not None and PER_EXPERT_OUTPUT[0]:
             out = nvfp4_grouped.experts(hidden_states, (gate_up_packed, gate_up_scale, gate_up_global),
-                                        (down_packed, down_scale, down_global), topk_ids, topk_weights, slot_map, epi)
+                                        (down_packed, down_scale, down_global), topk_ids, topk_weights, slot_map, epi,
+                                        misses)
             if out is not None:
                 EPILOGUE_APPLIED[0] = True
                 return out
-        ic2 = nvfp4_grouped.gate_up_act(hidden_states, gate_up_packed, gate_up_scale, gate_up_global, topk_ids, slot_map)
+        ic2 = nvfp4_grouped.gate_up_act(hidden_states, gate_up_packed, gate_up_scale, gate_up_global, topk_ids, slot_map,
+                                        misses)
         ic3 = nvfp4_grouped.down(ic2, down_packed, down_scale, down_global, topk_ids, topk_weights, slot_map,
-                                 epilogue=epi if PER_EXPERT_OUTPUT[0] else None)
+                                 epilogue=epi if PER_EXPERT_OUTPUT[0] else None, misses=misses)
         if ic3.dim() == 2:
             EPILOGUE_APPLIED[0] = True
             return ic3
@@ -208,7 +217,8 @@ _TUNED_BIG_GATE_UP = dict(BLOCK_SIZE_M=128, BLOCK_SIZE_N=128, BLOCK_SIZE_KB=32, 
 _TUNED_TINY_GATE_UP = dict(BLOCK_SIZE_M=16, BLOCK_SIZE_N=64, BLOCK_SIZE_KB=32, GROUP_SIZE_M=1, num_warps=4,
                            num_stages=2)
 _TUNED_TINY_DOWN = dict(BLOCK_SIZE_M=16, BLOCK_SIZE_N=128, BLOCK_SIZE_KB=32, GROUP_SIZE_M=1, num_warps=4, num_stages=2)
-_TUNED_SMALL = dict(BLOCK_SIZE_M=16, BLOCK_SIZE_N=64, BLOCK_SIZE_KB=32, GROUP_SIZE_M=1, num_warps=4, num_stages=1)
+# two stages: 128-600 tokens over 512 experts -28..-30 % against one (both cards, a layer's experts whole)
+_TUNED_SMALL = dict(BLOCK_SIZE_M=16, BLOCK_SIZE_N=64, BLOCK_SIZE_KB=32, GROUP_SIZE_M=1, num_warps=4, num_stages=2)
 _TUNED_SHORT_GATE_UP = dict(BLOCK_SIZE_M=32, BLOCK_SIZE_N=64, BLOCK_SIZE_KB=32, GROUP_SIZE_M=8, num_warps=4,
                             num_stages=2)
 _TUNED_SHORT_DOWN = dict(BLOCK_SIZE_M=32, BLOCK_SIZE_N=64, BLOCK_SIZE_KB=32, GROUP_SIZE_M=8, num_warps=4, num_stages=2)
@@ -246,6 +256,9 @@ def _prefill_configs(M: int, top_k: int, num_experts: int, device_index: int) ->
 # 1754 1.47 -> 1.42 / 1.35 -> 1.28, 4674 2.77 -> 2.63 / 2.59 -> 2.40. The same bits.
 _TUNED_FEW_GATE_UP = dict(BLOCK_SIZE_M=32, BLOCK_SIZE_N=32, BLOCK_SIZE_KB=32, GROUP_SIZE_M=8, num_warps=4, num_stages=2)
 _TUNED_FEW_FULL = dict(BLOCK_SIZE_M=128, BLOCK_SIZE_N=64, BLOCK_SIZE_KB=32, GROUP_SIZE_M=8, num_warps=4, num_stages=2)
+if NO_SPILL:  # over a slot cache above 2 GiB the 128-row tiles spill 68-232 bytes a lane; 32 columns over 4 warps do not
+    _TUNED_BIG_GATE_UP.update(BLOCK_SIZE_N=32, num_warps=4)
+    _TUNED_FEW_FULL.update(BLOCK_SIZE_N=32)
 
 
 def _few_experts_tiles(M: int) -> tuple[tuple[int, ...], tuple[Dict[str, Any], ...], tuple[Dict[str, Any], ...]]:

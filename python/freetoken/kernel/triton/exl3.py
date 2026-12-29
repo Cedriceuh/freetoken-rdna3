@@ -24,6 +24,7 @@ import torch
 import triton
 import triton.language as tl
 
+from freetoken.kernel.no_spill import ENABLED as NO_SPILL
 from freetoken.kernel.triton.route_groups import _route_group_row, route_groups
 from freetoken.layers.quantization.exl3_codec import CB_3INST, CB_MCG, CB_MUL1
 
@@ -937,7 +938,7 @@ def exl3_mid(c: torch.Tensor, slots: torch.Tensor, gate_up_svh: torch.Tensor, do
             c, slots, gate_up_svh, down_suh, _hadamard_pm1(c.device), out,
             R, inter, splits,
             c.stride(0), c.stride(1), gate_up_svh.stride(0), down_suh.stride(0), inter,
-            BR=BR, NC=_MID_COLS, PRECISE=False, num_warps=4, num_stages=1,
+            BR=BR, NC=_MID_COLS, PRECISE=False, num_warps=16 if NO_SPILL else 4, num_stages=1,
         )
         return out
     BR = 64

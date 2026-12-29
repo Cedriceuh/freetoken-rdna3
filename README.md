@@ -18,7 +18,7 @@ unequal cards share the work.
 | Qwen4-35B-A3B | 35B parameters, ~3B used per token | [NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | 47 GB | the lightest and the fastest; its speed and memory are measured, the quality of its answers is not |
 | Qwen3.8-Flash-Next | 125B parameters, ~6B used per token | [NVFP4](https://huggingface.co/RadixArk/Qwen3.8-Flash-Next-NVFP4) | 135 GB | the model this build is tuned for |
 | | | [EXL3 3.05 bpw](https://huggingface.co/turboderp/Qwen3.8-Flash-Next-exl3) | 85 GB | the same model in less RAM, and faster |
-| Mistral 5 Nano | 95B parameters, ~7B used per token | [NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | 63 GB | a 95B model on two cards or on one, up to 1M tokens of context; text only here |
+| Mistral 5 Nano | 95B parameters, ~7B used per token | [NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | 63 GB | a 95B model on two cards or on one, up to 1M tokens of context |
 
 A checkpoint is one compressed version of a model's weights; "bpw" is bits per weight
 ([glossary](docs/rdna3/README.md#terms-used-in-these-pages)). On the maintainers' agentic benchmark (29 planted bugs to
@@ -43,7 +43,7 @@ running together share the cards, and each one is slower.
 | Model | RAM locked | Writing | Reading | Agent turn |
 |---|---:|---:|---:|---:|
 | Qwen4-35B-A3B, NVFP4 | 32 GiB | 244-274 tok/s | 7240-9020 tok/s | 0.20-0.25 s |
-| Mistral 5 Nano, MXFP4 experts | 54 GiB | 130-148 tok/s | 5780-8010 tok/s | 0.58-1.15 s |
+| Mistral 5 Nano, MXFP4 experts | 52 GiB | 130-148 tok/s | 5780-8010 tok/s | 0.58-1.15 s |
 | Qwen3.8-Flash-Next, EXL3 3.05 bpw | 63 GiB | 109-134 tok/s | 3290-3650 tok/s | 0.58-0.72 s |
 | Qwen3.8-Flash-Next, NVFP4 | 85 GiB | 100-124 tok/s | 2510-4070 tok/s | 0.84-0.90 s |
 
@@ -52,7 +52,7 @@ running together share the cards, and each one is slower.
 | Model | RAM locked | Writing | Reading | Agent turn |
 |---|---:|---:|---:|---:|
 | Qwen4-35B-A3B, NVFP4 | 26 GiB | 144-152 tok/s | 5770-6490 tok/s | 0.26-0.30 s |
-| Mistral 5 Nano, MXFP4 experts | 52 GiB | 80-84 tok/s | 3300-4390 tok/s | 1.31-1.64 s |
+| Mistral 5 Nano, MXFP4 experts | 49 GiB | 80-84 tok/s | 3300-4390 tok/s | 1.31-1.64 s |
 | Qwen3.8-Flash-Next, EXL3 3.05 bpw | 53 GiB | 64-71 tok/s | 2340-2530 tok/s | 1.16-1.40 s |
 | Qwen3.8-Flash-Next, NVFP4 | 74 GiB | 50-56 tok/s | 2060-2730 tok/s | 1.81-1.90 s |
 
@@ -61,7 +61,7 @@ running together share the cards, and each one is slower.
 | Model | RAM locked | Writing | Reading | Agent turn |
 |---|---:|---:|---:|---:|
 | Qwen4-35B-A3B, NVFP4 | 26 GiB | 128-135 tok/s | 5440-5840 tok/s | 0.33-0.36 s |
-| Mistral 5 Nano, MXFP4 experts | 52 GiB | 69-71 tok/s | 3050-4050 tok/s | 1.42-1.78 s |
+| Mistral 5 Nano, MXFP4 experts | 49 GiB | 69-71 tok/s | 3050-4050 tok/s | 1.42-1.78 s |
 | Qwen3.8-Flash-Next, EXL3 3.05 bpw | 53 GiB | 54-61 tok/s | 2110-2270 tok/s | 1.27-1.50 s |
 | Qwen3.8-Flash-Next, NVFP4 | 74 GiB | 42-47 tok/s | 1900-2440 tok/s | 1.92-1.96 s |
 
@@ -78,7 +78,7 @@ least). With the default context (several requests of 262k tokens each take more
 | Qwen4-35B-A3B, NVFP4 | yes on one card (26 GiB); on two cards with little else running (32 GiB) | yes |
 | Qwen3.8-Flash-Next, EXL3 3.05 bpw | with `--low-ram`, on a machine kept for the server: 52 GiB locked on two cards, 47 on one | yes (63 GiB on two cards, 53 on one) |
 | Qwen3.8-Flash-Next, NVFP4 | no | yes (85 GiB on two cards, 74 on one) |
-| Mistral 5 Nano, MXFP4 experts | no | yes (54 GiB on two cards, 52 on one) |
+| Mistral 5 Nano, MXFP4 experts | no | yes (52 GiB on two cards, 49 on one) |
 
 The 64 GB column is what `rdna3/serve.sh --check` counts for such a machine; `--low-ram` was measured under a 56 GiB
 limit on the 128 GB reference machine. No 64 GB machine was tried
@@ -137,7 +137,7 @@ Every step explained, with client set-ups and running it as a service:
   ([by model](#contexts-and-concurrent-requests)).
 - **Switch between conversations**: one pushed off the GPUs is kept in system RAM and resumes in ~2 s instead of being
   read again.
-- **Send images** with `rdna3/serve.sh ... --vision`, the two Qwen models only ([images](docs/rdna3/limits.md#images-vision)).
+- **Send images** with `rdna3/serve.sh ... --vision` ([images](docs/rdna3/limits.md#images-vision)).
 - **Script it** with any OpenAI or Anthropic SDK, or serve your network (`--host 0.0.0.0`, add an API key:
   [security](docs/rdna3/limits.md#anything-else-to-know)).
 
@@ -160,7 +160,7 @@ time. Past 262,144 tokens in all, the attention data moves from VRAM to system R
 | [Qwen4-35B-A3B](docs/rdna3/qwen4-35b.md#contexts-and-concurrent-requests), NVFP4 | 1 of 131k, or of 262k with `--ctx 262144` | 4 sharing 262k | 4 of 262k in 47 GiB, 6 of 262k in 58 GiB, 6 of 500k or 3 of 1M in 88 GiB | 1M, as trained |
 | [Qwen3.8-Flash-Next](docs/rdna3/qwen3.8-flash-next.md#contexts-and-concurrent-requests), EXL3 3.05 bpw | 1 of 131k, or of 262k with `--ctx 262144` | 4 sharing 262k | 4 of 262k in 82 GiB | 1M (~80 GiB), past the 262k it was trained to |
 | [Qwen3.8-Flash-Next](docs/rdna3/qwen3.8-flash-next.md#contexts-and-concurrent-requests), NVFP4 | 1 of 131k, or of 262k with `--ctx 262144` | 4 sharing 262k | 3 of 262k in 97 GiB (four do not fit 128 GB) | 262k measured |
-| [Mistral 5 Nano](docs/rdna3/mistral5-nano.md#contexts-prefix-cache-and-memory), MXFP4 experts | 1 of 131k, or of 262k with `--ctx 262144` | 4 sharing 262k | 4 of 262k in 63 GiB | 1M, as trained (63 GiB) |
+| [Mistral 5 Nano](docs/rdna3/mistral5-nano.md#contexts-prefix-cache-and-memory), MXFP4 experts | 1 of 131k, or of 262k with `--ctx 262144` | 4 sharing 262k | 4 of 262k in 61 GiB | 1M, as trained (61 GiB) |
 
 With four agents at 257-260k tokens each, Qwen3.8-Flash-Next EXL3 3.05 bpw writes 29.6-31.6 tok/s for each of them
 and, with four conversations of 223-240k tokens, Qwen4-35B-A3B 88-98 (both on earlier builds). How it works:
@@ -176,7 +176,7 @@ The figures above are for a server started without other options. These options 
 
 | Option | Use it when | System RAM | VRAM | Speed |
 |---|---|---|---|---|
-| `--vision` | you send images | +2 GiB | 0.4 GiB of the first card | unchanged on two cards, writing 1.5-2 % slower on one |
+| `--vision` | you send images | +2 GiB, +3 with Mistral 5 Nano | 0.4 GiB of the first card | unchanged on two cards, writing 1.5-2 % slower on one |
 | `--low-ram` | you have 64 GB of RAM and run Qwen3.8-Flash-Next EXL3 3.05 bpw | -11 GiB | unchanged | unchanged, but going back to a conversation that left the cards means reading it again (31-56 s for 116k-205k tokens, instead of 0.3 s) |
 | `--hybrid` | you have one card and run Qwen3.8-Flash-Next NVFP4 | unchanged | unchanged | writing +46 % on an XTX, +51 % on an XT; every CPU core is busy meanwhile, and the same prompt may not give the same answer twice |
 | `--no-mtp` | you want to turn off the draft head, which is on by default and only makes writing faster | -1 to -2 GiB | unchanged | writing falls from 100-124 to 73-81 tok/s on two cards, from 50-56 to 42-50 on an XTX |

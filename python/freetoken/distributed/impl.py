@@ -155,7 +155,8 @@ class HostStagedDistributedImpl(DistributedImpl):
             return False
         from freetoken.moe import prefill_hooks
 
-        prefill_hooks.ASYNC_AR[0] = True  # the compute stream waits for the copy streams on the GPU
+        if not self.big.is_small(x):
+            prefill_hooks.ASYNC_AR[0] = True  # the compute stream waits for the copy streams on the GPU
         return True
 
     def all_reduce(self, x: torch.Tensor) -> torch.Tensor:

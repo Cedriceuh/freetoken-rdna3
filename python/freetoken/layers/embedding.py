@@ -296,6 +296,8 @@ class ParallelLMHead(VocabParallelEmbedding):
 
     def gather_full(self, logits: torch.Tensor) -> torch.Tensor:
         """This rank's ``[N, vocab / tp]`` logits -> every rank's, ``[N, vocab]``."""
+        if self.tp_size == 1:
+            return logits
         if self.vocab_shards is not None:  # shards of other widths: gathered at the widest, then side by side
             widest = max(rows for _, rows in self.vocab_shards)
             padded = logits.new_zeros(logits.shape[0], widest)
@@ -323,4 +325,4 @@ class ParallelLMHead(VocabParallelEmbedding):
 
         start, width = self.vocab_range
         packed = pack_candidates(logits, k, start, width)
-        return merge_candidates(self._comm.all_gather(packed), self.tp_size, k, rows)
+        return merge_candidates(self._comm.all_gather(packed) if self.tp_size > 1 else packed, self.tp_size, k, rows)

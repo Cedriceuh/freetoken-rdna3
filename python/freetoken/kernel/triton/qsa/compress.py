@@ -274,6 +274,63 @@ def _norm_rope_tile(
 
 
 @triton.jit
+def _pool_tile(
+    block,
+    raw_ptr,
+    ring_ptr,
+    req_ring_ptr,
+    token_to_req_ptr,
+    query_start_ptr,
+    logical_positions_ptr,
+    pooled_ptr,
+    first_positions_ptr,
+    stride_raw_row,
+    stride_ring_slot,
+    stride_ring_row,
+    stride_pooled_row,
+    num_rows,
+    num_ring_slots,
+    num_requests,
+    RING_CAPACITY: tl.constexpr,
+    COMPRESS_RATIO: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    # _compress_qsa_groups_kernel's body on the rows of row block ``block``: the same ops in the same order a value
+    rows = block * BLOCK_R + tl.arange(0, BLOCK_R)
+    dims = tl.arange(0, BLOCK_D)
+    live = rows < num_rows
+    in_dim = dims < HEAD_DIM
+    request = tl.load(token_to_req_ptr + rows, mask=live, other=-1)
+    end_position = tl.load(logical_positions_ptr + rows, mask=live, other=0)
+    valid_request = (request >= 0) & (request < num_requests)
+    safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
+    row_start = tl.load(query_start_ptr + safe_request, mask=valid_request, other=0)
+    row_end = tl.load(query_start_ptr + safe_request + 1, mask=valid_request, other=0)
+    chunk_start = end_position - (rows - row_start)
+    ring_slot = tl.load(req_ring_ptr + safe_request, mask=valid_request, other=-1)
+    valid_ring_slot = (ring_slot >= 0) & (ring_slot < num_ring_slots)
+    valid_row = live & valid_request & (rows >= row_start) & (rows < row_end) & (end_position >= COMPRESS_RATIO - 1)
+    ring_base = ring_ptr + tl.maximum(ring_slot, 0).to(tl.int64) * stride_ring_slot
+    accumulator = tl.zeros((BLOCK_R, BLOCK_D), dtype=tl.float32)
+    for group_offset in tl.static_range(0, COMPRESS_RATIO):
+        position = end_position - (COMPRESS_RATIO - 1 - group_offset)
+        use_raw = position >= chunk_start
+        raw_row = row_start + position - chunk_start
+        raw_ok = valid_row & use_raw & (raw_row >= row_start) & (raw_row < row_end) & (raw_row < num_rows)
+        raw_values = tl.load((raw_ptr + raw_row * stride_raw_row)[:, None] + dims[None, :],
+                             mask=raw_ok[:, None] & in_dim[None, :], other=0.0).to(tl.float32)
+        ring_ok = valid_row & (use_raw == 0) & valid_ring_slot
+        ring_values = tl.load((ring_base + (position % RING_CAPACITY) * stride_ring_row)[:, None] + dims[None, :],
+                              mask=ring_ok[:, None] & in_dim[None, :], other=0.0).to(tl.float32)
+        accumulator += tl.where(use_raw[:, None], raw_values, ring_values)
+    tl.store((pooled_ptr + rows * stride_pooled_row)[:, None] + dims[None, :], accumulator / COMPRESS_RATIO,
+             mask=live[:, None] & in_dim[None, :])
+    tl.store(first_positions_ptr + rows, tl.where(valid_row, end_position - COMPRESS_RATIO + 1, 0), mask=live)
+
+
+@triton.jit
 def _qsa_index_writes_kernel(
     k_ptr, k_pos_ptr, k_cos_sin_ptr, k_weight_ptr, k_out_ptr, k_dest_ptr,
     stride_k_row, stride_k_out, stride_k_cos_sin, k_rows,
@@ -291,13 +348,23 @@ def _qsa_index_writes_kernel(
     PAGE_SIZE: tl.constexpr,
     WIDTH: tl.constexpr,
     BLOCK_W: tl.constexpr,
+    req_ring_ptr=None, token_to_req_ptr=None, query_start_ptr=None, logical_positions_ptr=None,
+    first_positions_ptr=None, num_requests=0,
+    POOL_RATIO: tl.constexpr = 0,
 ) -> None:
     """FREETOKEN_QSA_FUSED_WRITES: a QSA layer's three launches after the group compression in one: the closing groups'
     index keys normed and roped into the compressed slab (programs [0, K_BLOCKS)), the indexer queries
     ([K_BLOCKS, K_BLOCKS + Q_BLOCKS)), the raw keys into the pending ring (one program a row after that). Each part is
-    its own kernel's code on its own tile, so the same bits; they read and write disjoint memory."""
+    its own kernel's code on its own tile, so the same bits; they read and write disjoint memory. POOL_RATIO > 0
+    (FREETOKEN_QSA_FUSED_POOL): the index keys' programs pool their groups first; the caller checked that no ring row
+    they read is one this launch writes."""
     pid = tl.program_id(0)
     if pid < K_BLOCKS:
+        if POOL_RATIO > 0:
+            _pool_tile(pid, raw_ptr, ring_ptr, req_ring_ptr, token_to_req_ptr, query_start_ptr, logical_positions_ptr,
+                       k_ptr, first_positions_ptr, stride_raw_row, stride_ring_block, stride_ring_token, stride_k_row,
+                       k_rows, ring_blocks, num_requests, PAGE_SIZE, POOL_RATIO, HEAD_DIM, BLOCK_R, BLOCK_D)
+            tl.debug_barrier()  # the norm reads the stored rows, rotary halves crossing lanes
         _norm_rope_tile(pid, k_ptr, k_pos_ptr, k_cos_sin_ptr, k_weight_ptr, k_out_ptr, k_dest_ptr, stride_k_row,
                         stride_k_out, stride_k_cos_sin, k_rows, eps, 0, 1, HEAD_DIM, ROTARY_HALF, BLOCK_R, BLOCK_D,
                         True, False)
@@ -473,10 +540,13 @@ def qsa_index_writes(
     ring_slots: torch.Tensor,
     raw_keys: torch.Tensor,
     eps: float,
+    pool: tuple | None = None,
 ) -> None:
     """``qsa_index_norm_rope(pooled, ..., k_out, dest_rows=k_dest_rows)``, ``qsa_index_norm_rope(q, ..., q_out,
     heads=heads)`` and ``qsa_store_rows(ring, ring_slots, raw_keys)`` in one launch (FREETOKEN_QSA_FUSED_WRITES), the
-    same checks and bits."""
+    same checks and bits. ``pool``: ``(request ring slots, token_to_req, query_start_loc, logical_positions, ratio,
+    first_positions)``: ``qsa_compress_groups(raw_keys, ring, ...)`` into ``pooled`` in the same launch too, for at most
+    ``ring capacity - ratio + 1`` rows a request (beyond, the launch would write ring rows its groups still read)."""
     by_head = q.dim() == 3
     if by_head:
         if q.shape[1] != heads:
@@ -506,6 +576,14 @@ def qsa_index_writes(
     grid = k_blocks + q_blocks + raw_keys.shape[0]
     if not grid:
         return
+    pooling = {}
+    if pool is not None:
+        req_ring, token_to_req, query_start, logical_positions, ratio, first = pool
+        if ring.shape[1] < ratio or raw_keys.shape != pooled.shape:
+            raise ValueError("QSA ring capacity must cover a whole group, and each raw row pools one")
+        pooling = dict(req_ring_ptr=req_ring, token_to_req_ptr=token_to_req, query_start_ptr=query_start,
+                       logical_positions_ptr=logical_positions, first_positions_ptr=first,
+                       num_requests=query_start.shape[0] - 1, POOL_RATIO=ratio)
     _qsa_index_writes_kernel[(grid,)](
         pooled, k_positions, k_cos_sin, k_norm_weight, k_out, k_dest_rows,
         pooled.stride(0), k_out.stride(0), k_cos_sin.stride(0), k_rows,
@@ -524,6 +602,7 @@ def qsa_index_writes(
         WIDTH=ring.shape[2],
         BLOCK_W=triton.next_power_of_2(ring.shape[2]),
         num_warps=4,
+        **pooling,
     )
 
 

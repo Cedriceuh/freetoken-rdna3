@@ -26,6 +26,7 @@ from freetoken.layers import BaseOP, GemmaPlusOneRMSNorm, LinearColParallelMerge
 from freetoken.layers.rotary import get_rope
 from freetoken.kernel.triton.attn_gate import sigmoid_gate_mul
 from freetoken.kernel.triton.qk_norm_rope import qk_norm_rope
+from freetoken.moe import prefill_hooks
 from freetoken.utils import nvtx_annotate
 
 if TYPE_CHECKING:
@@ -113,7 +114,11 @@ class Qwen4ExpIndexer(BaseOP):
         self.k_layernorm = GemmaPlusOneRMSNorm(self.head_dim, eps=self.eps)
 
     def forward(self, x: torch.Tensor) -> QSAIndexerInputs:
-        q, k = self.index_qk_proj.forward(x).split(self._split, dim=-1)
+        return self.inputs(self.index_qk_proj.forward(x))
+
+    def inputs(self, qk: torch.Tensor) -> QSAIndexerInputs:
+        """``index_qk_proj``'s output as the backend takes it."""
+        q, k = qk.split(self._split, dim=-1)
         if _FEWER_COPIES:  # the indexer kernels read both where the projection wrote them (row / head strides)
             return QSAIndexerInputs(
                 q=q.reshape(-1, self.num_heads, self.head_dim), k=k.reshape(-1, self.head_dim),
@@ -193,9 +198,27 @@ class Qwen4ExpAttention(BaseOP):
             mrope_layout=rotary.mrope_layout,
         )
         self.indexer = Qwen4ExpIndexer(config, layer_id, prefix=f"{prefix}.indexer")
-        # the fused norms + rope reproduce the Triton gemma norm and the Triton mrope kernel
-        self._norm_rope_ok = (getattr(self.rotary, "_kernel", None) is not None and hasattr(self.rotary, "section_table")
-                              and self.q_norm.eps == self.k_norm.eps and self.q_norm.triton)
+        # the fused norms + rope reproduce the Triton gemma norm and the Triton rope kernels (3 axes, or the plain NeoX one)
+        self._mrope = hasattr(self.rotary, "section_table")
+        rope_ok = getattr(self.rotary, "_kernel", None) is not None if self._mrope else self.rotary.is_neox
+        self._norm_rope_ok = rope_ok and self.q_norm.eps == self.k_norm.eps and self.q_norm.triton
+        self._joint = self._joint_of = None
+
+    def int8_joined(self) -> tuple:
+        """The projections of one input that a decode step reads in one launch (FREETOKEN_INT8_JOIN)."""
+        return () if self._absent else (self.qkv_proj, self.indexer.index_qk_proj)
+
+    def _project(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """``qkv_proj``'s output, and ``index_qk_proj``'s when the same launch computed it."""
+        from freetoken.layers.quantization.int8_weight_only import joined_takes, joined_weight
+
+        weight = getattr(self.qkv_proj, "weight", None)
+        if self._joint_of is not weight:  # each load replaces the tensors
+            self._joint_of, self._joint = weight, joined_weight(*self.int8_joined())
+        if not _FEWER_COPIES or not joined_takes(self._joint, x):
+            return self.qkv_proj.forward(x), None
+        both = self.qkv_proj.quant_method.apply(self._joint, x)
+        return both.split([self.qkv_proj.local_output_size, self.indexer.index_qk_proj.local_output_size], dim=-1)
 
     def _kv_store(self, backend, v: torch.Tensor, batch: Batch) -> tuple | None:
         """FREETOKEN_QK_STORE_KV: qk_norm_rope's ``kv_store`` (this layer's K/V caches as rows, the slots, v) when the
@@ -216,7 +239,8 @@ class Qwen4ExpAttention(BaseOP):
         while several requests decode: later drafts read its KV, nothing reads its output)."""
         if self._absent:
             return None if kv_only else self._comm.all_reduce(x.new_zeros((x.shape[0], self._hidden)))
-        qg, k, v = self.qkv_proj.forward(x).split(self._qkv_split, dim=-1)
+        qkv, index_qk = self._project(x)
+        qg, k, v = qkv.split(self._qkv_split, dim=-1)
         qg = qg.view(-1, self.num_q, self.head_dim * 2)
         backend = get_global_ctx().attn_backend
         fused = kv_store = None
@@ -224,7 +248,8 @@ class Qwen4ExpAttention(BaseOP):
             kv_store = self._kv_store(backend, v, batch) if _QK_STORE_KV else None
             fused = qk_norm_rope(qg[..., : self.head_dim], k.view(-1, self.num_kv, self.head_dim), self.q_norm.weight,
                                  self.k_norm.weight, self.q_norm.eps, True, batch.get_attn_positions(),
-                                 self.rotary._cos_sin_cache, self.rotary.section_table(qg.device), kv_store=kv_store)
+                                 self.rotary._cos_sin_cache,
+                                 self.rotary.section_table(qg.device) if self._mrope else None, kv_store=kv_store)
         stored = {"kv_stored": True} if fused is not None and kv_store is not None else {}
         if fused is not None:
             q, k = fused
@@ -248,12 +273,12 @@ class Qwen4ExpAttention(BaseOP):
             q, k = self.rotary.forward(
                 batch.get_attn_positions(), q.view(-1, self.qo_attn_dim), k.view(-1, self.kv_attn_dim)
             )
-        index = self.indexer.forward(x)
+        index = self.indexer.forward(x) if index_qk is None else self.indexer.inputs(index_qk)
         if _FEWER_COPIES and _FUSED_GATE and getattr(backend, "takes_gate", False):
             # FREETOKEN_QSA_FUSED_GATE: the backend applies the gate (in its split merge: a launch fewer)
             gated = backend.qsa_forward(q.view(-1, self.num_q, self.head_dim), k, v, index, self.layer_id, batch,
                                         kv_only=kv_only, gate=gate, **stored)
-            return None if kv_only else self.o_proj.forward(gated)
+            return None if kv_only else prefill_hooks.project(self.o_proj, gated)
         o = backend.qsa_forward(
             q.view(-1, self.num_q, self.head_dim), k, v, index, self.layer_id, batch, kv_only=kv_only, **stored
         )
@@ -263,7 +288,7 @@ class Qwen4ExpAttention(BaseOP):
             gated = sigmoid_gate_mul(o.view(-1, self.num_q, self.head_dim), gate)
         else:
             gated = o.reshape(-1, self.qo_attn_dim) * torch.sigmoid(gate)
-        return self.o_proj.forward(gated)
+        return prefill_hooks.project(self.o_proj, gated)
 
 
 def _plain_store(pool) -> bool:

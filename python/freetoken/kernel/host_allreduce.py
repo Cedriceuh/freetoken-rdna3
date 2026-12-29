@@ -76,10 +76,30 @@ def _module():
 
 @lru_cache(maxsize=None)
 def _chain():
-    return load_jit("hc_chain", "v12",
+    return load_jit("hc_chain", "v13",
                     cuda_files=["host_allreduce.cuh", "int8_gemm_wmma.cuh", "int8_gemv_exact.cuh", "code_warm.cuh",
                                 "hc_chain.cuh"],
                     cuda_wrappers=[("run", "&HostAllReduceHcChain::run")])
+
+
+_ALONE_SYNC: dict[int, torch.Tensor] = {}
+
+
+def hc_chain_alone(x: torch.Tensor, residual: torch.Tensor, inj: torch.Tensor, norm_weight: torch.Tensor, eps: float,
+                   down: tuple[torch.Tensor, torch.Tensor], up: tuple[torch.Tensor, torch.Tensor],
+                   exact: bool | None = None) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """:meth:`HostAllReduce.hc_chain` without the all-reduce, ``x`` being the block's whole output (one card). None while
+    a graph is captured before any eager step: the launch's counts are allocated outside a capture."""
+    if x.device.index not in _ALONE_SYNC:
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        _ALONE_SYNC[x.device.index] = torch.zeros(4, dtype=torch.int32, device=x.device)
+    m, sync = x.shape[0], _ALONE_SYNC[x.device.index]
+    out = torch.empty_like(x)
+    cols = torch.empty((m, down[0].shape[0]), dtype=torch.bfloat16, device=x.device)
+    _chain().run(x, sync, 0, 0, 0, 0, 0, residual, inj, norm_weight, torch.empty_like(residual), float(eps), *down, cols,
+                 *up, out, sync, int(m <= 4 if exact is None else exact), 1)
+    return out, cols
 
 
 def _hip_library_path() -> str:
@@ -293,7 +313,7 @@ class HostAllReduce:
         cols = torch.empty((m, down[0].shape[0]), dtype=torch.bfloat16, device=x.device)
         _chain().run(x, self.counter, self.base, self.rank, self.slot_bytes, self.timeout_ticks, self.wait_log, residual,
                      inj, norm_weight, torch.empty_like(residual), float(eps), *down, cols, *up, out, self._sync,
-                     int(exact))
+                     int(exact), 0)
         return out, cols
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:

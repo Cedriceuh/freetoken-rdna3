@@ -52,6 +52,11 @@ On the 128 GB reference machine; RAM is what the server locks after its start, w
 machine's RAM holds; room for 262,144 tokens costs 5.5 GiB, one of 1,000,000 21 GiB. Six is the most run
 together, and the two 88 GiB rows leave a 128 GB machine little room (below).
 
+Where 30 GiB stay free beside it, the server also loads the model's n-gram table into RAM, in the seconds after its start:
++19 GiB (`FREETOKEN_PLE_RAM`, [options.md](options.md#at-a-glance-what-each-choice-costs-in-ram-and-vram)). New prompts of
+13-20k tokens are then read 11 % faster. Its log says `PLE table in RAM`, or that the table stays on disk; `FREETOKEN_PLE_RAM=0` in
+the [profile](profiles.md) keeps it there.
+
 Measured on an earlier build (the runs of several conversations with `--vision`), each conversation grown by blocks of
 this repository's source and documentation, with a value planted in each block and asked back at every step:
 
@@ -113,7 +118,7 @@ prose), requests sent together:
 
 With this checkpoint `rdna3/serve.sh` lets every running request verify drafts at full depth and picks each step's rows
 from the step times measured here (`FREETOKEN_SPEC_STEP_COSTS`, `FREETOKEN_INT8_ROWS_MAX=16`:
-[options-internals.md](options-internals.md)): a step of this model costs ~8 ms plus ~1 ms a row.
+[options-internals.md](options-internals.md)): a step of this model costs ~6 ms plus ~1 ms a row.
 
 Six tool-using agents at once (an earlier build; thinking on, temperature 0.6, up to 60 turns each, conversations grown
 to 59k-149k tokens): all six ended, no repeated tool call, no error; a turn's first token came after 0.48 s (median; 0.97 s for one
@@ -213,7 +218,7 @@ TG and PP in tok/s. Decode hardly slows down with depth on any of the three. On 
 345 tok/s in the median for new code, 252 for an opinion on the files, 218 for prose (162 / 148 / 139 on the XTX, 144 /
 129 / 123 on the XT); a text the model copies goes faster still, up to ~500. Two cards write 1.7 times as fast as the XTX
 alone: a step takes less time (every expert is in VRAM, where the XTX alone holds 74 % of them), and keeps more guesses
-(up to 5 drafts a step; one card mostly drafts one).
+(both draft up to 5 tokens a step, as many as their own step times make worth it).
 
 `rdna3/bench/quick_bench.py` (three runs each: 512 tokens on a short prompt, a cold 8.35k-token read, an agent turn) gave
 238-241 tok/s, 0.92-0.93 s and 0.17 s on `xtx-xt`; 143-150 tok/s, 1.32-1.62 s and 0.22 s on `xtx`; 129-132 tok/s,

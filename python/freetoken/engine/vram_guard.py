@@ -11,6 +11,7 @@ can hold from the peaks its own prefills reached, and the ranks take the smalles
 from __future__ import annotations
 
 import os
+import time
 from typing import Callable
 
 import torch
@@ -135,6 +136,7 @@ class PrefillVramGuard:
         self._allocated = 0
         self._headroom = 0
         self._last_logged = None
+        self.clock = 0.0  # seconds, the same on every rank: read with each answer (what waits for VRAM is timed on it)
 
     def local_fit(self) -> int:
         self.cap.refresh()
@@ -152,10 +154,12 @@ class PrefillVramGuard:
         fit = min(self.local_fit(), 1 << 30)
         if self.measure_only:
             return max_tokens
+        now = int(time.monotonic() * 1000)
         if self.tp_size > 1:
-            t = torch.tensor([fit], dtype=torch.int64)
+            t = torch.tensor([fit, now], dtype=torch.int64)
             torch.distributed.all_reduce(t, op=torch.distributed.ReduceOp.MIN, group=self.group)
-            fit = int(t.item())
+            fit, now = t.tolist()
+        self.clock = now / 1000
         out = chunk_budget(fit, max_tokens, self.step)
         if out == 0 and out != self._last_logged:
             self.log(f"no prefill (rank {self.rank}): a card has under {TINY_RUN // _MIB} MiB for it; here " + self.starved_reason())

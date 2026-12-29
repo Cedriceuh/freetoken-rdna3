@@ -132,7 +132,7 @@ __device__ __forceinline__ void gs_in(const GsArgs& p, int n0, int m0, float* ld
 // 16 rows of the output projection for MT x 16 rows: the weights are in registers before the heads are there
 template <int HK, int MT>
 __device__ __forceinline__ void gs_out(const GsArgs& p, int n0, int m0, float* lds) {
-    constexpr int STEPS = 2 * HK, U = MT == 1 ? 6 : 3;
+    constexpr int STEPS = 2 * HK, U = (HK > 9 ? 4 : 6) / MT;  // 32 steps of weights already take 128 registers
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, l16 = lane & 15, hi = lane >> 4;
     const int k0 = warp * STEPS * 16;
     uint4 wq[STEPS];
@@ -560,7 +560,7 @@ struct GdnStep {
         const int M = static_cast<int>(x.size(0)), B = static_cast<int>(slots.size(0)), N = static_cast<int>(in.size(0));
         const int HV = static_cast<int>(out.size(1)) / kGsDim, HK = HV / 2, S = static_cast<int>(state.size(0));
         RuntimeCheck(m >= 1 && m <= kGsRows && M == B * m && cap >= m && cap <= kGsCap, "gdn step: rows a request");
-        RuntimeCheck(HK == 9 || HK == 7, "gdn step: 9 or 7 key heads");
+        RuntimeCheck(HK == 9 || HK == 7 || HK == 16, "gdn step: 16, 9 or 7 key heads");
         // at most 1536 / 192 registers' worth of waves a SIMD: 4 programs a WGP, 160 at least; the state programs leave
         // the ones they wait for half of them
         RuntimeCheck(HK * B <= 80, "gdn step: too many requests");
@@ -586,7 +586,8 @@ struct GdnStep {
                        static_cast<float>(eps)};
         auto launch = LaunchKernel(((4 * HK + 15) / 16 + 48 * HK + kGsHidden / 16) * MB + HK * B, kGsThreads, x.device());
         if (HK == 9) launch(mt == 1 ? gdn_step_kernel<9, 1> : gdn_step_kernel<9, 2>, p);
-        else launch(mt == 1 ? gdn_step_kernel<7, 1> : gdn_step_kernel<7, 2>, p);
+        else if (HK == 7) launch(mt == 1 ? gdn_step_kernel<7, 1> : gdn_step_kernel<7, 2>, p);
+        else launch(mt == 1 ? gdn_step_kernel<16, 1> : gdn_step_kernel<16, 2>, p);
     }
 
     static void commit(tvm::ffi::TensorView ctl, tvm::ffi::TensorView slots, tvm::ffi::TensorView n, int m, int cap, int pad) {
@@ -609,9 +610,9 @@ struct GdnStep {
         p.n = n;
         p.layers = static_cast<int>(state.size(0));
         const int HK = static_cast<int>(state.size(2)) / 2;
-        host::RuntimeCheck(HK == 9 || HK == 7, "gdn step: 9 or 7 key heads");
+        host::RuntimeCheck(HK == 9 || HK == 7 || HK == 16, "gdn step: 16, 9 or 7 key heads");
         host::LaunchKernel(p.layers * n * HK, kGsThreads, ctl.device())(
-            HK == 9 ? gdn_step_flush_kernel<9> : gdn_step_flush_kernel<7>, p);
+            HK == 9 ? gdn_step_flush_kernel<9> : HK == 7 ? gdn_step_flush_kernel<7> : gdn_step_flush_kernel<16>, p);
     }
 };
 

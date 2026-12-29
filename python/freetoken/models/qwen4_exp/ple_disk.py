@@ -68,6 +68,11 @@ _PREFILL_RANK0 = os.environ.get("FREETOKEN_PLE_PREFILL_RANK0", "1") == "1"
 # 160-byte rows (16 of them tags and stamps), 118 MiB with EXL3's. The bytes of the reads, so the same bits; 0 turns it
 # off
 _ROW_CACHE_ROWS = int(os.environ.get("FREETOKEN_PLE_ROW_CACHE_ROWS", str(1 << 20)))
+# FREETOKEN_PLE_RAM (default 0): 1 = the whole table in RAM, read and locked on a thread once the model is loaded (one copy
+# for all ranks), where that leaves FREETOKEN_PLE_RAM_KEEP_GIB to the rest of the machine; until then, and elsewhere, the
+# rows come from the disk. The same bytes, so the same bits
+_TABLE_RAM = os.environ.get("FREETOKEN_PLE_RAM", "0") == "1"
+_TABLE_RAM_KEEP_GIB = float(os.environ.get("FREETOKEN_PLE_RAM_KEEP_GIB", "30"))
 # FREETOKEN_PLE_DRAFT_READS (default 1): a decode step's PLE rows are read while the step before it drafts, on a thread
 # into a small RAM cache of the decode store: the first token's rows once the verify step's kept tokens reach the host,
 # each draft's once the MTP head has drawn it. The step's own fill then finds them there and reads from disk only what
@@ -99,6 +104,26 @@ def _sync_mode() -> str:
     tp = try_get_tp_info()  # None outside an engine (module tests): the probe decides
     overlapped = not ENV.DISABLE_OVERLAP_SCHEDULING and not MTP_ENABLED
     return "gate" if overlapped and tp is not None and tp.size == 1 else "auto"
+
+
+def _free_ram() -> int:
+    """Bytes another allocation can take: what the system calls available beyond FREETOKEN_PLE_RAM_KEEP_GIB, and the room
+    under this container's memory limit (its file pages count as free)."""
+    with open("/proc/meminfo") as f:
+        info = {k: int(v.split()[0]) << 10 for k, v in (line.split(":") for line in f)}
+    free = info["MemAvailable"] - int(_TABLE_RAM_KEEP_GIB * 2**30)
+    try:
+        with open("/sys/fs/cgroup/memory.max") as f:
+            limit = f.read().strip()
+        if limit != "max":
+            with open("/sys/fs/cgroup/memory.current") as f:
+                used = int(f.read())
+            with open("/sys/fs/cgroup/memory.stat") as f:
+                stat = {k: int(v) for k, v in (line.split() for line in f)}
+            free = min(free, int(limit) - used + stat["inactive_file"] + stat["active_file"] - (4 << 30))
+    except (OSError, KeyError):  # no cgroup v2 limit to read
+        pass
+    return free
 
 
 def _context(ids: torch.Tensor, position: int, eos: int) -> list[int]:
@@ -431,6 +456,15 @@ class DiskRowTable:
         # ranks that read prefill rows
         self._prefetch_store = (store(_ROW_CACHE_ROWS) if _PREFILL_PREFETCH and (self._is_rank0 or not self._rank0_reads)
                                 else None)
+        self._map = None
+        if _TABLE_RAM:
+            from freetoken.kernel.row_store import TableMap
+
+            self._map = TableMap(list(source.paths), list(source.extent_file), list(source.extent_base),
+                                 source.rows_per_extent, source.row_bytes, source.row_stride)
+            for s in (self._store, self._prefetch_store):
+                if s is not None:
+                    s.use_map(self._map)
         self._share = False  # this prefill's lookup broadcasts rank 0's rows (FREETOKEN_PLE_PREFILL_RANK0)
         self._next = None  # (slot, run, thread, state) of the read thread (slot / run None: no read ahead)
         self._pending_fill = None  # (ready event, state) of this prefill's rows being read on the thread
@@ -481,6 +515,33 @@ class DiskRowTable:
         reads = ", prefill rows read by rank 0" if self._rank0_reads else ""
         pf = f"; prefill store: {self._prefetch_store.io_backend()}" if self._prefetch_store is not None else ""
         logger.info_rank0(f"PLE disk backend: {self._store.io_backend()}, {sync}{reads}{pf}")
+
+    def load_in_ram(self, cpu_group=None) -> threading.Thread | None:
+        """FREETOKEN_PLE_RAM, once the model is loaded: read the table into RAM on a thread, where it fits (rank 0
+        decides for all: the pages the first rank reads would count against the next one's check)."""
+        if self._map is None or self._map.ready:
+            return None
+        size, free = self._map.bytes, _free_ram()
+        fits = torch.tensor([size <= free], dtype=torch.int32)
+        if cpu_group is not None:
+            torch.distributed.broadcast(fits, src=0, group=cpu_group)
+        if not fits.item():
+            logger.info_rank0(f"PLE table stays on disk: {size / 2**30:.1f} GiB, {max(free, 0) / 2**30:.1f} GiB of RAM free "
+                              f"beyond the {_TABLE_RAM_KEEP_GIB:.0f} GiB kept (FREETOKEN_PLE_RAM_KEEP_GIB)")
+            return None
+
+        def work() -> None:
+            t0 = time.perf_counter()
+            try:
+                self._map.load()
+            except RuntimeError as exc:
+                logger.warning(f"PLE table stays on disk: {exc}")
+                return
+            logger.info_rank0(f"PLE table in RAM: {size / 2**30:.1f} GiB in {time.perf_counter() - t0:.1f} s")
+
+        thread = threading.Thread(target=work, name="ple-load", daemon=True)
+        thread.start()
+        return thread
 
     # ---------------- host side (engine thread, before the forward launches) ----------------
 

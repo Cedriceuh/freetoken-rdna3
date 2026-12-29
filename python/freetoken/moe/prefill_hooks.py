@@ -24,3 +24,38 @@ SIDE_AR: list = [False]
 # step, because the decode graphs replayed after such a cross-stream wait ran a third slower at four requests until the
 # host synchronized (journey.md section 33)
 ASYNC_AR: list = [False]
+
+# FREETOKEN_PREFILL_LATE_AR (default 1): a list while a block's caller reads its output by rows (FREETOKEN_HC_BLOCK); the
+# block leaves its closing all-reduces in it as [first row, end, handle] and the caller waits for each row before reading it
+LATE_AR: list = [None]
+
+
+def finish(works: list) -> None:
+    """A block's closing all-reduces, [first row, end, handle or None] in row order: waited for, or left to the caller."""
+    if LATE_AR[0] is not None:
+        LATE_AR[0].extend(works)
+    else:
+        settle(works)
+
+
+def settle(works: list, end: int | None = None) -> None:
+    """Make the current stream wait for the rows before ``end`` (None: all of them); works that are done leave the list."""
+    while works and (end is None or works[0][0] < end):
+        first, last, work = works[0]
+        rows = last - first if end is None else min(end, last) - first
+        if work is not None:
+            ASYNC_AR[0] = True
+            if rows < last - first and hasattr(work, "wait_part"):
+                work.wait_part(rows, last - first)
+                return
+            work.wait()
+        works.pop(0)
+
+
+def project(op, x):
+    """``op.forward(x)`` for a row-parallel projection that closes a block: its all-reduce left to the caller under LATE_AR."""
+    if LATE_AR[0] is None or op._tp_size == 1 or getattr(op, "defer_all_reduce", False):
+        return op.forward(x)
+    y = op.quant_method.apply(op, x)
+    finish([[0, y.shape[0], op._comm.all_reduce_async(y)]])
+    return y

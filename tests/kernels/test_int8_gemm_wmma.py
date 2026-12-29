@@ -46,7 +46,7 @@ def test_silu_columns():
     assert torch.equal(got[:, :256], hc_silu(plain[:, :256].contiguous(), 4))
 
 
-@pytest.mark.parametrize("shape", [None, (2, 1, 1), (4, 1, 2), (4, 2, 2), (8, 1, 1), (8, 2, 2)])
+@pytest.mark.parametrize("shape", [None, (2, 1, 1), (4, 1, 2), (4, 2, 1), (8, 1, 1), (8, 2, 1)])
 def test_hc_mix(shape):
     from freetoken.kernel.int8_gemm_wmma import hc_mix_int8_wmma
     from freetoken.kernel.triton.hc import hc_gate_mix

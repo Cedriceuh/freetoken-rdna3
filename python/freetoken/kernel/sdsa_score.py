@@ -12,7 +12,7 @@ GROUPS = (1, 2, 3, 4, 8, 16)
 
 @lru_cache(maxsize=None)
 def _module():
-    return load_jit("sdsa_score", "v2", cuda_files=["sdsa_score.cuh"],
+    return load_jit("sdsa_score", "v3", cuda_files=["sdsa_score.cuh"],
                     cuda_wrappers=[("run", "&SdsaScore::run"), ("chunk", "&SdsaScore::chunk")])
 
 

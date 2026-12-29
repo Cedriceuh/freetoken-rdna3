@@ -17,12 +17,13 @@ from freetoken.utils.arch import get_rocm_gfx_arch
 
 from .utils import load_jit
 
-# FREETOKEN_GDN_STEP=1 (default 0): the decode rows of Qwen4-35B's GDN layers shared by two cards (hidden 2048, 9 or 7
-# key heads a rank, int8 projections)
+# FREETOKEN_GDN_STEP=1 (default 0): the decode rows of Qwen4-35B's GDN layers (hidden 2048, int8 projections), whole on
+# one card (16 key heads) or shared by two (9 and 7)
 ENABLED = os.environ.get("FREETOKEN_GDN_STEP", "0") == "1"
 # rows whose terms a slot keeps before they are folded: at least the most rows of a step
 TERMS = int(os.environ.get("FREETOKEN_GDN_STEP_TERMS", "12"))
 CAP, ROWS, RING, REQUESTS = 12, 6, 16, 8  # kGsCap, kGsRows, kGsRing; the most requests a step
+HEADS, PROGRAMS = (16, 9, 7), 80  # key heads of a rank; the most head pairs x requests a step (run()'s check)
 
 
 @lru_cache(maxsize=None)
@@ -32,7 +33,7 @@ def available() -> bool:
 
 @lru_cache(maxsize=None)
 def _module():
-    return load_jit("gdn_step", "v1", cuda_files=["int8_gemm_wmma.cuh", "int8_gemv_exact.cuh", "code_warm.cuh", "gdn_step.cuh"],
+    return load_jit("gdn_step", "v2", cuda_files=["int8_gemm_wmma.cuh", "int8_gemv_exact.cuh", "code_warm.cuh", "gdn_step.cuh"],
                     cuda_wrappers=[("run", "&GdnStep::run"), ("commit", "&GdnStep::commit"), ("flush", "&GdnStep::flush")])
 
 
