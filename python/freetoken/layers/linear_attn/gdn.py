@@ -6,6 +6,7 @@ import os
 import torch
 import torch.nn.functional as F
 from freetoken.core import get_global_ctx
+from freetoken.kernel import gdn_delta
 from freetoken.kernel.causal_conv1d import causal_conv1d_decode, causal_conv1d_varlen, causal_conv1d_verify
 from freetoken.distributed import get_tp_info
 from freetoken.distributed.split import gdn_head_partition
@@ -117,6 +118,8 @@ assert _GDN_PREFILL_BLOCK % 64 == 0, "FREETOKEN_GDN_PREFILL_BLOCK must be a mult
 # chunk, in two launches (kernel/triton/gdn_prompt.py) instead of ~15 a layer: under ~800 tokens a read waits for the
 # launches. The conv's products are summed in fp32, before rounded to bf16 one by one
 _GDN_PROMPT = os.environ.get("FREETOKEN_GDN_PROMPT", "0") == "1"
+# FREETOKEN_GDN_WMMA (default 0, with FREETOKEN_GDN_PROMPT): the delta rule itself in one launch on gfx11's matrix cores
+# (kernel/gdn_delta.py), all requests at once: no FREETOKEN_GDN_PREFILL_BLOCK, no temporaries of its own
 # [(recurrent [layers, states, ...], conv [layers, m-1, reqs, ...])] once allocated. The recurrent states are flat: a
 # step of m rows keeps request b's state after its row j at b * (m - 1) + j, so the buffer holds the most states a
 # step keeps (two requests x 3 with SPEC_BS_DEEP=2, four x 1 past it: 6) instead of requests x (SPEC_M - 1) (12)
@@ -461,9 +464,12 @@ class GatedDeltaNet(BaseOP):
             if fla.fresh_state_indices is not None:
                 pool.recurrent_states[li].index_fill_(0, fla.fresh_state_indices, 0.0)
             track = fla.track_dst is not None
-            if self._overlap_out(total, fla, dtype):
+            if prepared and gdn_delta.ENABLED and not track and gdn_delta.takes(q, v, pool.recurrent_states[li]):
+                core_out = gdn_delta.delta_rule(q[0], k[0], v[0], g[0], beta[0], pool.recurrent_states[li], fla.cache_indices,
+                                                fla.cu_seqlens, self.head_k_dim ** -0.5)
+            elif self._overlap_out(total, fla, dtype):
                 return self._prefill_overlapped(q, k, v, g, beta, pool, li, fla, conv_in, z, track, prepared)
-            if _GDN_PREFILL_BLOCK > 0 and fla.seq_bounds is not None and total > _GDN_PREFILL_BLOCK:
+            elif _GDN_PREFILL_BLOCK > 0 and fla.seq_bounds is not None and total > _GDN_PREFILL_BLOCK:
                 core_out, h_rows = _gdn_prefill_blocked(q, k, v, g, beta, pool.recurrent_states[li], fla,
                                                         self.head_k_dim ** -0.5, track, prepared=prepared)
                 if track:

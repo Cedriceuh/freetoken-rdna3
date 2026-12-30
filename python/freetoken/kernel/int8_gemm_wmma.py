@@ -33,7 +33,7 @@ def available() -> bool:
 
 @lru_cache(maxsize=None)
 def _module():
-    return load_jit("int8_gemm_wmma", "v4", cuda_files=["int8_gemm_wmma.cuh"],
+    return load_jit("int8_gemm_wmma", "v5", cuda_files=["int8_gemm_wmma.cuh"],
                     cuda_wrappers=[("run", "&Int8GemmWmma::run"), ("run_hc_mix", "&Int8HcMixWmma::run")])
 
 

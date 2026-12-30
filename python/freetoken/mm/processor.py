@@ -7,8 +7,9 @@ import hashlib
 import importlib
 import io
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 import torch
 
@@ -87,12 +88,25 @@ class MMProcessor(ABC):
 
     # the token sequence the chat template renders once per image
     placeholder: list[int]
+    # images of one request prepared at once. 1 where the engine shares the process: its thread would wait for the interpreter
+    workers: int = 8
 
     def __init__(self, model_path: str, mm: MultimodalConfig) -> None:
         self.model_path = model_path
         self.mm = mm
         self._image_processor_instance: Any = None
         self._image_processor_lock = threading.Lock()
+        self._pool: ThreadPoolExecutor | None = None
+
+    def _map(self, fn: Callable[[Any], Any], images: list[Any]) -> list[Any]:
+        """``fn`` of every image, several at once: decoding, resizing and hashing leave the interpreter free."""
+        if len(images) < 2 or self.workers < 2:
+            return [fn(image) for image in images]
+        with self._image_processor_lock:
+            if self._pool is None:
+                # a thread a worker: each would otherwise split its image over every core, against the others
+                self._pool = ThreadPoolExecutor(self.workers, "mm", initializer=lambda: torch.set_num_threads(1))
+        return list(self._pool.map(fn, images))
 
     def _image_processor(self) -> Any:
         """The checkpoint's image processor, loaded on first use (tokenizer workers share the instance across threads)."""
@@ -140,7 +154,7 @@ class MMProcessor(ABC):
                 f"carries {len(images)} images"
             )
 
-        items = self.process([self.open_image(raw) for raw in images])
+        items = self.process(self._map(self.open_image, images))
         out: list[int] = []
         cursor = 0
         for slot, item in zip(slots, items):

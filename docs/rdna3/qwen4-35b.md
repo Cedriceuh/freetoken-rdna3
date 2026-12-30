@@ -35,7 +35,7 @@ An effort of `none` or `off` turns thinking off, `ultra` means `xhigh`, and any 
 The model is trained to 1,048,576 positions, so `--ctx` goes past 262,144 with nothing else changed, and `--agents N`
 gives N requests that context each
 ([how the context, the pool and the requests fit together](long-context.md#how-many-requests-at-which-context)).
-On the 128 GB reference machine; RAM is what the server locks after its start, without `--vision` (+2 GiB):
+On the 128 GB reference machine; RAM is what the server locks after its start, without `--vision` (+3 GiB on two cards, +2 on one):
 
 | Cards | Options | Holds | RAM locked |
 |---|---|---|---:|
@@ -238,8 +238,8 @@ alone: a step takes less time (every expert is in VRAM, where the XTX alone hold
 | after the start, `xt` | | 18.0 GiB | 25.1 GiB |
 | after a depth sweep to 124k, `xt` | | 18.4 GiB | |
 
-The XTX's figures include the 0.8-0.9 GiB the desktop of the machine takes on it. `--vision` adds 2 GiB of RAM and
-0.4 GiB on the XTX.
+The XTX's figures include the 0.8-0.9 GiB the desktop of the machine takes on it. `--vision` adds 3 GiB of RAM and
+0.4 GiB on each card, 2 GiB of RAM on one card alone.
 
 On two cards every expert of the model stays in VRAM (the expert cache holds all 10,240 of them), so a decode step
 waits for none.

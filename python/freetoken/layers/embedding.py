@@ -269,7 +269,10 @@ class ParallelLMHead(VocabParallelEmbedding):
         if batch.is_prefill:
             # decision readout: the caller asked for logits at selected prompt rows (no effect when unset)
             slots = getattr(batch, "decision_slots", None)
-            if slots is not None and len(slots):
+            if (kept := getattr(batch, "kept_rows", None)) is not None:  # x: those rows, then each request's last
+                batch.decision_logits = self.logits(x[:kept])
+                x = x[kept:]
+            elif slots is not None and len(slots):
                 idx = torch.as_tensor(slots, dtype=torch.long, device=x.device)
                 batch.decision_logits = self.logits(x[idx].contiguous())
         if export_hidden and (features := getattr(batch, "features", None)) is not None:

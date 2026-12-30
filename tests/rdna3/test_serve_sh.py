@@ -478,6 +478,16 @@ def test_qwen4_35b_checkpoint_has_its_own_ram_figures(machine, tmp_path):
     assert "Qwen4-35B-A3B NVFP4, up to 4 requests sharing 262144 tokens on two cards, K/V in VRAM: locks ~32 GiB" in out, out
     out = machine(["--check", "--model", str(model), "--agents", "4"])
     assert "4 x 262144 tokens on two cards, K/V in RAM: locks ~47 GiB" in out, out
+    # --vision: a tower on each card (50.1 GiB measured), its pictures in groups on the matrix cores; other models as before
+    out = machine(["--check", "--model", str(model), "--agents", "4", "--vision"])
+    assert "4 x 262144 tokens on two cards, K/V in RAM: locks ~50 GiB" in out, out
+    img, on = "sha256:" + "1" * 64, "-e FREETOKEN_VIT_GROUP=10240 -e FREETOKEN_VIT_WMMA=1"
+    out = machine(["--model", str(model), "--agents", "4", "--vision", "--dry-run"], image_id=img)
+    assert on + " -e FREETOKEN_VIT_SPLIT=1" in out, out
+    out = machine(["--model", str(model), "--vision", "--dry-run"], cards=("xtx",), image_id=img)
+    assert on in out and "FREETOKEN_VIT_SPLIT" not in out, out
+    for args in ([str(model)], ["MODEL", "--vision"]):
+        assert "FREETOKEN_VIT_" not in machine(["--dry-run", "--model", *args], image_id=img)
     out = machine(["--check", "--model", str(model)], cards=("xtx",))
     assert "Qwen4-35B-A3B NVFP4, one request of 131072 tokens on one card, K/V in VRAM: locks ~26 GiB" in out, out
     out = machine(["xtx-xt-4x262k", "--model", str(model), "--dry-run"], image_id="sha256:" + "1" * 64)

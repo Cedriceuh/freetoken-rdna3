@@ -31,7 +31,7 @@
 #                      `--check --max-ram 64` says what fits
 #   --memory SIZE      container RAM limit (default: the settings' MEMORY): a ceiling alone, a server that passes it is
 #                      killed
-#   --vision           accept image input: builds the vision tower on rank 0 (measured on two cards and on one:
+#   --vision           accept image input: builds the vision tower on the first card, on both with Qwen4-35B-A3B (measured on two cards and on one:
 #                      docs/rdna3/benchmarks.md); images are scaled down to 1024 tokens of 32x32 pixels (Mistral 5 Nano:
 #                      3025 of 28x28, its own limit), `-- --image-max-tokens N` changes it
 #   --low-ram          for a machine with ~64 GB of RAM and an EXL3 3.05 bpw checkpoint, with the K/V in VRAM: no RAM tier
@@ -159,14 +159,14 @@ ram_tier_two() { case "$1" in nvfp4-35b) echo 7.3 ;; *) echo 9.5 ;; esac; }     
 ram_states() {  # the GatedDeltaNet states in RAM of checkpoint $1 on $2 cards at the default number of requests, GiB, and one more's
   case "$1:$2" in mistral5-nano:*) echo "0 0" ;; nvfp4-35b:2) echo "1.2 0.06" ;; nvfp4-35b:*) echo "0.8 0.06" ;; *:2) echo "2.2 0.11" ;; *) echo "0.8 0.11" ;; esac
 }
-ram_vision() { case "$1" in nvfp4-35b) echo 2.1 ;; nvfp4|exl3-*) echo 0.8 ;; mistral5-nano) echo 3.2 ;; *) echo 0 ;; esac; }
-# --vision: 47.0 -> 49.1 GiB locked with Qwen4-35B-A3B, 51.6 -> 54.8 with Mistral 5 Nano (48.9 -> 52.0 on one card); for the
+ram_vision() { case "$1:$2" in nvfp4-35b:2) echo 3.1 ;; nvfp4-35b:*) echo 2.1 ;; nvfp4:*|exl3-*) echo 0.8 ;; mistral5-nano:*) echo 3.2 ;; *) echo 0 ;; esac; }
+# --vision, checkpoint $1 on $2 cards: 47.0 -> 50.1 GiB locked with Qwen4-35B-A3B, a tower on each card, 51.6 -> 54.8 with Mistral 5 Nano (48.9 -> 52.0 on one card); for the
 # others the tower's weights, pinned (docs/rdna3/options.md)
 ram_core() {
   local c
   c="$(ram_core_text "$1" "$2")"
   if [ -n "$c" ] && [ "${mm_args[0]}" != --text-model-only ]; then
-    c="$(LC_ALL=C awk -v c="$c" -v v="$(ram_vision "$2")" 'BEGIN { print c + v }')"
+    c="$(LC_ALL=C awk -v c="$c" -v v="$(ram_vision "$2" "$1")" 'BEGIN { print c + v }')"
   fi
   echo "$c"
 }
@@ -257,7 +257,7 @@ ram_plan() {
     v="$(ram_verdict "$l")"
     if [ -n "$low" ] && [ "$v" = over ] && ram_low_fits "$l"; then v=tight; fi
     x="$(ram_states "$k" "$g")"
-    LC_ALL=C awk -v l="$l" -v v="$v" -v g="$g" -v p="$p" -v t="$t" -v b="$(ram_kv_bytes "$k" "$g")" -v t2="$(ram_tier_two "$k")" -v i="$(ram_vision "$k")" -v w="$(vram_kv_bytes "$k" "$g")" -v x="${x#* }" 'BEGIN {
+    LC_ALL=C awk -v l="$l" -v v="$v" -v g="$g" -v p="$p" -v t="$t" -v b="$(ram_kv_bytes "$k" "$g")" -v t2="$(ram_tier_two "$k")" -v i="$(ram_vision "$k" "$g")" -v w="$(vram_kv_bytes "$k" "$g")" -v x="${x#* }" 'BEGIN {
       s = (p > 0 ? p * b * g / 1073741824 : (t == 0 ? 0 : (g == 2 ? t2 : 5 * t / 131072)))
       printf "%.3f %.3f %.3f %s %s %.3f %s\n", l, l - s, s, v, i, p * w / 1073741824, x }'
   done
@@ -776,6 +776,11 @@ if [ -z "${served_set:-}" ]; then
 fi
 # its encoder takes 1540x1540 pixels at most, 55x55 tokens (a 16:9 screenshot: 1705): scaled down further, small print is misread
 if [ "$kind" = mistral5-nano ] && [ "${mm_args[0]}" = --image-max-tokens ]; then mm_args=(--image-max-tokens 3025); fi
+# the pictures of a prompt go through the tower together, on the matrix cores, each card its share (docs/rdna3/options-internals.md)
+if [ "$kind" = nvfp4-35b ] && [ "${mm_args[0]}" = --image-max-tokens ]; then
+  envs+=(-e FREETOKEN_VIT_GROUP=10240 -e FREETOKEN_VIT_WMMA=1)
+  [ "$p_gpus" = 1 ] || envs+=(-e FREETOKEN_VIT_SPLIT=1)
+fi
 if [ -n "$model_file" ]; then
   # the GGUF's dense tensors in bf16 through the checkpoints' own loader (tensor parallelism, the int8 dense kernels);
   # the experts keep their packed rows (docs/rdna3/options.md)

@@ -55,6 +55,10 @@ class RotaryEmbedding(StateLessOP):
         )
         return query, key
 
+    def rows(self, positions: torch.Tensor) -> torch.Tensor:
+        """[n, rotary_dim] fp32: the cosines, then the sines of each position's pairs."""
+        return self._cos_sin_cache[positions.long()]
+
 
 def mrope_cos_sin_rows(
     cos_sin_cache: torch.Tensor, positions: torch.Tensor, section_table: torch.Tensor
@@ -144,6 +148,9 @@ class MRotaryEmbedding(RotaryEmbedding):
             self._kernel = apply_mrope_with_cos_sin_cache_inplace
         except ImportError:
             self._kernel = None
+
+    def rows(self, positions: torch.Tensor) -> torch.Tensor:
+        return mrope_cos_sin_rows(self._cos_sin_cache, positions, self.section_table(positions.device))
 
     def section_table(self, device: torch.device) -> torch.Tensor:
         """The axis of each frequency slot, on ``device`` (as ``forward`` hands it to the kernel)."""

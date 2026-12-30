@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import queue
+import threading
+
 import pytest
 
 from freetoken.models.qwen3_5_moe.decision_server import (
     LETTERS,
+    DecisionEngine,
     build_text_ids,
     render_question,
     render_state,
@@ -63,3 +67,43 @@ def test_render_state_keeps_strings_and_serialises_objects():
     assert render_state("plain") == "plain"
     assert render_state({"a": 1}) == '{"a": 1}'
     assert render_state(None) == ""
+
+
+def _engine(infer, max_batch=4, batch_tokens=100):
+    engine = DecisionEngine.__new__(DecisionEngine)  # no checkpoint: the batching alone
+    engine.max_batch, engine.batch_tokens = max_batch, batch_tokens
+    engine._queue, engine._held, engine.batches = queue.SimpleQueue(), None, 0
+    engine._infer, engine._prepare = infer, dict  # a payload prepared: a job of its own
+    return engine
+
+
+def _job(name, tokens):
+    return {"name": name, "payload": {"name": name}, "input_tokens": tokens, "reply": queue.SimpleQueue()}
+
+
+def test_waiting_requests_are_read_together_in_order_within_the_limits():
+    engine = _engine(None)
+    for name, tokens in [("a", 40), ("b", 40), ("c", 40), ("d", 500), ("e", 1), ("f", 1), ("g", 1), ("h", 1), ("i", 1)]:
+        engine._queue.put(_job(name, tokens))
+    batches = ["".join(job["name"] for job in engine._take()) for _ in range(5)]
+    # c passes the token limit and opens the next batch; d is longer than a batch and goes alone; e-h fill max_batch
+    assert batches == ["ab", "c", "d", "efgh", "i"]
+
+
+def test_a_failing_request_does_not_fail_those_read_with_it():
+    def infer(jobs):
+        assert not any(job.pop("used", None) for job in jobs), "a failed batch has consumed its jobs' images"
+        for job in jobs:
+            job["used"] = True
+        if any(job["name"] == "bad" for job in jobs):
+            raise RuntimeError("out of memory")
+        return [{"answers": job["name"]} for job in jobs]
+
+    engine = _engine(infer)
+    jobs = [_job("a", 1), _job("bad", 1), _job("b", 1)]
+    for job in jobs:
+        engine._queue.put(job)
+    threading.Thread(target=engine._serve, daemon=True).start()
+    a, bad, b = (job["reply"].get(timeout=10) for job in jobs)
+    assert a == {"answers": "a"} and b == {"answers": "b"}
+    assert isinstance(bad, RuntimeError)

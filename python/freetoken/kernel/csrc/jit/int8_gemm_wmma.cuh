@@ -1,11 +1,4 @@
-#include <freetoken/tensor.h>
-#include <freetoken/utils.cuh>
-#include <freetoken/utils.h>
-
-#include <dlpack/dlpack.h>
-#include <tvm/ffi/container/tensor.h>
-
-#include <cstdint>
+#include "wmma.cuh"
 
 // The int8 weight-only projections of a wide decode step (9 rows and more: several requests, each with its drafts) on
 // gfx11's matrix cores (FREETOKEN_INT8_WMMA). The int8 weight is read once per 16 or 32 activation rows and widened to
@@ -18,27 +11,6 @@
 // D[2 i + l / 16][l % 16] in 8 registers.
 namespace {
 
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__)
-#define FT_WMMA_GFX11 1
-#else
-#define FT_WMMA_GFX11 0
-#endif
-
-typedef short wm_s16 __attribute__((ext_vector_type(16)));
-typedef uint32_t wm_u8 __attribute__((ext_vector_type(8)));
-typedef float wm_f8 __attribute__((ext_vector_type(8)));
-
-__device__ __forceinline__ wm_f8 wm_bf16(const wm_s16& a, const wm_s16& b, const wm_f8& c) {
-#if FT_WMMA_GFX11
-    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
-#else
-    return c;  // host pass; run() refuses other GPUs
-#endif
-}
-
-__device__ __forceinline__ float wm_bf16_to_f32(uint16_t b) { return __uint_as_float(static_cast<uint32_t>(b) << 16); }
-
 // round to nearest even, a NaN as 0x7FFF
 __device__ __forceinline__ uint16_t wm_f32_to_bf16(float f) {
     if (f != f) return 0x7FFFu;
@@ -49,15 +21,6 @@ __device__ __forceinline__ uint16_t wm_f32_to_bf16(float f) {
 
 __device__ __forceinline__ float wm_sigmoid(float x) {
     return 1.0f / (1.0f + __builtin_amdgcn_exp2f(x * -1.44269502162933349609375f));
-}
-
-// two small integers held in fp32 as a pair of bf16 (their upper halves)
-__device__ __forceinline__ uint32_t wm_pair(float lo, float hi) {
-#if FT_WMMA_GFX11
-    return __builtin_amdgcn_perm(__float_as_uint(hi), __float_as_uint(lo), 0x07060302u);
-#else
-    return (__float_as_uint(lo) >> 16) | (__float_as_uint(hi) & 0xFFFF0000u);
-#endif
 }
 
 // 16 int8 as 16 bf16
@@ -72,13 +35,6 @@ __device__ __forceinline__ wm_s16 wm_widen(const uint4& q) {
         r[2 * i] = wm_pair(f0, f1);
         r[2 * i + 1] = wm_pair(f2, f3);
     }
-    return __builtin_bit_cast(wm_s16, r);
-}
-
-__device__ __forceinline__ wm_s16 wm_load_bf16(const uint16_t* p) {
-    const uint4* q = reinterpret_cast<const uint4*>(p);
-    const uint4 lo = q[0], hi = q[1];
-    const wm_u8 r = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
     return __builtin_bit_cast(wm_s16, r);
 }
 

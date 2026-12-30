@@ -186,7 +186,7 @@ The figures above are for a server started without other options. These options 
 
 | Option | Use it when | System RAM | VRAM | Speed |
 |---|---|---|---|---|
-| `--vision` | you send images | +2 GiB, +3 with Mistral 5 Nano | 0.4 GiB of the first card | unchanged on two cards, writing 1.5-2 % slower on one |
+| `--vision` | you send images | +2 to +3 GiB | 0.4 GiB of the first card, of both with Qwen4-35B-A3B | unchanged on two cards, writing 1.5-2 % slower on one |
 | `--low-ram` | you have 64 GB of RAM and run Qwen3.8-Flash-Next EXL3 3.05 bpw | -11 GiB | unchanged | unchanged, but going back to a conversation that left the cards means reading it again (31-56 s for 116k-205k tokens, instead of 0.3 s) |
 | `--hybrid` | you have one card and run Qwen3.8-Flash-Next NVFP4 | unchanged | unchanged | writing +46 % on an XTX, +51 % on an XT; every CPU core is busy meanwhile, and the same prompt may not give the same answer twice |
 | `--no-mtp` | you want to turn off the draft head, which is on by default and only makes writing faster | -1 to -2 GiB | unchanged | writing falls from 100-124 to 73-81 tok/s on two cards, from 50-56 to 42-50 on an XTX |
@@ -920,7 +920,7 @@ ERNIE 5.5 Flash Preview has its own settings and server: 105 to 113 GiB of RAM i
 
 | Flag | What it does | System RAM | VRAM | Speed, and what else it changes |
 |---|---|---|---|---|
-| `--vision` | accepts images: the vision tower on rank 0 | the tower's weights stay in pinned RAM (856 MiB in bf16); Qwen4-35B-A3B: +2.1 GiB locked, Mistral 5 Nano: +3.2 | 294 MiB of weights on rank 0, and 97 MiB more while a 1024-token image is encoded; on one card the cache loses 436 MiB (~165 experts); Qwen4-35B-A3B: +0.4 GiB on the XTX | none measurable on two cards, decode 1.5-2 % slower on one ([limits.md](limits.md#images-vision)) |
+| `--vision` | accepts images: the vision tower on rank 0, on both cards with Qwen4-35B-A3B | the tower's weights stay in pinned RAM (856 MiB in bf16); Qwen4-35B-A3B: +3.1 GiB locked on two cards, +2.1 on one, Mistral 5 Nano: +3.2 | 294 MiB of weights on rank 0, and 97 MiB more while a 1024-token image is encoded; on one card the cache loses 436 MiB (~165 experts); Qwen4-35B-A3B: +0.4 GiB on each card | none measurable on two cards, decode 1.5-2 % slower on one ([limits.md](limits.md#images-vision)) |
 | `--no-mtp` | serves without the MTP draft head | 0.9-1.3 GiB less (the head's experts) and a RAM tier of 9.0 GiB instead of 9.5 | the head's experts leave the cache to the model's (an earlier build: 7,268 experts per card instead of 6,990) | a request alone loses the head's +46 % on `xtx-xt` (+14 % on one card); prompts read up to 5 % faster ([limits.md](limits.md#speculative-decoding-mtp)) |
 | `--hybrid` | the CPU computes part of the experts missing from VRAM | none: it reads the experts already in RAM | none | NVFP4 decode +46 % on `xtx`, +51 % on `xt`, +2 % on `xtx-xt`; 31 of 32 cores busy while generating on one card; answers not reproducible from one run to the next, not agent-validated ([cpu-experts.md](cpu-experts.md)) |
 | `--low-ram` | a 64 GB machine with EXL3 3.05 bpw: no RAM tier, the experts loaded one file at a time | 11 GiB less: 52 GiB locked instead of 63 on `xtx-xt` | the saved GatedDeltaNet states stay in VRAM | the same speeds and answers; a conversation pushed off the GPUs is read again when it comes back (31-56 s instead of 0.3 s at 116k-205k tokens) ([limits.md](limits.md#can-it-run-with-64-gb-of-ram)) |
@@ -1281,6 +1281,16 @@ on by default because it is bit-exact or validated; the labels (**bit-exact**, *
 | `FREETOKEN_HYBRID_SKIP_CPU_ROUTES` | `1` | With `--moe-strategy hybrid`, NVFP4 and EXL3: the GPU decode kernels write zeros for the routes the CPU computes (slot -1) instead of computing them on slot 0 at weight 0. Bit-identical; +1-3 % decode ([cpu-experts.md](cpu-experts.md)). |
 | `FREETOKEN_CPU_MOE_EXL3_COLS` | `1` | EXL3 on the CPU: adjacent tile columns per task, the first prefetching their contiguous row segments. 7-8 % less CPU time on 31 threads alone, within the noise in serving. |
 | `FREETOKEN_PREFILL_CACHED_MAX` | for Qwen3.8-Flash-Next `2400` with NVFP4 experts, `1280` with EXL3 ones; `0` otherwise (Mistral 5 Nano profiles set `2048`, [options.md](options.md#mistral-5-nano-specifics)) | A prefill chunk of at most this many tokens (an agent's tool result) reads its routed experts through the slot cache: only the ones it lacks cross PCIe, those the next layer is predicted to need copied while this one computes (`FREETOKEN_PREFILL_PREDICT`), instead of streaming every expert the cache lacks through the full-layer buffers; `0` = off. Decided once per forward, so every layer takes the same path; off when a layer is a CPU or unpinned one, or when the expert cache is several slot pools or holds fewer slots than two layers of experts. The same bits; the experts it brings in are the next to be evicted, so the decode after the turn keeps its cache. EXL3 3.05 `xtx-xt-4x262k`, 25k of context, measured with a top-14 prediction (`FREETOKEN_PREFILL_PREDICT_EXTRA=4`; the default top-10 is faster still: see `FREETOKEN_PREFILL_PREDICT`): 132-339-token turns 0.76-0.79 -> 0.50-0.56 s to their first token, ~1k-token turns 0.84-0.88 -> 0.76-0.82 s, unchanged above the threshold ([journey.md](journey.md#27-agent-turns-short-prefills-through-the-expert-cache-2026-10-14)). `2400` on the same profile (EXL3 3.05, cold reads of one request, three pairs, the same answers): 1.4-1.5k tokens 14-22 % shorter, 1.6-2k 3-13 % (depending on the text), 2.2-2.4k 0.4-2 %, from 2.8k unchanged; in a 56k-token conversation whose tool outputs (1.5-2.5k tokens) are answered with up to 128 tokens, the turns' prefills 4.3 % longer in all (the first after the long read 0.86 -> 1.21 s, the others -2 to +0.5 %), each answer's decode 0-5 % faster; NVFP4 (one pair) cold reads of 1.4-2.4k tokens 16-30 % shorter, the answered conversation's turns 12 % shorter in all (13-19 % each below the threshold, the first after the long read included), the decode -0.5 to +4 %; three conversations at once read their turns together above the threshold, unchanged; NVFP4 `4096` against `2400`: 2.4-3.3k-token reads 3-12 % shorter, 3.4-3.8k the same, one 4.2k read 16 % longer; EXL3 `3200` against `2400`: 2.8-3.2k 2 % shorter ([journey.md](journey.md#42-a-drafter-from-another-engine-copy-drafts-and-what-a-verify-row-costs-2026-10-27-and-28)). Under `--hybrid` the answers then move, as any change of the cache's contents moves them there ([cpu-experts.md](cpu-experts.md)). Mistral 5 Nano's MXFP4 kernel also implements the slot-map grouped GEMM (`supports_prefill_slot_map`, bit-exact against the full-layer path in `tests/kernels/test_mistral_prefill_slots.py`). |
+
+## Images and whole prompts on the matrix cores
+
+| Variable | Default | Effect |
+|---|---|---|
+| `FREETOKEN_VIT_GROUP` | `0`; `10240` in the decider-4b decision server and with `serve.sh --vision` for Qwen4-35B-A3B NVFP4 | The pictures of one prompt chunk go through the vision tower together, up to this many 16x16 patches a pass (`0`: a picture at a time). Qwen4-35B-A3B on two cards, 16 pictures of 300x300: first token 0.753 -> 0.298 s; 1280x720 ones gain nothing. **Not bit-exact**: other matrix sizes round differently, as far from an fp32 tower as a picture at a time ([journey.md](journey.md#73-qwen4-35b-a3bs-pictures-together-and-on-both-cards-2026-12-29-and-30)). |
+| `FREETOKEN_VIT_WMMA` | `0`; `1` where `FREETOKEN_VIT_GROUP` is set above | gfx11, bf16 towers 1024 or 1152 wide: the tower's blocks on the matrix cores, three of their weights packed in place. Qwen4-35B-A3B's tower: a 1280x720 picture 99 -> 59 ms on the RX 7900 XTX, 115 -> 67 on the XT; 16 of 300x300 15-16 % less. **Not bit-exact** (other roundings, the same distance to fp32). |
+| `FREETOKEN_VIT_SPLIT` | `0`; `1` with `serve.sh --vision` for Qwen4-35B-A3B NVFP4 on two cards | Two cards, with `FREETOKEN_VIT_GROUP`, not with `FREETOKEN_NO_RCCL`: each card holds the tower and encodes its share of a prompt's pictures, then they exchange the rows. 8 pictures of 1280x720: first token 1.196 -> 1.013 s. One picture alone gains nothing. +1.6 GiB of RAM, +0.35 GiB of VRAM on the second card. |
+| `FREETOKEN_GDN_WMMA` | `0`; `1` in the decision server | gfx11, with `FREETOKEN_GDN_PROMPT`: the delta rule of a linear attention layer over whole prompts in one launch on the matrix cores: 1.65 -> 0.79 ms a layer on the RX 7900 XTX for six prompts of 1,500 tokens. **Not bit-exact**. Tested with decider-4b only. |
+| `FREETOKEN_PROMPT_ATTN_WMMA` | `0`; `1` in the decision server | gfx11: a full attention layer over whole prompts (norm, rope, attention, gate) in one launch on the matrix cores. **Not bit-exact**. Used by the Qwen3.5 text model alone, tested with decider-4b. |
 
 ## VRAM a prompt may take
 
@@ -6201,7 +6211,70 @@ back (the wrong answers read are the model refusing, taking the code for a trap)
   selection in one launch (30 -> 28 us a layer in a bench, nothing in the server); the native attention over the decode cache as a
   launch of its own (replaced by the one above).
 
-## 72. Still open
+## 72. decider-4b: images in groups, waiting requests in one prompt pass (2026-12-29 and 30)
+
+Mapika decider-4b (a Qwen3.5-4B with the Qwen vision tower, bf16) answers questions about up to 16 pictures from one prompt pass
+(`python -m freetoken.models.qwen3_5_moe.decision_server`), one server a card on the 7900 XTX and the XT, four requests in flight
+each. Public photos (Open Images, with human-checked labels), 8 to 16 a request and six questions on them:
+
+| pictures a second, both cards | before | now |
+|---|---:|---:|
+| 240x180 to 480x270, most around 300x300 (192 requests) | 53.6 | 149 |
+| 1280x720 (48 requests) | 9.9 | 14.6 |
+| the two sets together | 26.1 | 46.1 |
+| every picture its own size, 180 to 480 pixels a side | 51 | 119 |
+
+- **Where the time went.** Of a request with 16 pictures of 320x240 on the XTX, 394 ms of 578 were the vision tower: each picture
+  alone, the tower's weights copied from RAM two blocks at a time for every one. In VRAM and by groups of up to 10,240 patches
+  (`FREETOKEN_VIT_GROUP`), 3.4 ms a picture instead of 25; the tower's blocks on the matrix cores (`FREETOKEN_VIT_WMMA`: each
+  product's rows stay packed for the next one, the attention of every picture of a group in one launch) take 7-16 % less again.
+- **Seconds lost at every new group size.** The first version was slower than before: batches stopped for 3 to 9 s. The tower's patch
+  embedding is a convolution, and every group brought MIOpen a new patch count. As a matrix product, which it is (the kernel is as
+  large as its step), the stops went away.
+- **The prompt.** Waiting requests are read together (8 requests and 8,192 tokens at most), the last layer only on the rows the answers
+  are read from, the full attention layers and the delta rule of the linear ones each in one launch on the matrix cores
+  (`FREETOKEN_PROMPT_ATTN_WMMA`, `FREETOKEN_GDN_WMMA`): 34 small requests, 408 pictures, the tower's kernels included, 6.04 -> 4.8 s
+  on the XTX, 6.88 -> 5.6 on the XT.
+  What is left is matrix products at 103-108 TFLOPS, what the matrix cores alone reach once the card is at its power cap.
+- **The interpreter.** The server prepares pictures in the threads that hold the requests, and the engine's thread shares their
+  interpreter: decoding a request's pictures on a pool of threads made the server 4-5 % slower. The same pool in a server whose
+  tokenizer is another process is a gain (section 73). With no preparation at all: 151.
+- **Precision.** Against the tower in fp32, a group's embeddings are as far (4.5-6.0 %) as a picture's alone (4.2-6.3 %). Right
+  answers of 1,440: 880 before, 871-880 now, 19 answers changed in the first comparison.
+- **Load.** 25,920 pictures in nine minutes, then 20,416 of all sizes in three: no error, 4.8 GiB of RAM a server at most, flat. A picture that
+  cannot be read, a 4000x3000 one, 16 of 1500x1500 or 20,000 words among ordinary requests get an answer or a clear refusal.
+- **Not kept.** The tower's attention in fp16 (no faster); groups of 20,000 patches (15-25 % slower than 5,000-10,000); 4,096 or 16,384 prompt
+  tokens a pass instead of 8,192 (the same within 3 %); Strassen's seven products of eight (the same precision, but 10 % slower: twice the
+  memory read a product); int8 products (the matrix cores do them at bf16's rate); the text layers' products packed (1-2 %);
+  8 or 12 requests in flight (+2 % at most).
+
+## 73. Qwen4-35B-A3B's pictures, together and on both cards (2026-12-29 and 30)
+
+`xtx-xt-4x262k --vision`, the same photos, time to the first token of a prompt never seen:
+
+| pictures of the prompt | before | now |
+|---|---:|---:|
+| 1 of 300x300 | 0.105 s | 0.105 s |
+| 8 of 300x300 | 0.414 s | 0.162 s |
+| 16 of 300x300 | 0.753 s | 0.223 s |
+| 1 of 1280x720 | 0.277 s | 0.213 s |
+| 8 of 1280x720 | 1.864 s | 0.990 s |
+| four requests of 16 of 300x300 at once | 21.1 pictures/s | 79.4 pictures/s |
+
+- **By steps.** The pictures of a prompt through the tower together (`FREETOKEN_VIT_GROUP`): 16 small ones 0.753 -> 0.298 s, large ones
+  unchanged. The blocks on the matrix cores (`FREETOKEN_VIT_WMMA`), the kernels of section 72 taught this tower's 72-wide heads: a
+  1280x720 picture 99 -> 59 ms on the XTX, 115 -> 67 on the XT, where PyTorch's attention was most of it. Half the patches on each card
+  (`FREETOKEN_VIT_SPLIT`; rank 0 alone encoded, the XT waiting): the tower 456 -> 261 ms for 8 large pictures.
+- **Outside the cards.** 397 of the 1,525 ms of 8 large pictures were the processor's and the transfers between processes. A picture now
+  travels as the bytes of one frame instead of the bf16 values of two (a quarter of the size) and is normalized on the card through a
+  table made by the checkpoint's own processor, bit for bit its values; decoding, resizing and hashing go eight pictures at a time: 80 ms.
+- **Precision.** 288 questions on photos: 219, 207 and 216 right before (20-23 answers change from one run to the next), 217 now. 360 turns of
+  four conversations up to 178k tokens, 1,369 pictures: 209 right of 294 against 205, and 185 s instead of 492.
+- **Load.** Eight minutes of the same conversations up to 214k tokens: 954 turns, 3,495 pictures, no error, RAM and VRAM flat. It takes
+  1.6 GiB more RAM and 0.35 GiB more VRAM on the XT (the second tower).
+- **Not kept.** The tower's weights in VRAM: one small picture 0.105 -> 0.086 s, the rest the same, 0.5 GiB a card.
+
+## 74. Still open
 
 - A server that froze once in the middle of an answer (2026-12-28): Qwen3.8-Flash-Next NVFP4 on the RX 7900 XTX alone, `--no-mtp`,
   at 17k tokens. Its log stops, with no error; at that second the kernel's log has `sq_intr: error` of type 1 with `priv 1`, as for
@@ -6576,6 +6649,10 @@ With `--vision`:
   built whole on rank 0 only, never split, so encoding adds no all-reduce. Rank 0 broadcasts the embeddings, so every
   rank feeds the text model the same numbers. On the reference pair both cards encode bit-identically anyway, but
   other cards may round the tower's GEMMs differently, and a per-rank difference would stay in the residual stream.
+- **Qwen4-35B-A3B on two cards: a tower on each.** The pictures of a prompt go through it together, each card its share,
+  and the cards exchange the rows: 16 pictures of 300x300 give a first token in 0.22 s, 8 of 1280x720 in 0.99 s
+  ([the switches](options-internals.md#images-and-whole-prompts-on-the-matrix-cores)). Qwen3.8-Flash-Next still encodes a
+  picture at a time on rank 0: its tower has the same shape, but these switches were not tested with it.
 - **The tower stays bf16.** `FREETOKEN_INT8_DENSE` skips it.
 - **Weights streamed from RAM.** Its blocks stream from pinned RAM two at a time (`--mm-encoder-weights host`, the
   default). It keeps 294 MiB of VRAM instead of 1034 MiB resident, at the same encode speed.
@@ -6793,7 +6870,7 @@ when it stops.
 
 Seen once with Qwen3.8-Flash-Next NVFP4 on one card with `--no-mtp`. `sudo dmesg` then shows `sq_intr: error` lines from `amdgpu` and
 no page fault. Stop the server and start it again; the same command then ran normally. The cause is not known
-([journey.md](journey.md#72-still-open)).
+([journey.md](journey.md#74-still-open)).
 
 ## The server stops answering and one card's VRAM empties
 
@@ -7794,6 +7871,16 @@ Line counts against this repository's `0a37e0e`.
 | `python/freetoken/kernel/no_spill.py`, `tests/kernels/test_no_spill.py` (new), `kernel/triton/{qsa/attend,spec_sampling,ensure_copy,exl3}.py`, `kernel/fla/{chunk_fwd,wy_fast}.py`, `moe/{offload_kernels,fused_nvfp4}.py` | `FREETOKEN_NO_SPILL` (off by default): no Triton kernel of the Qwen path in scratch memory |
 | `python/freetoken/kernel/sdsa_score.py`, `kernel/csrc/jit/sdsa_score.cuh` | Mistral 5 Nano's indexer scores without scratch memory |
 
+## Pictures in groups on the matrix cores, and the decider-4b decision server's prompts
+
+| File | Change |
+|---|---|
+| `python/freetoken/models/qwen3_vl/vision.py`, `engine/engine.py`, `models/qwen4_exp/model.py`, `tests/engine/test_mm_encoder.py`, `tests/models/test_qwen3_vl_vision.py` | `FREETOKEN_VIT_GROUP`: the pictures of a prompt chunk through the vision tower together; `FREETOKEN_VIT_SPLIT`: a tower on each card, each encoding its share |
+| `python/freetoken/kernel/vit_packed.py`, `kernel/packed_gemm.py`, `kernel/csrc/jit/{vit_packed,packed_gemm,wmma}.cuh` (new), `kernel/csrc/jit/int8_gemm_wmma.cuh` | `FREETOKEN_VIT_WMMA`: the tower's blocks on the matrix cores, rows packed from one product to the next; what the matrix-core kernels share |
+| `python/freetoken/mm/processor.py`, `mm/processors/qwen_vl.py`, `tests/mm/test_processor.py` | a Qwen picture travels as the bytes of one frame, normalized on the card to the values of the checkpoint's processor; the pictures of a request prepared eight at a time |
+| `python/freetoken/kernel/gdn_delta.py`, `kernel/prompt_attention.py` and their `.cuh`, `tests/kernels/test_prompt_wmma.py` (new), `layers/linear_attn/gdn.py`, `layers/rotary.py`, `attention/triton.py`, `models/qwen3_5_moe/attention.py` | `FREETOKEN_GDN_WMMA`, `FREETOKEN_PROMPT_ATTN_WMMA`: the delta rule and the full attention of whole prompts, one launch a layer each |
+| `python/freetoken/models/qwen3_5_moe/decision_server.py`, `models/qwen3_5_moe/model.py`, `layers/embedding.py`, `tests/models/test_qwen3_5_decision.py` | the decision server reads waiting requests together, its last layer only on the rows the answers are read from |
+
 ## Tooling and documentation
 
 | File | Change |
@@ -8565,7 +8652,7 @@ An effort of `none` or `off` turns thinking off, `ultra` means `xhigh`, and any 
 The model is trained to 1,048,576 positions, so `--ctx` goes past 262,144 with nothing else changed, and `--agents N`
 gives N requests that context each
 ([how the context, the pool and the requests fit together](long-context.md#how-many-requests-at-which-context)).
-On the 128 GB reference machine; RAM is what the server locks after its start, without `--vision` (+2 GiB):
+On the 128 GB reference machine; RAM is what the server locks after its start, without `--vision` (+3 GiB on two cards, +2 on one):
 
 | Cards | Options | Holds | RAM locked |
 |---|---|---|---:|
@@ -8768,8 +8855,8 @@ alone: a step takes less time (every expert is in VRAM, where the XTX alone hold
 | after the start, `xt` | | 18.0 GiB | 25.1 GiB |
 | after a depth sweep to 124k, `xt` | | 18.4 GiB | |
 
-The XTX's figures include the 0.8-0.9 GiB the desktop of the machine takes on it. `--vision` adds 2 GiB of RAM and
-0.4 GiB on the XTX.
+The XTX's figures include the 0.8-0.9 GiB the desktop of the machine takes on it. `--vision` adds 3 GiB of RAM and
+0.4 GiB on each card, 2 GiB of RAM on one card alone.
 
 On two cards every expert of the model stays in VRAM (the expert cache holds all 10,240 of them), so a decode step
 waits for none.

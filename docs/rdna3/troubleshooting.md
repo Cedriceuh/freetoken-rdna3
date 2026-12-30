@@ -155,7 +155,7 @@ when it stops.
 
 Seen once with Qwen3.8-Flash-Next NVFP4 on one card with `--no-mtp`. `sudo dmesg` then shows `sq_intr: error` lines from `amdgpu` and
 no page fault. Stop the server and start it again; the same command then ran normally. The cause is not known
-([journey.md](journey.md#72-still-open)).
+([journey.md](journey.md#74-still-open)).
 
 ## The server stops answering and one card's VRAM empties
 

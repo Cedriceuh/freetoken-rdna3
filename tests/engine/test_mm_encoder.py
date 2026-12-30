@@ -30,7 +30,8 @@ def _engine(cache: EncoderCache, model=None, *, rank: int = 0, size: int = 1) ->
         model=model or _FakeVision(), config=SimpleNamespace(tp_info=SimpleNamespace(rank=rank, size=size)),
         tp_cpu_group=None,
     )
-    eng._encode_item = lambda item: Engine._encode_item(eng, item)
+    eng._encode_item = lambda *items: Engine._encode_item(eng, *items)
+    eng._encode_groups = lambda items: Engine._encode_groups(eng, items)
     return eng
 
 
@@ -124,6 +125,45 @@ def test_tp_rank0_encodes_and_the_other_ranks_receive_its_embeddings(monkeypatch
     assert not sent
     assert torch.equal(batches[1].mm_embeds, batches[0].mm_embeds)
     assert torch.equal(batches[0].mm_embeds, torch.full((3, H), 6.0))
+
+
+def test_tp_rank0_encodes_the_images_of_a_group_together(monkeypatch):
+    """FREETOKEN_VIT_GROUP on two ranks: one pass and one broadcast a group, the same groups on the rank without a tower."""
+    from freetoken.models.qwen3_vl import vision
+
+    monkeypatch.setattr(vision, "_GROUP_PATCHES", 40)
+    sent = []
+
+    def broadcast(tensor, src, group=None):
+        sent.append(tensor.clone()) if rank == 0 else tensor.copy_(sent.pop(0))
+
+    monkeypatch.setattr(torch.distributed, "broadcast", broadcast)
+
+    class _Tower(vision.QwenVLVisionMixin):
+        passes = 0
+
+        def encode(self, item):
+            return self.encode_group([item])
+
+        def encode_group(self, items):
+            self.passes += 1
+            return torch.cat([torch.full((i.num_tokens, H), float(i.hash)) for i in items])
+
+    batches = {}
+    for rank in (0, 1):
+        cache = EncoderCache(storage="cpu")
+        eng = _engine(cache, model=_Tower(), rank=rank, size=2)
+        jobs = [_item(h=h, n_tokens=n) for h, n in ((1, 4), (2, 8), (3, 4), (2, 8))]
+        for item in jobs:
+            item.model_specific_data["grid_thw"] = [1, 4, item.num_tokens]
+        for h, n in ((1, 4), (2, 8), (3, 4)):
+            cache.register(h, 1, n)
+        batches[rank] = _batch(jobs, [(1, 1, 0, 4, 4, 0), (1, 2, 0, 8, 8, 4), (1, 3, 0, 4, 4, 12)])
+        Engine._run_mm_encoder(eng, batches[rank])
+        assert eng.model.passes == (2 if rank == 0 else 0)  # 16 + 16 patches, then 32
+    assert not sent
+    want = torch.tensor([1.0] * 4 + [2.0] * 8 + [3.0] * 4)
+    assert all(torch.equal(batches[rank].mm_embeds[:, 0], want) for rank in (0, 1))
 
 
 def test_tp_encoder_warmup_runs_on_rank0_only():

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from itertools import accumulate
 from typing import TYPE_CHECKING
 
 import torch
 from freetoken.core import get_global_ctx
+from freetoken.kernel.prompt_attention import PickedRows, pick_rows
 from freetoken.layers import (
     BaseOP,
     GemmaPlusOneRMSNormFused,
@@ -71,6 +73,13 @@ class Qwen3_5DecoderLayer(BaseOP):
         hidden = self.mlp.forward(hidden)
         return hidden, residual
 
+    def forward_rows(self, hidden: torch.Tensor, residual: torch.Tensor, picked: PickedRows):
+        """The rows ``picked.rows`` of ``forward``, for a last layer (attention) few rows are read of."""
+        hidden, residual = self.input_layernorm.forward(hidden, residual)
+        hidden, residual = self.self_attn._prompts(hidden, picked), residual[picked.rows]
+        hidden, residual = self.post_attention_layernorm.forward(hidden, residual)
+        return self.mlp.forward(hidden), residual
+
 
 class Qwen3_5Model(BaseOP):
     def __init__(self, config: ModelConfig, *, prefix: str = "model"):
@@ -88,13 +97,29 @@ class Qwen3_5Model(BaseOP):
         )
         self.norm = GemmaPlusOneRMSNormFused(config.hidden_size, eps=config.rms_norm_eps)
 
+    def _read_rows(self, batch) -> PickedRows | None:
+        """The rows the head reads when the caller named them (``batch.decision_slots``, then each request's last row) and the
+        last layer can stop at them."""
+        slots, last = getattr(batch, "decision_slots", None), self.layers.op_list[-1]
+        if not slots or batch.features is not None or last._is_linear or not last.self_attn.takes_prompts(batch):
+            return None
+        lengths = batch.attn_metadata.prompt_lens
+        ends = [end - 1 for end in accumulate(lengths)]
+        return pick_rows([*slots, *ends], lengths, batch.input_ids.device)
+
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
         batch = get_global_ctx().batch
         x = embed_input_ids(self.embed_tokens, input_ids, batch)
         residual: torch.Tensor | None = None
         features = batch.features
         wanted = features.wanted_layers if features is not None else ()
+        picked = self._read_rows(batch)
         for i, layer in enumerate(self.layers.op_list):
+            if picked is not None and i == len(self.layers.op_list) - 1:
+                x, residual = layer.forward_rows(x, residual, picked)
+                x, _ = self.norm.forward(x, residual)
+                batch.kept_rows = len(batch.decision_slots)
+                return x[picked.where]
             x, residual = layer.forward(x, residual)
             if i in wanted:
                 # the layer's output is the sum the next fused add forms

@@ -33,7 +33,7 @@ from .hc import _HC_INPLACE, GatedResidual
 from .moe import Qwen4ExpMoE
 from .ple import PLELayer
 from freetoken.models.blocks import embed_input_ids
-from freetoken.models.qwen3_vl.vision import Qwen3VLVisionModel, QwenVLVisionMixin
+from freetoken.models.qwen3_vl.vision import SPLIT, Qwen3VLVisionModel, QwenVLVisionMixin
 
 if TYPE_CHECKING:
     from freetoken.core import Batch
@@ -373,8 +373,8 @@ class Qwen4ExpForCausalLM(BaseLLMModel):
 class Qwen4ExpForConditionalGeneration(QwenVLVisionMixin, Qwen4ExpForCausalLM):
     def __init__(self, config: ModelConfig) -> None:
         super().__init__(config)
-        # rank 0 alone encodes (the engine broadcasts its embeddings): the other ranks hold no tower
-        if config.is_multimodal and get_tp_info().rank == 0:
+        # rank 0 alone encodes (the engine broadcasts its embeddings): the other ranks hold no tower without FREETOKEN_VIT_SPLIT
+        if config.is_multimodal and (get_tp_info().rank == 0 or SPLIT):
             assert not config.vision_config.deepstack_visual_indexes, "Qwen3.8 consumes no DeepStack features"
             self.visual = Qwen3VLVisionModel(config.vision_config, quant_config=config.quant, prefix="visual")
 

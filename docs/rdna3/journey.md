@@ -3982,7 +3982,70 @@ back (the wrong answers read are the model refusing, taking the code for a trap)
   selection in one launch (30 -> 28 us a layer in a bench, nothing in the server); the native attention over the decode cache as a
   launch of its own (replaced by the one above).
 
-## 72. Still open
+## 72. decider-4b: images in groups, waiting requests in one prompt pass (2026-12-29 and 30)
+
+Mapika decider-4b (a Qwen3.5-4B with the Qwen vision tower, bf16) answers questions about up to 16 pictures from one prompt pass
+(`python -m freetoken.models.qwen3_5_moe.decision_server`), one server a card on the 7900 XTX and the XT, four requests in flight
+each. Public photos (Open Images, with human-checked labels), 8 to 16 a request and six questions on them:
+
+| pictures a second, both cards | before | now |
+|---|---:|---:|
+| 240x180 to 480x270, most around 300x300 (192 requests) | 53.6 | 149 |
+| 1280x720 (48 requests) | 9.9 | 14.6 |
+| the two sets together | 26.1 | 46.1 |
+| every picture its own size, 180 to 480 pixels a side | 51 | 119 |
+
+- **Where the time went.** Of a request with 16 pictures of 320x240 on the XTX, 394 ms of 578 were the vision tower: each picture
+  alone, the tower's weights copied from RAM two blocks at a time for every one. In VRAM and by groups of up to 10,240 patches
+  (`FREETOKEN_VIT_GROUP`), 3.4 ms a picture instead of 25; the tower's blocks on the matrix cores (`FREETOKEN_VIT_WMMA`: each
+  product's rows stay packed for the next one, the attention of every picture of a group in one launch) take 7-16 % less again.
+- **Seconds lost at every new group size.** The first version was slower than before: batches stopped for 3 to 9 s. The tower's patch
+  embedding is a convolution, and every group brought MIOpen a new patch count. As a matrix product, which it is (the kernel is as
+  large as its step), the stops went away.
+- **The prompt.** Waiting requests are read together (8 requests and 8,192 tokens at most), the last layer only on the rows the answers
+  are read from, the full attention layers and the delta rule of the linear ones each in one launch on the matrix cores
+  (`FREETOKEN_PROMPT_ATTN_WMMA`, `FREETOKEN_GDN_WMMA`): 34 small requests, 408 pictures, the tower's kernels included, 6.04 -> 4.8 s
+  on the XTX, 6.88 -> 5.6 on the XT.
+  What is left is matrix products at 103-108 TFLOPS, what the matrix cores alone reach once the card is at its power cap.
+- **The interpreter.** The server prepares pictures in the threads that hold the requests, and the engine's thread shares their
+  interpreter: decoding a request's pictures on a pool of threads made the server 4-5 % slower. The same pool in a server whose
+  tokenizer is another process is a gain (section 73). With no preparation at all: 151.
+- **Precision.** Against the tower in fp32, a group's embeddings are as far (4.5-6.0 %) as a picture's alone (4.2-6.3 %). Right
+  answers of 1,440: 880 before, 871-880 now, 19 answers changed in the first comparison.
+- **Load.** 25,920 pictures in nine minutes, then 20,416 of all sizes in three: no error, 4.8 GiB of RAM a server at most, flat. A picture that
+  cannot be read, a 4000x3000 one, 16 of 1500x1500 or 20,000 words among ordinary requests get an answer or a clear refusal.
+- **Not kept.** The tower's attention in fp16 (no faster); groups of 20,000 patches (15-25 % slower than 5,000-10,000); 4,096 or 16,384 prompt
+  tokens a pass instead of 8,192 (the same within 3 %); Strassen's seven products of eight (the same precision, but 10 % slower: twice the
+  memory read a product); int8 products (the matrix cores do them at bf16's rate); the text layers' products packed (1-2 %);
+  8 or 12 requests in flight (+2 % at most).
+
+## 73. Qwen4-35B-A3B's pictures, together and on both cards (2026-12-29 and 30)
+
+`xtx-xt-4x262k --vision`, the same photos, time to the first token of a prompt never seen:
+
+| pictures of the prompt | before | now |
+|---|---:|---:|
+| 1 of 300x300 | 0.105 s | 0.105 s |
+| 8 of 300x300 | 0.414 s | 0.162 s |
+| 16 of 300x300 | 0.753 s | 0.223 s |
+| 1 of 1280x720 | 0.277 s | 0.213 s |
+| 8 of 1280x720 | 1.864 s | 0.990 s |
+| four requests of 16 of 300x300 at once | 21.1 pictures/s | 79.4 pictures/s |
+
+- **By steps.** The pictures of a prompt through the tower together (`FREETOKEN_VIT_GROUP`): 16 small ones 0.753 -> 0.298 s, large ones
+  unchanged. The blocks on the matrix cores (`FREETOKEN_VIT_WMMA`), the kernels of section 72 taught this tower's 72-wide heads: a
+  1280x720 picture 99 -> 59 ms on the XTX, 115 -> 67 on the XT, where PyTorch's attention was most of it. Half the patches on each card
+  (`FREETOKEN_VIT_SPLIT`; rank 0 alone encoded, the XT waiting): the tower 456 -> 261 ms for 8 large pictures.
+- **Outside the cards.** 397 of the 1,525 ms of 8 large pictures were the processor's and the transfers between processes. A picture now
+  travels as the bytes of one frame instead of the bf16 values of two (a quarter of the size) and is normalized on the card through a
+  table made by the checkpoint's own processor, bit for bit its values; decoding, resizing and hashing go eight pictures at a time: 80 ms.
+- **Precision.** 288 questions on photos: 219, 207 and 216 right before (20-23 answers change from one run to the next), 217 now. 360 turns of
+  four conversations up to 178k tokens, 1,369 pictures: 209 right of 294 against 205, and 185 s instead of 492.
+- **Load.** Eight minutes of the same conversations up to 214k tokens: 954 turns, 3,495 pictures, no error, RAM and VRAM flat. It takes
+  1.6 GiB more RAM and 0.35 GiB more VRAM on the XT (the second tower).
+- **Not kept.** The tower's weights in VRAM: one small picture 0.105 -> 0.086 s, the rest the same, 0.5 GiB a card.
+
+## 74. Still open
 
 - A server that froze once in the middle of an answer (2026-12-28): Qwen3.8-Flash-Next NVFP4 on the RX 7900 XTX alone, `--no-mtp`,
   at 17k tokens. Its log stops, with no error; at that second the kernel's log has `sq_intr: error` of type 1 with `priv 1`, as for

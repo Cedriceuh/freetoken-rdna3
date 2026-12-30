@@ -3,7 +3,9 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import torch
+import torch.nn.functional as F
 from freetoken.core import get_global_ctx
+from freetoken.kernel import prompt_attention as whole_prompts
 from freetoken.layers import BaseOP, GemmaPlusOneRMSNorm, LinearColParallelMerged, LinearReplicated
 from freetoken.layers.rotary import get_rope
 from freetoken.utils import nvtx_annotate
@@ -60,6 +62,7 @@ class Qwen3_5Attention(BaseOP):
             ),
             mrope_layout=config.rotary_config.mrope_layout,
         )
+        self._scales: tuple[torch.Tensor, torch.Tensor] | None = None  # 1 + the norms' weights in fp32
         self.o_proj = LinearReplicated(
             self.qo_attn_dim, config.hidden_size, has_bias=False,
             quant_config=config.quant, prefix=f"{prefix}.o_proj",
@@ -81,6 +84,34 @@ class Qwen3_5Attention(BaseOP):
         q, k = self.rotary.forward(positions, q, k)
         return q.view(-1, self.num_q, self.head_dim), k, v, gate
 
+    def takes_prompts(self, batch) -> bool:
+        """whether ``_prompts`` can run this layer: every request from its first token, a plain bf16 projection"""
+        weight = getattr(self.qkv_proj, "weight", None)
+        return (whole_prompts.ENABLED and getattr(batch.attn_metadata, "prompt_lens", None) is not None and weight is not None
+                and weight.dim() == 2 and weight.shape[0] == sum(self._qkv_split) and getattr(self.qkv_proj, "bias", None) is None
+                and whole_prompts.takes(weight.dtype, self.head_dim, self.num_q, self.num_kv, self.rotary.rotary_dim)
+                and self.rotary.is_neox and self.rotary._cos_sin_cache.shape[1] == self.rotary.rotary_dim)
+
+    def _prompts(self, x: torch.Tensor, picked: whole_prompts.PickedRows | None = None) -> torch.Tensor:
+        """FREETOKEN_PROMPT_ATTN_WMMA: the layer over whole prompts; with ``picked`` its rows ``picked.rows`` only (keys and
+        values of every row, queries and output of those)."""
+        ctx = get_global_ctx()
+        batch, meta, cut = ctx.batch, ctx.batch.attn_metadata, self._qkv_split[0]
+        if picked is None:
+            y, k, v = self.qkv_proj.forward(x).split(self._qkv_split, dim=-1)
+        else:
+            y = F.linear(x[picked.rows], self.qkv_proj.weight[:cut])
+            k, v = F.linear(x, self.qkv_proj.weight[cut:]).split(self._qkv_split[1:], dim=-1)
+        if (rope := getattr(batch, "rope_rows", None)) is None:  # the same for every layer
+            rope = batch.rope_rows = self.rotary.rows(batch.get_attn_positions())
+        if self._scales is None:
+            self._scales = tuple(1.0 + norm.weight.float() for norm in (self.q_norm, self.k_norm))
+        o, k = whole_prompts.prompt_attention(
+            y.view(-1, self.num_q, 2 * self.head_dim), *(t.view(-1, self.num_kv, self.head_dim) for t in (k, v)), *self._scales,
+            self.q_norm.eps, rope, meta.cu_seqlens_q_gpu, meta.prompt_lens, picked)
+        ctx.kv_cache.store_kv(k, v.contiguous(), batch.out_loc, self.layer_id)
+        return self.o_proj.forward(o)
+
     def _combine(self, attn_out: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
         gated = attn_out.reshape(-1, self.qo_attn_dim) * torch.sigmoid(gate)
         return self.o_proj.forward(gated)
@@ -88,6 +119,8 @@ class Qwen3_5Attention(BaseOP):
     @nvtx_annotate("MHA")
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         ctx = get_global_ctx()
+        if self.takes_prompts(ctx.batch):
+            return self._prompts(x)
         q, k, v, gate = self._project(x)
         o = ctx.attn_backend.forward(q, k, v, self.layer_id, ctx.batch)
         return self._combine(o, gate)

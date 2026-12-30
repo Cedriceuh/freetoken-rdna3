@@ -161,6 +161,29 @@ def test_qwen_token_budget_and_kwargs_reach_the_image_processor():
     assert calls[-1] == {"return_tensors": "pt"}  # no budget, no size override
 
 
+@pytest.mark.parametrize("mean, std", [((0.5,) * 3, (0.5,) * 3), ((0.48145466, 0.4578275, 0.40821073), (0.26862954, 0.26130258, 0.27577711))])
+def test_qwen_pixels_travel_as_bytes_and_reach_the_tower_as_the_processor_makes_them(mean, std):
+    import numpy as np
+    from PIL import Image
+    from transformers.models.qwen2_vl.image_processing_qwen2_vl import Qwen2VLImageProcessor
+
+    from freetoken.models.qwen3_vl.vision import Qwen3VLVisionModel
+
+    reference = Qwen2VLImageProcessor(patch_size=16, merge_size=2, temporal_patch_size=2, image_mean=mean, image_std=std,
+                                      size={"shortest_edge": 65536, "longest_edge": 16777216})
+    proc = QwenVLMMProcessor(_hf_config(), "/nonexistent", MultimodalConfig(image_max_tokens=400))
+    proc._image_processor = lambda: reference
+    rng = np.random.default_rng(0)
+    images = [Image.fromarray(rng.integers(0, 256, (h, w, 3), dtype=np.uint8)) for h, w in ((300, 300), (64, 700), (720, 1280), (33, 41))]
+    tower = SimpleNamespace(pos_embed=SimpleNamespace(weight=torch.zeros(1)), _vc=SimpleNamespace(in_channels=3, temporal_patch_size=2))
+    items = proc.process(images)
+    assert len({item.hash for item in items}) == 4
+    for image, item in zip(images, items, strict=True):
+        want = reference(images=image, **proc.get_mm_processor_kwargs(proc.mm))
+        assert item.grid_thw == want["image_grid_thw"][0].tolist() and item.feature.dtype == torch.uint8
+        assert torch.equal(Qwen3VLVisionModel.pixels(tower, item), want["pixel_values"].to(torch.bfloat16))
+
+
 def test_qwen_reads_transparent_areas_as_white():
     from PIL import Image
 

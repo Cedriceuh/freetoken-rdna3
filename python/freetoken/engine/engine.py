@@ -9,7 +9,7 @@ import math
 import os
 import time
 from datetime import timedelta
-from typing import Any, Callable, Dict, Iterable, NamedTuple, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, NamedTuple, Tuple
 
 import torch
 from freetoken.spec_decode import MTP_ENABLED, SPEC_GLUE_KERNELS, SPEC_M, apply_rollback, commit_single_rows
@@ -1024,24 +1024,25 @@ class Engine:
 
     @torch.inference_mode()
     def _warmup_encoders(self) -> None:
-        if self.config.tp_info.rank != 0:
+        if self.config.tp_info.rank != 0 and not hasattr(self.model, "visual"):
             return  # only rank 0 encodes (_encode_item)
         for item in self.mm_processor.dummy_items(self.dtype, self.device):
             if item.modality in self.config.served_modalities:
                 self.model.encode(item)
         torch.cuda.synchronize(self.device)
 
-    def _encode_item(self, item) -> torch.Tensor:
-        """``model.encode(item)`` on rank 0, broadcast to the other ranks.
+    def _encode_item(self, *items) -> torch.Tensor:
+        """``model.encode(item)``, or the rows of several items from one ``model.encode_group``, on rank 0, broadcast to the other ranks.
 
         Every rank must feed the text model the same embeddings: two cards can round the tower's GEMMs differently
         (per-device BLAS picks, autotune), and a per-rank difference would stay in the residual stream.
         """
+        encode = lambda: self.model.encode(items[0]) if len(items) == 1 else self.model.encode_group(items)  # noqa: E731
         if self.config.tp_info.size == 1:
-            return self.model.encode(item)
+            return encode()
         if self.config.tp_info.rank == 0:
             # the gather casts every slice to self.dtype anyway (_run_mm_encoder)
-            emb = self.model.encode(item).to(self.dtype).contiguous()
+            emb = encode().to(self.dtype).contiguous()
             shape = torch.tensor(emb.shape, dtype=torch.int64)
         else:
             shape = torch.empty(2, dtype=torch.int64)
@@ -1056,6 +1057,22 @@ class Engine:
             torch.distributed.broadcast(emb, src=0)
         return emb
 
+    def _encode_groups(self, items: list) -> Iterator[tuple[list, torch.Tensor]]:
+        """FREETOKEN_VIT_GROUP: (images of one pass, their rows). With FREETOKEN_VIT_SPLIT each rank encodes its share, then they
+        exchange the rows: every rank feeds the text model the same ones."""
+        tp = self.config.tp_info
+        shares = self.model.image_shares(items, tp.size)
+        if all(rank == 0 for rank, _ in shares):
+            for _, group in shares:
+                yield group, self._encode_item(*group)
+            return
+        own = [self.model.encode_group(group).to(self.dtype).contiguous() if rank == tp.rank else None for rank, group in shares]
+        for (rank, group), rows in zip(shares, own):
+            if rows is None:
+                rows = torch.empty(sum(i.num_tokens for i in group), self.model.visual.out_width, dtype=self.dtype, device=self.device)
+            torch.distributed.broadcast(rows, src=rank)
+            yield group, rows
+
     @torch.inference_mode()
     def _run_mm_encoder(self, batch: Batch) -> None:
         """Encode the chunk's cache-miss items and gather its embedding rows into batch.mm_embeds, right before the LM forward."""
@@ -1065,6 +1082,12 @@ class Engine:
         planned = {row[1] for row in batch.mm_gather_plan}
         orphans = [item.hash for item in jobs if item.hash not in planned]
         assert not orphans, f"encoder jobs without gather rows: {orphans}"
+        if getattr(self.model, "group_patches", 0):
+            # FREETOKEN_VIT_GROUP: the misses go through the tower together
+            misses = {item.hash: item for item in jobs if item.precomputed_embeddings is None and not cache.has(item.hash)}
+            for group, rows in self._encode_groups(list(misses.values())):
+                for item, emb in zip(group, rows.split([item.num_tokens for item in group])):
+                    cache.put(item.hash, emb)
         for item in jobs:
             if not cache.has(item.hash):
                 if item.precomputed_embeddings is not None:

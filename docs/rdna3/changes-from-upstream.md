@@ -625,6 +625,16 @@ Line counts against this repository's `0a37e0e`.
 | `python/freetoken/kernel/no_spill.py`, `tests/kernels/test_no_spill.py` (new), `kernel/triton/{qsa/attend,spec_sampling,ensure_copy,exl3}.py`, `kernel/fla/{chunk_fwd,wy_fast}.py`, `moe/{offload_kernels,fused_nvfp4}.py` | `FREETOKEN_NO_SPILL` (off by default): no Triton kernel of the Qwen path in scratch memory |
 | `python/freetoken/kernel/sdsa_score.py`, `kernel/csrc/jit/sdsa_score.cuh` | Mistral 5 Nano's indexer scores without scratch memory |
 
+## Pictures in groups on the matrix cores, and the decider-4b decision server's prompts
+
+| File | Change |
+|---|---|
+| `python/freetoken/models/qwen3_vl/vision.py`, `engine/engine.py`, `models/qwen4_exp/model.py`, `tests/engine/test_mm_encoder.py`, `tests/models/test_qwen3_vl_vision.py` | `FREETOKEN_VIT_GROUP`: the pictures of a prompt chunk through the vision tower together; `FREETOKEN_VIT_SPLIT`: a tower on each card, each encoding its share |
+| `python/freetoken/kernel/vit_packed.py`, `kernel/packed_gemm.py`, `kernel/csrc/jit/{vit_packed,packed_gemm,wmma}.cuh` (new), `kernel/csrc/jit/int8_gemm_wmma.cuh` | `FREETOKEN_VIT_WMMA`: the tower's blocks on the matrix cores, rows packed from one product to the next; what the matrix-core kernels share |
+| `python/freetoken/mm/processor.py`, `mm/processors/qwen_vl.py`, `tests/mm/test_processor.py` | a Qwen picture travels as the bytes of one frame, normalized on the card to the values of the checkpoint's processor; the pictures of a request prepared eight at a time |
+| `python/freetoken/kernel/gdn_delta.py`, `kernel/prompt_attention.py` and their `.cuh`, `tests/kernels/test_prompt_wmma.py` (new), `layers/linear_attn/gdn.py`, `layers/rotary.py`, `attention/triton.py`, `models/qwen3_5_moe/attention.py` | `FREETOKEN_GDN_WMMA`, `FREETOKEN_PROMPT_ATTN_WMMA`: the delta rule and the full attention of whole prompts, one launch a layer each |
+| `python/freetoken/models/qwen3_5_moe/decision_server.py`, `models/qwen3_5_moe/model.py`, `layers/embedding.py`, `tests/models/test_qwen3_5_decision.py` | the decision server reads waiting requests together, its last layer only on the rows the answers are read from |
+
 ## Tooling and documentation
 
 | File | Change |

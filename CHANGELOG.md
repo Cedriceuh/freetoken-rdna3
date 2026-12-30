@@ -26,6 +26,15 @@ What each change measured, and how it was found: [docs/rdna3/journey.md](docs/rd
   ([journey.md](docs/rdna3/journey.md#71-one-cards-decode-short-prompts-and-two-ways-a-server-could-stop-2026-12-29)).
 - Two causes of a server that stops answering are fixed: memory used before the card could see it while a model loads
   (`FREETOKEN_PLAIN_START`), and a completion signal used twice in the copies between two cards.
+- Qwen4-35B-A3B NVFP4 with `--vision` reads a prompt's pictures together, on both cards: 16 pictures of 300x300 give a first token
+  in 0.22 s instead of 0.75, 8 of 1280x720 in 0.99 instead of 1.86, four requests of 16 small ones 79 pictures a second instead of 21;
+  +1.6 GiB of RAM on two cards. `serve.sh` sets `FREETOKEN_VIT_GROUP`, `FREETOKEN_VIT_WMMA` and `FREETOKEN_VIT_SPLIT`
+  ([journey.md](docs/rdna3/journey.md#73-qwen4-35b-a3bs-pictures-together-and-on-both-cards-2026-12-29-and-30)).
+- The decider-4b decision server reads waiting requests together and their pictures in groups, the vision tower in VRAM, on gfx11's
+  matrix cores: 54 -> 149 pictures a second on the XTX + XT around 300x300, 10 -> 15 at 1280x720. `--memory-ratio` and
+  `--max-running-req` give way to `--kv-tokens` and `--max-batch`; `--image-max-tokens` shrinks large pictures; a file that is not a
+  picture gets HTTP 400
+  ([journey.md](docs/rdna3/journey.md#72-decider-4b-images-in-groups-waiting-requests-in-one-prompt-pass-2026-12-29-and-30)).
 - When another program takes a card's VRAM, prompts wait up to 60 s for it instead of being refused (`FREETOKEN_PREFILL_VRAM_WAIT_S`).
 - A start no longer takes twice as long on a host short of free memory (`FREETOKEN_MLOCK_EARLY`, on): the expert
   banks and the device-mapped host blocks are locked as they are filled instead of once the model is loaded, so the

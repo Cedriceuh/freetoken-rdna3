@@ -181,6 +181,10 @@ With `--vision`:
   built whole on rank 0 only, never split, so encoding adds no all-reduce. Rank 0 broadcasts the embeddings, so every
   rank feeds the text model the same numbers. On the reference pair both cards encode bit-identically anyway, but
   other cards may round the tower's GEMMs differently, and a per-rank difference would stay in the residual stream.
+- **Qwen4-35B-A3B on two cards: a tower on each.** The pictures of a prompt go through it together, each card its share,
+  and the cards exchange the rows: 16 pictures of 300x300 give a first token in 0.22 s, 8 of 1280x720 in 0.99 s
+  ([the switches](options-internals.md#images-and-whole-prompts-on-the-matrix-cores)). Qwen3.8-Flash-Next still encodes a
+  picture at a time on rank 0: its tower has the same shape, but these switches were not tested with it.
 - **The tower stays bf16.** `FREETOKEN_INT8_DENSE` skips it.
 - **Weights streamed from RAM.** Its blocks stream from pinned RAM two at a time (`--mm-encoder-weights host`, the
   default). It keeps 294 MiB of VRAM instead of 1034 MiB resident, at the same encode speed.

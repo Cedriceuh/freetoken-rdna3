@@ -61,6 +61,7 @@ class TritonMetadata(BaseAttnMetadata):
     attn_logits: torch.Tensor | None = None
     attn_lse: torch.Tensor | None = None
     swa_indices: torch.Tensor | None = None
+    prompt_lens: list[int] | None = None  # the requests' rows when each starts at its first token
 
     def get_last_indices(self, bs: int) -> torch.Tensor:
         return self.cu_seqlens_q_gpu[1 : 1 + bs] - 1
@@ -269,6 +270,7 @@ class TritonAttentionBackend(BaseAttnBackend):
             prefix_lens=prefix_lens,
             max_q_len=max(seqlens_q),
             swa_indices=swa_indices,
+            prompt_lens=None if is_decode or any(cached_lens) else seqlens_q,
         )
 
     def init_capture_graph(self, max_seq_len: int, bs_list: List[int], rows_per_req: int = 1) -> None:
