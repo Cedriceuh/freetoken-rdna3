@@ -201,24 +201,16 @@ __global__ void __launch_bounds__(32) nvfp4_prompt_kernel(NpArgs p) {
 }
 
 // The same with W waves a program (blockDim / 32) that read the block's activations once for all, 32 columns at a time,
-// through LDS: two buffers, the next columns on their way while the waves work on these
-template <int NB>
-__global__ void __launch_bounds__(512) nvfp4_prompt_shared_kernel(NpArgs p) {
-    constexpr int kRows = 64, MT = 4, kParts = kRows * 4;  // a row's 32 columns: 4 parts of 16 bytes
-    __shared__ uint4 buf[2][kParts];
-    const int block = blockIdx.x / p.ntiles, tile = blockIdx.x % p.ntiles;
-    if (block * kRows >= *p.padded) return;
+// through LDS: two buffers, the next columns on their way while the waves work on these. MT sixteens of routes: the more,
+// the fewer times an expert's weights are read and decoded
+template <int NB, int MT>
+__device__ __forceinline__ void np_shared_block(const NpArgs& p, uint4 (*buf)[MT * 64], const int* ids, int used, int64_t slot, int tile) {
     const int threads = blockDim.x, lane = threadIdx.x & 31, wave = threadIdx.x >> 5, l16 = lane & 15, up = lane >> 4;
-    const int* ids = p.sorted + block * kRows;
-    int used = 0;
-#pragma unroll
-    for (int t = 0; t < MT; ++t) used += np_uniform(ids[16 * t]) < p.routes;
-    const int64_t slot = np_uniform(p.slot[block]);
     const int n0 = (tile * (threads >> 5) + wave) * NB * 16 + l16;
     const char* wrow = reinterpret_cast<const char*>(p.packed + slot * p.spe + n0 * p.spn);
     const char* srow = reinterpret_cast<const char*>(p.scale + slot * p.sse + n0 * p.ssn);
     // this thread's parts of every step: a part's 8 columns are read in memory order, 2 parts make an operand's 16
-    constexpr int kMine = 4;  // 64 threads or more
+    constexpr int kMine = 4;  // a thread a route or more
     const uint4* from[kMine];
     bool mine[kMine];
 #pragma unroll
@@ -299,6 +291,41 @@ __global__ void __launch_bounds__(512) nvfp4_prompt_shared_kernel(NpArgs p) {
     }
 }
 
+template <int NB>
+__global__ void __launch_bounds__(512) nvfp4_prompt_shared_kernel(NpArgs p) {
+    __shared__ uint4 buf[2][4 * 64];
+    const int block = blockIdx.x / p.ntiles, tile = blockIdx.x % p.ntiles;
+    if (block * 64 >= *p.padded) return;
+    const int* ids = p.sorted + block * 64;
+    int used = 0;
+#pragma unroll
+    for (int t = 0; t < 4; ++t) used += np_uniform(ids[16 * t]) < p.routes;
+    np_shared_block<NB, 4>(p, buf, ids, used, np_uniform(p.slot[block]), tile);
+}
+
+// Two blocks of 64 a program, together where they are the same expert's: its weights are decoded once for both. Else, or
+// for a last block alone, one after the other
+template <int NB>
+__global__ void __launch_bounds__(512) nvfp4_prompt_pair_kernel(NpArgs p) {
+    __shared__ uint4 buf[2][8 * 64];
+    const int pair = blockIdx.x / p.ntiles, tile = blockIdx.x % p.ntiles, blocks = np_uniform(*p.padded) / 64;
+    int block = 2 * pair;
+    if (block >= blocks) return;
+    const int last = block + 1 < blocks ? block + 1 : block;
+    const int64_t s0 = np_uniform(p.slot[block]), s1 = np_uniform(p.slot[last]);
+    const bool one = last > block && s0 == s1;  // the first of an expert's two blocks is full
+#pragma unroll 1
+    for (; block <= last; block += one ? 2 : 1) {
+        const int* ids = p.sorted + block * 64;
+        int used = 0;
+#pragma unroll
+        for (int t = 0; t < 8; ++t)
+            if (t < 4 || one) used += np_uniform(ids[16 * t]) < p.routes;
+        np_shared_block<NB, 8>(p, buf, ids, used, block == last ? s1 : s0, tile);
+        __syncthreads();
+    }
+}
+
 }  // namespace
 
 struct Nvfp4Prompt {
@@ -306,8 +333,8 @@ struct Nvfp4Prompt {
                     tvm::ffi::TensorView out, tvm::ffi::TensorView tw, tvm::ffi::TensorView sorted, tvm::ffi::TensorView slot,
                     tvm::ffi::TensorView padded, int64_t routes, int64_t row_div, int64_t routed, int64_t rows, int64_t nb,
                     int64_t waves) {
-        // rows: a block's routes (32 or 64); nb: sixteens of weight rows a wave (2 or 4); waves: that share a block's
-        // activations (1: each reads its own)
+        // rows: a program's routes (32 or 64, or 128: two blocks of 64, with 4 waves or more); nb: sixteens of weight rows a
+        // wave (2 or 4); waves: that share a block's activations (1: each reads its own)
         using namespace host;
         auto device = SymbolicDevice{};
         auto R = SymbolicSize{"activation rows"};
@@ -343,16 +370,18 @@ struct Nvfp4Prompt {
         const int64_t k = K.unwrap(), n = N.unwrap();
         RuntimeCheck(k % 32 == 0 && KB.unwrap() == k / 2 && KS.unwrap() == k / 16, "nvfp4 prompt: columns by 32");
         RuntimeCheck((nb == 2 || nb == 4) && waves >= 1 && n % (16 * nb * waves) == 0, "nvfp4 prompt: weight rows a program");
-        RuntimeCheck(waves == 1 || (waves <= 16 && rows == 64), "nvfp4 prompt: up to 16 waves, 64 routes a block");
-        RuntimeCheck(rows == 32 || rows == 64, "nvfp4 prompt: 32 or 64 routes a block");
+        RuntimeCheck(waves == 1 ? rows == 32 || rows == 64
+                                : waves <= 16 && (rows == 64 || (rows == 128 && nb == 2 && waves >= 4)),
+                     "nvfp4 prompt: routes a block, waves a program");
         RuntimeCheck(T.unwrap() == routes && (!routed || W.unwrap() >= routes), "nvfp4 prompt: routes");
         RuntimeCheck(row_div >= 1 && (routes + row_div - 1) / row_div <= R.unwrap(), "nvfp4 prompt: activation rows");
         RuntimeCheck(sa.unwrap() % 8 == 0 && pe.unwrap() % 16 == 0 && pn.unwrap() % 16 == 0 && se.unwrap() % 2 == 0
                      && sn.unwrap() % 2 == 0, "nvfp4 prompt: strides");
         for (auto* q : {a.data_ptr(), packed.data_ptr()})
             RuntimeCheck(reinterpret_cast<uintptr_t>(q) % 16 == 0, "nvfp4 prompt: 16-byte aligned rows");
-        const int64_t blocks = L.unwrap() / rows, tiles = n / (16 * nb * waves);
-        RuntimeCheck(B.unwrap() >= blocks, "nvfp4 prompt: a slot a block");
+        const int64_t sorted_blocks = L.unwrap() / (rows == 128 ? 64 : rows), tiles = n / (16 * nb * waves);
+        const int64_t blocks = rows == 128 ? (sorted_blocks + 1) / 2 : sorted_blocks;
+        RuntimeCheck(B.unwrap() >= sorted_blocks, "nvfp4 prompt: a slot a block");
         const NpArgs p{static_cast<const uint16_t*>(a.data_ptr()), static_cast<const uint8_t*>(packed.data_ptr()),
                        static_cast<const uint8_t*>(scale.data_ptr()), static_cast<const float*>(glob.data_ptr()),
                        routed ? static_cast<const float*>(tw.data_ptr()) : nullptr, static_cast<const int*>(sorted.data_ptr()),
@@ -362,7 +391,7 @@ struct Nvfp4Prompt {
                        se.unwrap(), sn.unwrap(), ge.unwrap(), so.unwrap()};
         auto launch = LaunchKernel(static_cast<int>(blocks * tiles), static_cast<int>(32 * waves), device.unwrap());
         if (waves > 1) {
-            launch(nb == 4 ? nvfp4_prompt_shared_kernel<4> : nvfp4_prompt_shared_kernel<2>, p);
+            launch(rows == 128 ? nvfp4_prompt_pair_kernel<2> : nb == 4 ? nvfp4_prompt_shared_kernel<4> : nvfp4_prompt_shared_kernel<2>, p);
             return;
         }
         launch(rows == 64 ? (nb == 4 ? nvfp4_prompt_kernel<4, 4> : nvfp4_prompt_kernel<2, 4>)

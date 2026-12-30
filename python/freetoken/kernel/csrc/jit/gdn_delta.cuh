@@ -283,13 +283,14 @@ template <bool LAST, bool AHEAD>
 __global__ void __launch_bounds__(32 * kDeltaWaves) gdn_delta_kernel(
     const uint16_t* __restrict__ q, const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
     const float* __restrict__ g, const float* __restrict__ beta, float* __restrict__ states, uint16_t* __restrict__ out,
-    const int64_t* __restrict__ starts, const int32_t* __restrict__ slots, int heads, int key_heads, float scale) {
+    const int64_t* __restrict__ starts, const int64_t* __restrict__ ends, const int32_t* __restrict__ slots, int heads, int key_heads,
+    float scale) {
     __shared__ __align__(16) DeltaShared shared;
     constexpr int A = kDeltaDim / 16;
     const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x / 32), lane = threadIdx.x % 32, l16 = lane & 15, hi = lane >> 4;
     const int seq = blockIdx.x / heads, head = blockIdx.x % heads, key_head = head / (heads / key_heads);
     const int64_t start = ((delta_longs)starts)[seq];
-    const int n = static_cast<int>(((delta_longs)starts)[seq + 1] - start), krow = key_heads * kDeltaDim, vrow = heads * kDeltaDim;
+    const int n = static_cast<int>(((delta_longs)ends)[seq] - start), krow = key_heads * kDeltaDim, vrow = heads * kDeltaDim;
     DeltaChunk c = {q + start * krow + key_head * kDeltaDim, k + start * krow + key_head * kDeltaDim,
                     v + start * vrow + head * kDeltaDim + wave * 16, g + start * heads + head, beta + start * heads + head,
                     out + start * vrow + head * kDeltaDim + wave * 16, 64};
@@ -331,7 +332,7 @@ __global__ void __launch_bounds__(32 * kDeltaWaves) gdn_delta_kernel(
 struct GdnDelta {
     static void run(tvm::ffi::TensorView q, tvm::ffi::TensorView k, tvm::ffi::TensorView v, tvm::ffi::TensorView g,
                     tvm::ffi::TensorView beta, tvm::ffi::TensorView states, tvm::ffi::TensorView out,
-                    tvm::ffi::TensorView starts, tvm::ffi::TensorView slots, double scale) {
+                    tvm::ffi::TensorView starts, tvm::ffi::TensorView ends, tvm::ffi::TensorView slots, double scale, bool tail) {
         using namespace host;
         auto device = SymbolicDevice{};
         auto T = SymbolicSize{"tokens"};
@@ -339,7 +340,6 @@ struct GdnDelta {
         auto HV = SymbolicSize{"value heads"};
         auto D = SymbolicSize{"head dimension"};
         auto P = SymbolicSize{"state slots"};
-        auto N1 = SymbolicSize{"requests + 1"};
         auto N = SymbolicSize{"requests"};
         auto dt = SymbolicDType{};
         TensorMatcher({T, HK, D}).with_dtype(dt).with_device<kDLCUDA, kDLROCM>(device).verify(q);
@@ -349,22 +349,23 @@ struct GdnDelta {
         TensorMatcher({T, HV}).with_dtype<float>().with_device<kDLCUDA, kDLROCM>(device).verify(g);
         TensorMatcher({T, HV}).with_dtype<float>().with_device<kDLCUDA, kDLROCM>(device).verify(beta);
         TensorMatcher({P, HV, D, D}).with_dtype<float>().with_device<kDLCUDA, kDLROCM>(device).verify(states);
-        TensorMatcher({N1}).with_dtype<int64_t>().with_device<kDLCUDA, kDLROCM>(device).verify(starts);
+        TensorMatcher({N}).with_dtype<int64_t>().with_device<kDLCUDA, kDLROCM>(device).verify(starts);
+        TensorMatcher({N}).with_dtype<int64_t>().with_device<kDLCUDA, kDLROCM>(device).verify(ends);
         TensorMatcher({N}).with_dtype<int32_t>().with_device<kDLCUDA, kDLROCM>(device).verify(slots);
         const auto d = dt.unwrap();
         RuntimeCheck(d.code == kDLBfloat && d.bits == 16 && d.lanes == 1, "delta rule: bfloat16 q, k, v");
         const int hk = static_cast<int>(HK.unwrap()), hv = static_cast<int>(HV.unwrap()), n = static_cast<int>(N.unwrap());
-        RuntimeCheck(D.unwrap() == kDeltaDim && hv % hk == 0 && N1.unwrap() == n + 1, "delta rule: heads of 128 dimensions");
+        RuntimeCheck(D.unwrap() == kDeltaDim && hv % hk == 0, "delta rule: heads of 128 dimensions");
         const auto launch = [&](auto kernel) {
             LaunchKernel(n * hv, 32 * kDeltaWaves, device.unwrap())(
                 kernel, static_cast<const uint16_t*>(q.data_ptr()), static_cast<const uint16_t*>(k.data_ptr()),
                 static_cast<const uint16_t*>(v.data_ptr()), static_cast<const float*>(g.data_ptr()),
                 static_cast<const float*>(beta.data_ptr()), static_cast<float*>(states.data_ptr()),
                 static_cast<uint16_t*>(out.data_ptr()), static_cast<const int64_t*>(starts.data_ptr()),
-                static_cast<const int32_t*>(slots.data_ptr()), hv, hk, static_cast<float>(scale));
+                static_cast<const int64_t*>(ends.data_ptr()), static_cast<const int32_t*>(slots.data_ptr()), hv, hk, static_cast<float>(scale));
         };
         if (T.unwrap() >= 64) launch(n <= 2 ? gdn_delta_kernel<false, true> : gdn_delta_kernel<false, false>);
-        launch(gdn_delta_kernel<true, false>);
+        if (tail) launch(gdn_delta_kernel<true, false>);
     }
 };
 

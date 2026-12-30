@@ -30,6 +30,47 @@ ASYNC_AR: list = [False]
 LATE_AR: list = [None]
 
 
+# FREETOKEN_HC_SHARE (models/qwen4_exp/share.py): a RowShare while each rank keeps the residual streams of half the rows
+SHARE: list = [None]
+
+# under it, the rows of a block's input on their way from the other rank, [first row, end, handle]: set for a block that
+# reads them through ``read_rows`` or ``arrived``
+ARRIVING: list = [None]
+
+
+def reduce_rows(comm, y, start: int, end: int) -> list:
+    """Start the closing all-reduce of rows [start, end) of a block's output ``y``: works for ``finish``. Under SHARE each
+    row's sum goes to the rank that keeps it."""
+    if SHARE[0] is not None and LATE_AR[0] is not None:
+        return SHARE[0].reduce(y, start, end)
+    return [[start, end, comm.all_reduce_async(y[start:end])]]
+
+
+def arrived() -> None:
+    """Wait for the whole input of the block."""
+    works, ARRIVING[0] = ARRIVING[0], None
+    if works:
+        settle(works)
+
+
+def read_rows(op, x):
+    """``op.forward(x)`` for the projection that reads a block's input first: by rows as they arrive."""
+    import torch
+    from freetoken.layers.quantization.int8_weight_only import dense_weight
+
+    works = ARRIVING[0]
+    weight = dense_weight(op) if works and len(works) > 1 else None
+    if weight is None:
+        arrived()
+        return op.forward(x)
+    ARRIVING[0] = None
+    out = torch.empty((x.shape[0], weight.shape[0]), dtype=x.dtype, device=x.device)
+    for first, last, work in works:
+        settle([[first, last, work]])
+        torch.mm(x[first:last], weight.t(), out=out[first:last])
+    return out
+
+
 def finish(works: list) -> None:
     """A block's closing all-reduces, [first row, end, handle or None] in row order: waited for, or left to the caller."""
     if LATE_AR[0] is not None:
@@ -57,5 +98,5 @@ def project(op, x):
     if LATE_AR[0] is None or op._tp_size == 1 or getattr(op, "defer_all_reduce", False):
         return op.forward(x)
     y = op.quant_method.apply(op, x)
-    finish([[0, y.shape[0], op._comm.all_reduce_async(y)]])
+    finish(reduce_rows(op._comm, y, 0, y.shape[0]))
     return y

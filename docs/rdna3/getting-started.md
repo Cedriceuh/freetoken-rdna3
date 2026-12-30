@@ -241,7 +241,8 @@ print(reply.choices[0].message.content)
 ### Watching it
 
 - `rdna3/ui.py`, its Monitor page: the loaded model, the decode and prefill speeds as curves, the requests, the RAM and
-  the cards; also for a server started from the command line.
+  the cards; also for a server started from the command line. For decider-4b's decision servers, all of them together:
+  pictures and requests a second on each card, requests in flight, time per request.
 - `docker logs -f freetoken-rdna3`: one `Prefill batch` line per prompt chunk (new vs cached tokens) and a
   `Decode batch` line every few dozen steps (requests running, tokens in context, tokens/s).
 - `curl -s localhost:1919/v1/stats`: throughput, cache use, request counts.

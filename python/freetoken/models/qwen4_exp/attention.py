@@ -216,7 +216,8 @@ class Qwen4ExpAttention(BaseOP):
         if self._joint_of is not weight:  # each load replaces the tensors
             self._joint_of, self._joint = weight, joined_weight(*self.int8_joined())
         if not _FEWER_COPIES or not joined_takes(self._joint, x):
-            return self.qkv_proj.forward(x), None
+            return prefill_hooks.read_rows(self.qkv_proj, x), None
+        prefill_hooks.arrived()
         both = self.qkv_proj.quant_method.apply(self._joint, x)
         return both.split([self.qkv_proj.local_output_size, self.indexer.index_qk_proj.local_output_size], dim=-1)
 
@@ -238,6 +239,7 @@ class Qwen4ExpAttention(BaseOP):
         """``kv_only``: write this layer's K/V and index keys, attend to nothing, return None (the MTP head's pass
         while several requests decode: later drafts read its KV, nothing reads its output)."""
         if self._absent:
+            prefill_hooks.arrived()
             return None if kv_only else self._comm.all_reduce(x.new_zeros((x.shape[0], self._hidden)))
         qkv, index_qk = self._project(x)
         qg, k, v = qkv.split(self._qkv_split, dim=-1)

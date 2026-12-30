@@ -2,15 +2,27 @@
 
 from __future__ import annotations
 
+import json
+import os
 import queue
+import subprocess
+import sys
 import threading
+import time
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from http.server import ThreadingHTTPServer
+from types import SimpleNamespace
 
 import pytest
 
 from freetoken.models.qwen3_5_moe.decision_server import (
     LETTERS,
     DecisionEngine,
+    Peer,
     build_text_ids,
+    make_handler,
     render_question,
     render_state,
 )
@@ -107,3 +119,123 @@ def test_a_failing_request_does_not_fail_those_read_with_it():
     a, bad, b = (job["reply"].get(timeout=10) for job in jobs)
     assert a == {"answers": "a"} and b == {"answers": "b"}
     assert isinstance(bad, RuntimeError)
+
+
+def test_the_counts_a_monitor_reads():
+    def infer(jobs):
+        assert engine.stats()["active"] == 1
+        time.sleep(0.02)
+        if jobs[0]["name"] == "bad":
+            raise RuntimeError("out of memory")
+        return [{"answers": {}}]
+
+    def prepare(payload):
+        if payload["name"] == "refused":
+            raise ValueError("no questions")
+        return {**_job(payload["name"], 1), "image_bytes": [b""] * payload["images"]}
+
+    engine = _engine(infer)
+    engine._prepare, engine._tally = prepare, threading.Lock()
+    engine.engine, engine.peer = SimpleNamespace(encoder_cache=SimpleNamespace(reused=4)), None
+    engine.requests = engine.images = engine.failed = engine.active = 0
+    engine.seconds = 0.0
+    threading.Thread(target=engine._serve, daemon=True).start()
+    engine.run({"name": "a", "images": 3})
+    engine.run({"name": "b", "images": 0})
+    with pytest.raises(RuntimeError):
+        engine.run({"name": "bad", "images": 5})
+    with pytest.raises(ValueError):
+        engine.run({"name": "refused", "images": 5})
+    stats = engine.stats()
+    assert stats.pop("seconds") > 0
+    assert stats == {"requests": 3, "batches": 3, "images": 3, "failed": 1, "active": 0, "reused": 4, "sent": 0}
+
+
+class _Card:
+    """A decision server whose requests wait for ``go``."""
+
+    def __init__(self, name, peer=None):
+        self.name, self.peer, self.active, self.ran, self.requests = name, peer, 0, [], 0
+        self.go = threading.Event()
+        self.http = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self, name))
+        self.url = "http://127.0.0.1:%d" % self.http.server_address[1]
+        threading.Thread(target=self.http.serve_forever, daemon=True).start()
+
+    def stats(self):
+        return {"active": self.active}
+
+    def run(self, payload):
+        self.active += 1
+        self.ran.append(payload["n"])
+        self.go.wait(20)
+        self.active -= 1
+        if payload["n"] == "refused":
+            raise ValueError("no questions")
+        return {"answers": payload["n"]}
+
+    def ask(self, n):
+        req = urllib.request.Request(self.url + "/v1/systemone", json.dumps({"n": n}).encode(), {"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                return r.status, json.load(r)
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.load(exc)
+
+
+def _until(true):
+    end = time.monotonic() + 10
+    while not true() and time.monotonic() < end:
+        time.sleep(0.01)
+    assert true()
+
+
+def test_a_request_goes_to_the_card_with_the_fewest():
+    fast = _Card("fast")
+    slow = _Card("slow", Peer(fast.url))
+    fast.peer = Peer(slow.url)
+    with ThreadPoolExecutor(8) as pool:
+        asked = []
+        for n in range(6):  # all to one server
+            asked.append(pool.submit(slow.ask, n))
+            _until(lambda: len(slow.ran) + len(fast.ran) == n + 1)
+        assert slow.ran == [0, 1, 4] and fast.ran == [2, 3, 5]  # two before it looks, then the shorter queue
+        slow.go.set(), fast.go.set()
+        assert [f.result() for f in asked] == [(200, {"answers": n, "model": "fast" if n in (2, 3, 5) else "slow"}) for n in range(6)]
+    assert slow.peer.sent == 3 and fast.peer.sent == 0
+    # a peer that stopped: the request is answered here, and the peer left alone for a while
+    fast.http.shutdown(), fast.http.server_close()
+    slow.active = 5
+    assert slow.ask(7)[0] == 200 and slow.ran[-1] == 7 and slow.peer._asleep > time.monotonic()
+
+
+def test_a_refusal_comes_back_from_the_peer_as_it_is():
+    fast = _Card("fast")
+    slow = _Card("slow", Peer(fast.url))
+    slow.active = 3
+    fast.go.set()
+    assert slow.ask("refused") == (400, {"error": "no questions"}) and fast.ran == ["refused"]
+
+
+HEAPS = """
+import os, random, re, sys, threading
+from freetoken.models.qwen3_5_moe.decision_server import _bound_heap
+if sys.argv[1] == "bound":
+    _bound_heap()
+gate = threading.Barrier(40)
+def connection(seed):
+    gate.wait()  # all alive at once, each with a heap of its own when nothing bounds them
+    draw = random.Random(seed)
+    for _ in range(50):
+        kept = [bytearray(draw.randint(1000, 100_000)) for _ in range(20)]
+threads = [threading.Thread(target=connection, args=(i,)) for i in range(40)]
+[t.start() for t in threads]; [t.join() for t in threads]
+spans = re.findall(r"^([0-9a-f]+)-([0-9a-f]+) \\S+ \\S+ \\S+ 0 *$", open("/proc/self/maps").read(), re.M)
+print(sum(int(a, 16) % (1 << 26) == 0 and int(b, 16) - int(a, 16) < 1 << 26 for a, b in spans))
+"""
+
+
+def test_connections_share_a_few_heaps():
+    env = {k: v for k, v in os.environ.items() if not k.startswith("MALLOC_")}
+    free, bound = (int(subprocess.run([sys.executable, "-c", HEAPS, mode], env=env, capture_output=True, text=True, check=True).stdout.split()[-1])
+                   for mode in ("free", "bound"))
+    assert bound <= 6 < 20 < free

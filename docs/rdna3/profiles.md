@@ -197,7 +197,8 @@ RAM: ~74 GiB while serving, locked (EXL3 3.05 bpw: ~53 GiB).
 **Qwen4-35B-A3B on one card** (`[35b]`): the fused kernels of the two cards, for prompts and for decode steps
 (`FREETOKEN_QSA_NATIVE=3`, `FREETOKEN_NVFP4_PROMPT=1`, `FREETOKEN_GDN_STEP=1`, `FREETOKEN_MOE_FRONT=1`,
 `FREETOKEN_HC_CHAIN=1`, `FREETOKEN_NVFP4_GROUPED=1`, `FREETOKEN_INT8_WMMA=5`), their settings for prompts that do not
-concern an exchange (`FREETOKEN_GDN_PROMPT=1`, `FREETOKEN_INT8_WMMA_MAX=512`, `FREETOKEN_HC_BLOCK=2048`), up to 5
+concern an exchange (`FREETOKEN_GDN_PROMPT=1`, `FREETOKEN_GDN_WMMA=1`, `FREETOKEN_INT8_WMMA_MAX=512`, `FREETOKEN_HC_BLOCK=2048`,
+`FREETOKEN_HC_PROMPT=1`), up to 5
 drafts a request (`FREETOKEN_SPEC_VERIFY_M=6` with this card count's own `FREETOKEN_SPEC_STEP_COSTS`) drawn from the
 candidates (`FREETOKEN_SPARSE_LOGITS=1`) and scored over the Latin-script tokens (`FREETOKEN_DRAFT_VOCAB=latin`), the
 expert cache filled at the start (`FREETOKEN_MOE_WARM_PART=1`: the first answers after a start only) and the n-gram table

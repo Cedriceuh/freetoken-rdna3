@@ -49,9 +49,11 @@ def test_against_fp64(N, K, routed, M):
     assert P.supports(a, *bank[:2])
     aligned = moe_align_block_size(ids, P.BLOCK, E)
     outs = []
-    for nb, waves in dict.fromkeys(((2, 1), P._program(N, K))):  # a wave alone, and as served
+    nb, waves = P._program(N, K)
+    shapes = {(2, 1, 64), (nb, waves, 64)} | ({(nb, waves, 128)} if nb == 2 and waves >= 4 else set())
+    for nb, waves, block in sorted(shapes):  # a wave alone, a block a program, two blocks a program
         out = torch.full((M * TOP_K, N), float("nan"), dtype=torch.bfloat16, device="cuda")
-        P.gemm(a, *bank, out, tw, *aligned, M * TOP_K, div, routed, None, nb, waves)
+        P.gemm(a, *bank, out, tw, *aligned, M * TOP_K, div, routed, None, nb, waves, block)
         outs.append(out)
     flat = ids.view(-1)
     for e in flat.unique().tolist()[::5]:

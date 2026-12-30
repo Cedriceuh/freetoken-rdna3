@@ -435,6 +435,7 @@ def loaded(c: dict, args: list[str]) -> dict | None:
     env = (c.get("Config") or {}).get("Env") or []
     return {"path": path, "show": tilde(Path(path)), "ctx": number("--max-seq-len-override"), "pool": number("--kv-reserve-tokens"),
             "running": number("--max-running-requests"), "host": value("--host") or "127.0.0.1", "gpus": number("--tp-size") or 1, "images": "--text-model-only" not in args,
+            "cards": [int(x) for e in env if e.startswith("HIP_VISIBLE_DEVICES=") for x in e.split("=")[1].split(",") if x.isdigit()],
             "mtp": "FREETOKEN_MTP=1" in env or "--speculative-algorithm" in args, "cpu": value("--moe-strategy") in ("hybrid", "cpu")}
 
 
@@ -616,6 +617,7 @@ class Jobs:
         self.dl: dict | None = None
         self.measuring: dict | None = None
         self.requests: dict[str, dict] = {}
+        self.counts: dict[tuple, deque] = {}
         self.reads = Reads()
 
     # ---- start and stop
@@ -724,7 +726,7 @@ class Jobs:
                        phase=health.get("phase"), progress=health.get("progress"))
             if health["status"] == "ok":
                 self.watch(port, health, doc)
-                doc["reads"] = self.reads.of(at["id"]) if at else None
+                doc["reads"] = self.reads.of(at["id"]) if at and "stats" in doc else None
                 if mine and at and s.get("ram"):
                     self.learn_ram(s, doc)
         elif starting:
@@ -738,6 +740,8 @@ class Jobs:
     def watch(self, port: int, health: dict, doc: dict) -> None:
         try:
             stats = fetch(port, "/v1/stats")
+            if isinstance(stats.get("requests"), int):
+                return self.watch_decisions(port, stats, doc)
             key = str(health.get("instance_id"))
             seen = self.requests.setdefault(key, {"next": 0, "rows": deque(maxlen=300), "wrote": deque(maxlen=1200)})
             new = fetch(port, "/v1/requests?limit=512&since=%d" % seen["next"])
@@ -751,6 +755,30 @@ class Jobs:
             if total is not None and (not seen["wrote"] or now - seen["wrote"][-1][0] > .5):  # several pages may ask
                 seen["wrote"].append([round(now, 3), total])
         doc.update(stats=stats, requests=list(seen["rows"]), now=now, wrote=[r for r in seen["wrote"] if r[0] > now - SPAN - 10])
+
+    def watch_decisions(self, port: int, stats: dict, doc: dict) -> None:
+        """A decision server (models/qwen3_5_moe/decision_server.py) only counts, and takes one card: those on the other cards
+        are shown with it."""
+        at, rows, locked = {c["port"]: c for c in gpu_holders() if c["port"]}, [], []
+        for p in sorted({port, *at}):
+            try:
+                n = stats if p == port else fetch(p, "/v1/stats", timeout=1)
+            except (OSError, ValueError):
+                continue
+            if not isinstance(n.get("requests"), int):
+                continue
+            c, now = at.get(p), time.time()
+            look = [round(now, 3), n["requests"], n.get("batches"), n.get("images"), n.get("seconds")]
+            with self.lock:
+                seen = self.counts.setdefault((p, c and c["id"]), deque(maxlen=1200))
+                if seen and look[1] < seen[-1][1]:
+                    seen.clear()  # another server took the port
+                if not seen or now - seen[-1][0] > .5:  # several pages may ask
+                    seen.append(look)
+                rows.append({"port": p, "container": c and c["name"], "cards": c["loaded"]["cards"] if c and c["loaded"] else [], "stats": n,
+                             "seen": [r for r in seen if r[0] > now - SPAN - 10]})
+            locked.append(locked_gib(c["pid"]) if c else None)
+        doc.update(decisions=rows, now=time.time(), locked=round(sum(x for x in locked if x), 1) or None)
 
     def learn_ram(self, s: dict, doc: dict) -> None:
         """An estimated model's real RAM, read once after its start, before its first request."""

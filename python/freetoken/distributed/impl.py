@@ -194,6 +194,12 @@ class HostStagedDistributedImpl(DistributedImpl):
         else:
             self.ar.exchange(mine, theirs)
 
+    def can_trade(self) -> bool:
+        return self.big is not None and self.big.supports_trade()
+
+    def trade_async(self, send: torch.Tensor, recv: torch.Tensor, add: bool):
+        return self.big.trade_async(send, recv, add)
+
     def all_gather(self, x: torch.Tensor) -> torch.Tensor:
         if self.ar.supports_gather(x):
             return self.ar.gather(x)
@@ -231,6 +237,15 @@ class DistributedCommunicator:
         """Two ranks whose host path has large slots: ``exchange`` works for any size up to theirs."""
         ar = getattr(self.plugins[-1], "ar", None)
         return ar is not None and ar.mid_bytes > 0
+
+    def can_trade(self) -> bool:
+        """Two ranks whose large messages go by the copy engines: ``trade_async`` works."""
+        trades = getattr(self.plugins[-1], "can_trade", None)
+        return trades is not None and trades()
+
+    def trade_async(self, send: torch.Tensor, recv: torch.Tensor, add: bool):
+        """Start each rank's ``send`` into the other's ``recv``, over it or added to it; the handle's ``wait()`` ends it."""
+        return self.plugins[-1].trade_async(send, recv, add)
 
     def exchange(self, mine: torch.Tensor, theirs: torch.Tensor) -> None:
         """Each rank's ``mine`` into the other's ``theirs``; the sizes may differ."""

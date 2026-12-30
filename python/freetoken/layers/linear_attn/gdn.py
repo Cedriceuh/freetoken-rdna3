@@ -387,12 +387,13 @@ class GatedDeltaNet(BaseOP):
         if step is not None:
             return step
         if self._split_in_proj:
+            prefill_hooks.arrived()
             qkvz = self.in_proj_qkvz.forward(hidden_states)
             conv_in, z = torch.split(qkvz, [self.conv_dim, self.value_dim], dim=-1)
             ba = self.in_proj_ba.forward(hidden_states)
             b, a = torch.split(ba, [self.num_v_heads, self.num_v_heads], dim=-1)
         else:
-            proj = self.in_proj.forward(hidden_states)
+            proj = prefill_hooks.read_rows(self.in_proj, hidden_states)
             conv_in, z, b, a = torch.split(proj, self._in_proj_split, dim=-1)
         z = z.reshape(total, self.num_v_heads, self.head_v_dim)
         li = pool.local_index(self.layer_id)
@@ -464,11 +465,14 @@ class GatedDeltaNet(BaseOP):
             if fla.fresh_state_indices is not None:
                 pool.recurrent_states[li].index_fill_(0, fla.fresh_state_indices, 0.0)
             track = fla.track_dst is not None
-            if prepared and gdn_delta.ENABLED and not track and gdn_delta.takes(q, v, pool.recurrent_states[li]):
-                core_out = gdn_delta.delta_rule(q[0], k[0], v[0], g[0], beta[0], pool.recurrent_states[li], fla.cache_indices,
-                                                fla.cu_seqlens, self.head_k_dim ** -0.5)
-            elif self._overlap_out(total, fla, dtype):
-                return self._prefill_overlapped(q, k, v, g, beta, pool, li, fla, conv_in, z, track, prepared)
+            wmma = (prepared and gdn_delta.ENABLED and gdn_delta.takes(q, v, pool.recurrent_states[li])
+                    and (not track or fla.track_seq_chunk is not None and fla.seq_bounds is not None))
+            if self._overlap_out(total, fla, dtype):
+                return self._prefill_overlapped(q, k, v, g, beta, pool, li, fla, conv_in, z, track, prepared, wmma)
+            elif wmma:
+                core_out, h_rows = _gdn_prefill_delta(q, k, v, g, beta, pool.recurrent_states[li], fla, self.head_k_dim ** -0.5, track)
+                if track:
+                    self._write_track_snapshot(pool, li, conv_in, None, fla, h_rows=h_rows)
             elif _GDN_PREFILL_BLOCK > 0 and fla.seq_bounds is not None and total > _GDN_PREFILL_BLOCK:
                 core_out, h_rows = _gdn_prefill_blocked(q, k, v, g, beta, pool.recurrent_states[li], fla,
                                                         self.head_k_dim ** -0.5, track, prepared=prepared)
@@ -563,7 +567,8 @@ class GatedDeltaNet(BaseOP):
 
         _SPLIT_OK[key] = agree(_rows_split_equal(total, *key[1:], self.out_proj.weight.device))
 
-    def _prefill_overlapped(self, q, k, v, g, beta, pool, li, fla, conv_in, z, track, prepared=False) -> torch.Tensor:
+    def _prefill_overlapped(self, q, k, v, g, beta, pool, li, fla, conv_in, z, track, prepared=False,
+                            wmma=False) -> torch.Tensor:
         """The blocked delta rule with each block's gated norm, output projection and all-reduce started as the block
         finishes (FREETOKEN_GDN_AR_OVERLAP); returns the all-reduced projection."""
         from freetoken.kernel.fla.layernorm_gated import calc_rows_per_block
@@ -578,10 +583,10 @@ class GatedDeltaNet(BaseOP):
             zb = z[a:b] if _FEWER_COPIES else z[a:b].reshape(-1, vd)
             o = self.norm.forward(res.reshape(-1, vd), zb, rows_per_block=rpb).reshape(b - a, -1)
             out[a:b] = self.out_proj.quant_method.apply(self.out_proj, o)
-            works.append([a, b, comm.all_reduce_async(out[a:b])])
+            works.extend(prefill_hooks.reduce_rows(comm, out, a, b))
 
         _, h_rows = _gdn_prefill_blocked(q, k, v, g, beta, pool.recurrent_states[li], fla, self.head_k_dim ** -0.5,
-                                         track, block_done=block_done, prepared=prepared)
+                                         track, block_done=block_done, prepared=prepared, wmma=wmma)
         if track:
             self._write_track_snapshot(pool, li, conv_in, None, fla, h_rows=h_rows)
         prefill_hooks.finish(works)
@@ -628,9 +633,32 @@ def _gdn_blocks(fla, device: torch.device) -> list:
     return blocks
 
 
+def _put_rows(rows: torch.Tensor | None, kept: list, fla) -> torch.Tensor | None:
+    """The states ``kept`` [(track entry, state)] into the h rows of the track entries."""
+    for e, h in kept:
+        if rows is None:
+            rows = h.new_empty((len(fla.track_seq_chunk), *h.shape))
+        rows[e] = h
+    return rows
+
+
+def _gdn_prefill_delta(q, k, v, g, beta, state: torch.Tensor, fla, scale: float, track: bool):
+    """The whole prefill, every request at once, on ``gdn_delta.delta_rule``: (o, the h rows of the track entries or None)."""
+    legs = None
+    if track:
+        legs = getattr(fla, "_delta_legs_all", None)  # built once per forward, shared by every layer
+        if legs is None:
+            cuts: dict[int, list] = {}
+            for e, (i, c) in enumerate(fla.track_seq_chunk):
+                cuts.setdefault(i, []).append((c, e))
+            legs = fla._delta_legs_all = gdn_delta.legs(fla.seq_bounds, cuts, q.device)
+    o, kept = gdn_delta.delta_rule(q[0], k[0], v[0], g[0], beta[0], state, fla.cache_indices, fla.cu_seqlens, scale, legs)
+    return o, _put_rows(None, kept, fla)
+
+
 def _gdn_prefill_blocked(q, k, v, g, beta, state: torch.Tensor, fla, scale: float, track: bool, block_done=None,
-                         prepared: bool = False):
-    """``gdn_prefill_chunk_fla`` over the whole prefill, a block of one request at a time (the state chained through its
+                         prepared: bool = False, wmma: bool = False):
+    """``gdn_prefill_chunk_fla`` (``wmma``: ``gdn_delta.delta_rule``) over the whole prefill, a block of one request at a time (the state chained through its
     slot); returns (o, the h rows of the track entries or None). ``block_done(start, end, o_block)``: called as each
     block's output is queued (then o is not assembled: None)."""
     blocks = _gdn_blocks(fla, q.device)
@@ -644,10 +672,18 @@ def _gdn_prefill_blocked(q, k, v, g, beta, state: torch.Tensor, fla, scale: floa
                     break
     o = rows = None
     for j, (a, b, i, cu) in enumerate(blocks):
-        res = gdn_prefill_chunk_fla(q[:, a:b], k[:, a:b], v[:, a:b], g[:, a:b], beta[:, a:b], state_source=state,
-                                    indices=fla.cache_indices[i:i + 1], cu_seqlens=cu, scale=scale, return_h=j in want,
-                                    prepared=prepared)
-        if j in want:
+        if wmma:
+            made = fla.__dict__.setdefault("_delta_legs", {})  # one copy a block for every layer
+            if j not in made:
+                made[j] = gdn_delta.legs([(0, b - a)], {0: [(c, e) for e, c in want[j]]} if j in want else {}, q.device)
+            res, kept = gdn_delta.delta_rule(q[0, a:b], k[0, a:b], v[0, a:b], g[0, a:b], beta[0, a:b], state, fla.cache_indices[i:i + 1],
+                                             cu, scale, made[j])
+            rows = _put_rows(rows, kept, fla)
+        else:
+            res = gdn_prefill_chunk_fla(q[:, a:b], k[:, a:b], v[:, a:b], g[:, a:b], beta[:, a:b], state_source=state,
+                                        indices=fla.cache_indices[i:i + 1], cu_seqlens=cu, scale=scale, return_h=j in want,
+                                        prepared=prepared)
+        if j in want and not wmma:
             res, h = res
             if rows is None:
                 rows = h.new_empty((len(fla.track_seq_chunk), *h.shape[2:]))

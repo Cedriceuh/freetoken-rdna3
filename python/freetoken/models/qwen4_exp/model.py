@@ -32,6 +32,8 @@ from .config import PLE_NGRAM_STATE
 from .hc import _HC_INPLACE, GatedResidual
 from .moe import Qwen4ExpMoE
 from .ple import PLELayer
+from .share import RowShare
+from freetoken.moe import prefill_hooks
 from freetoken.models.blocks import embed_input_ids
 from freetoken.models.qwen3_vl.vision import SPLIT, Qwen3VLVisionModel, QwenVLVisionMixin
 
@@ -93,10 +95,15 @@ def _block_then_combine_norm(block, x: torch.Tensor, hidden: torch.Tensor, injec
                "hidden": hidden.shape[1] // hc.hc_count, "next": nxt.chain_operands() if chain else None}
         impl.HC_COMBINE[0] = ctx
     prefill_hooks.LATE_AR[0] = works
+    share = prefill_hooks.SHARE[0]
+    if share is not None:
+        assert works is not None, "FREETOKEN_HC_SHARE needs the closing all-reduces by rows"
+        prefill_hooks.ARRIVING[0] = share.take_arriving()
     try:
         out = block(x)
     finally:
         impl.HC_COMBINE[0] = prefill_hooks.LATE_AR[0] = None
+        prefill_hooks.arrived()
     if ctx is not None and "rn" in ctx:
         assert ctx["x"].data_ptr() == out.data_ptr() and ctx["x"].shape == out.shape, \
             "the combine went to an all-reduce that is not the block's output"
@@ -148,16 +155,19 @@ class Qwen4ExpDecoderLayer(BaseOP):
             block_input, inject = self.mlp_hyper_connection.mix(hidden)
         return self.mlp_hyper_connection.combine(hidden, self.mlp.forward(block_input), inject)
 
-    def forward_hc_fused(self, hidden: torch.Tensor, batch: Batch, carry: list, nxt) -> torch.Tensor:
+    def forward_hc_fused(self, hidden: torch.Tensor, batch: Batch, carry: list, nxt, share=None) -> torch.Tensor:
         """``forward`` with every hc combine fused into the grouped RMSNorm after it (FREETOKEN_FUSED_HC_NORM):
         ``carry`` holds this layer's attention norm of ``hidden`` from the layer before (empty: compute it here); the
         layer takes it out and leaves the normed streams for ``nxt`` (None: plain combine) in it. Normed streams live
         only until read: a 16k-token prefill chunk's are 320 MiB, held through a block they would raise the prefill peak
-        by that much."""
+        by that much. ``share``: the ranks share out the streams' rows from here on (FREETOKEN_HC_SHARE)."""
         normed = carry.pop() if carry else None
         if self.ple is not None:
             assert normed is None, "the PLE adds to the streams after the combine before"
             hidden = _add_ple(hidden, self.ple, batch)
+        if share is not None:
+            assert normed is None, "the streams' rows are shared out before a mix"
+            prefill_hooks.SHARE[0] = share
         if normed is None:
             block_input, inject = self.attn_hyper_connection.mix(hidden)
         else:
@@ -198,6 +208,10 @@ class Qwen4ExpModel(BaseOP):
         self.hyper_connection_mixer = GatedResidual(config, use_combine=False, prefix=f"{prefix}.hyper_connection_mixer")
         # plain tuple (not an OP child), so it never shows up in the state dict
         self._ple = tuple(layer.ple for layer in self.layers.op_list if layer.ple is not None)
+        self._mixes = tuple(hc for layer in self.layers.op_list for hc in (layer.attn_hyper_connection, layer.mlp_hyper_connection))
+        self._mixes += (self.hyper_connection_mixer,)
+        # the layer from which the ranks may share out the streams' rows (share.py): the PLE reads and writes whole ones
+        self._share_from = max((i for i, layer in enumerate(self.layers.op_list) if layer.ple is not None), default=0)
 
     @property
     def ple_layers(self) -> List[PLELayer]:
@@ -220,13 +234,19 @@ class Qwen4ExpModel(BaseOP):
         if self.tap_via_attn_mix:
             assert len(layers) - 1 not in wanted, "the last layer has no next layer to tap"
         carry = []
+        share = None
         if _FUSED_HC_NORM and hidden.is_cuda and not wanted:
-            for i, layer in enumerate(layers):
-                if i + 1 == len(layers):
-                    nxt = self.hyper_connection_mixer
-                else:
-                    nxt = layers[i + 1].attn_hyper_connection if layers[i + 1].ple is None else None
-                hidden = layer.forward_hc_fused(hidden, batch, carry, nxt)
+            if _LATE_AR and _HC_INPLACE and features is None and batch.is_prefill:
+                share = RowShare.of(hidden.shape[0], self._mixes)
+            try:
+                for i, layer in enumerate(layers):
+                    if i + 1 == len(layers):
+                        nxt = self.hyper_connection_mixer
+                    else:
+                        nxt = layers[i + 1].attn_hyper_connection if layers[i + 1].ple is None else None
+                    hidden = layer.forward_hc_fused(hidden, batch, carry, nxt, share if i == self._share_from else None)
+            finally:
+                prefill_hooks.SHARE[0] = None
         else:
             # a draft that reads layer outputs (upstream's DFlash) gets them from the plain per-layer forward
             for i, layer in enumerate(layers):
@@ -243,11 +263,15 @@ class Qwen4ExpModel(BaseOP):
             # single writer: the layers only read the context, so a second PLE layer's
             # prefetch sees the un-rolled window
             commit_ngram_context(meta, getattr(batch, "fla_metadata", None))
+        if share is not None and MTP_ENABLED:
+            share.whole(hidden)
         if MTP_ENABLED:
             self._keep_streams(hidden, batch)
         if features is not None:
             # a draft reads the residual streams before the final mix
             features.final_hidden(hidden)
+        if share is not None:
+            prefill_hooks.settle(share.take_arriving())
         if carry:
             return self.hyper_connection_mixer.mix_normed(carry.pop())[0]
         return self.hyper_connection_mixer.mix(hidden)[0]

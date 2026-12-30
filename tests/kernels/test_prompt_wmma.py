@@ -35,7 +35,7 @@ def _starts(lengths, dtype):
 @pytest.mark.parametrize("lengths", [[1], [37], [64], [150, 64, 1, 300], [128, 65]])
 @pytest.mark.parametrize("hk, hv", [(16, 32), (9, 18)])
 def test_delta_rule(lengths, hk, hv):
-    from freetoken.kernel.gdn_delta import delta_rule
+    from freetoken.kernel.gdn_delta import delta_rule, legs
 
     total, n, d = sum(lengths), len(lengths), 128
     unit = lambda x: (x / x.norm(dim=-1, keepdim=True)).to(BF)  # noqa: E731
@@ -48,7 +48,22 @@ def test_delta_rule(lengths, hk, hv):
     slots = torch.randperm(n + 2)[:n].int().cuda()
     state = _rand(n + 2, hv, d, d, scale=0.02, dtype=torch.float32)
     got_state = state.clone()
-    out = delta_rule(q, k, v, g, beta, got_state, slots, starts, d**-0.5)
+    out, kept = delta_rule(q, k, v, g, beta, got_state, slots, starts, d**-0.5)
+    assert kept == []
+
+    # stopping where a state is asked for changes nothing, and gives the state of the tokens before
+    spans, cuts = list(zip(starts.tolist(), starts.tolist()[1:])), {i: [(m // 64, 2 * i), (m // 128, 2 * i + 1)] for i, m in enumerate(lengths) if i % 2 == 0}
+    again = state.clone()
+    same, kept = delta_rule(q, k, v, g, beta, again, slots, starts, d**-0.5, legs(spans, cuts, q.device))
+    assert torch.equal(same, out) and torch.equal(again, got_state) and sorted(e for e, _ in kept) == sorted(e for c in cuts.values() for _, e in c)
+    for entry, saved in kept:
+        i = entry // 2
+        a, m = spans[i][0], 64 * dict((e, c) for c, e in cuts[i])[entry]
+        part = state.clone()
+        if m:
+            delta_rule(q[a : a + m], k[a : a + m], v[a : a + m], g[a : a + m], beta[a : a + m], part, slots[i : i + 1],
+                       torch.tensor([0, m], device="cuda"), d**-0.5)
+        assert torch.equal(saved, part[slots[i].item()])
 
     q, k, want, want_state = q.double().repeat_interleave(hv // hk, 1), k.double().repeat_interleave(hv // hk, 1), [], state.double()
     for slot, a, m in zip(slots.tolist(), starts.tolist(), lengths):

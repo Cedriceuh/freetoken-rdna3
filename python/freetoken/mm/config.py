@@ -17,6 +17,8 @@ class MultimodalConfig:
     disabled_encoders: frozenset[str] = frozenset()
     # Where encoded items wait between prefill chunks. "cpu": pinned host memory, "cuda": the device.
     embed_cache_device: Literal["cpu", "cuda"] = "cpu"
+    # Embeddings kept there after their last request, for one that brings the same image again; 0 frees them at once.
+    embed_keep_bytes: int = 0
     # Encoder tower block weights. "host": pinned host banks streamed two blocks at a time behind the compute, "gpu": resident.
     encoder_weights: Literal["gpu", "host"] = "host"
     # per-image token budget; the family's MMProcessor converts it to its image processor's own limits, None keeps the checkpoint defaults

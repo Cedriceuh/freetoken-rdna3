@@ -12,7 +12,7 @@ from freetoken.kernel.triton.moe_shared_gate import shared_gate_mul_add, shared_
 from freetoken.layers.quantization.moe.exl3 import TritonExl3MoEKernel
 from freetoken.layers.quantization.moe.nvfp4 import TritonNvfp4MoEKernel
 from freetoken.moe import fused_exl3, fused_nvfp4, prefill_hooks
-from freetoken.models.qwen3_5_moe.moe import Qwen3_5MoE, _SharedExpert
+from freetoken.models.qwen3_5_moe.moe import Qwen3_5MoE, _SharedExpert, silu_and_mul
 
 if TYPE_CHECKING:
     from freetoken.models.config import ModelConfig
@@ -120,6 +120,9 @@ class Qwen4ExpMoE(Qwen3_5MoE):
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         num_tokens, hidden_dim = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_dim)
+        act = None
+        if prefill_hooks.ARRIVING[0]:  # the shared expert first: the router has little to do on the rows that are there
+            act = silu_and_mul(prefill_hooks.read_rows(self.shared_expert.gate_up_proj, hidden_states))
         front = self._front(hidden_states)  # (the shared expert's output, its gate, the routing weights, the expert ids)
         both = self._router_shared(hidden_states) if front is None else None
         router_logits = None if front is not None else self.gate.forward(hidden_states) if both is None else both[0]
@@ -157,6 +160,8 @@ class Qwen4ExpMoE(Qwen3_5MoE):
             shared, topk = topk[0], topk[1:]
         elif both is not None:
             shared = self.shared_expert.down_proj.forward(both[1])
+        elif act is not None:
+            shared = self.shared_expert.down_proj.forward(act)
         else:
             shared = self.shared_expert.forward(hidden_states)
 
@@ -175,7 +180,7 @@ class Qwen4ExpMoE(Qwen3_5MoE):
                     rows = out[start:end]
                     shared_gate_sum_mul_add(routed[start:end].view(end - start, 1, hidden_dim), shared[start:end],
                                             hidden_states[start:end], gate_w, out=rows, warps_tokens=num_tokens)
-                    works.append([start, end, self._comm.all_reduce_async(rows)])
+                    works.extend(prefill_hooks.reduce_rows(self._comm, out, start, end))
 
                 prefill_hooks.BLOCK_DONE[0] = block_done
             fused_nvfp4.PER_EXPERT_OUTPUT[0] = True
@@ -210,7 +215,7 @@ class Qwen4ExpMoE(Qwen3_5MoE):
             out = shared_gate_mul_add(routed, shared, gate)
         if self._comm is not None:
             if prefill_hooks.LATE_AR[0] is not None and out.shape[0] == num_tokens:
-                prefill_hooks.finish([[0, num_tokens, self._comm.all_reduce_async(out)]])
+                prefill_hooks.finish(prefill_hooks.reduce_rows(self._comm, out, 0, num_tokens))
             else:
                 out = self._comm.all_reduce(out)
         return out.view(num_tokens, hidden_dim)

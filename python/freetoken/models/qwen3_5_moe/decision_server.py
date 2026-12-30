@@ -23,11 +23,13 @@ from __future__ import annotations
 
 import argparse
 import base64
+import ctypes
 import json
 import os
 import queue
 import threading
 import time
+import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -45,6 +47,7 @@ LETTERS = "ABCDEFGHIJ"
 MAX_OPTIONS = len(LETTERS)
 MAX_IMAGES = 16
 HEALTH_PATH = "/health"
+FROM_PEER = "X-FreeToken-Peer"  # a request another decision server sent on: answered here, whatever the load
 
 
 def _txt(value: Any) -> str:
@@ -110,6 +113,15 @@ def build_text_ids(tok, state_text: str, rendered: list[dict]) -> tuple[list[int
     return ids, slots
 
 
+def _bound_heap() -> None:
+    """glibc gives threads heaps of their own, up to 8 a CPU thread, and keeps in each what was freed there: with a thread a
+    connection, buffers of every picture's size piled up in 512 of them until the container's limit killed the server."""
+    if "MALLOC_ARENA_MAX" not in os.environ:
+        libc = ctypes.CDLL(None)
+        libc.mallopt(-8, 4)  # M_ARENA_MAX
+        libc.mallopt(-3, 1 << 20)  # M_MMAP_THRESHOLD: a buffer of 1 MiB or more goes back to the system when it is freed
+
+
 def _use_matrix_kernels() -> None:
     """This server only reads prompts: the kernels for whole prompts on gfx11's matrix cores are on unless their variable says 0."""
     from freetoken.kernel import gdn_delta, prompt_attention
@@ -126,9 +138,9 @@ class DecisionEngine:
     def __init__(self, model_path: str, *, device: int | None = None, max_images: int = MAX_IMAGES,
                  max_extend_tokens: int = 16384, kv_tokens: int = 65536, max_batch: int = 8, batch_tokens: int = 8192,
                  vision_group: int = 10240, image_max_tokens: int | None = None,
-                 attention_backend: str | None = None) -> None:
+                 attention_backend: str | None = None, keep_mib: int = 1024) -> None:
         """``max_batch`` requests and ``batch_tokens`` prompt tokens at most are read together (a longer request alone);
-        ``vision_group``: patches a pass of the vision tower."""
+        ``vision_group``: patches a pass of the vision tower; ``keep_mib``: VRAM for the embeddings of the last pictures."""
         if device is not None and "HIP_VISIBLE_DEVICES" not in os.environ:
             os.environ["HIP_VISIBLE_DEVICES"] = str(device)
         self.model_path = model_path
@@ -158,7 +170,7 @@ class DecisionEngine:
         # nothing is decoded: no graphs. The tower's weights and the embeddings stay in VRAM
         llm_kwargs = dict(dtype=torch.bfloat16, max_extend_tokens=max_extend_tokens, num_token_override=kv_tokens,
                           max_running_req=max_batch, cache_type="naive", cuda_graph_max_bs=0,
-                          mm=MultimodalConfig(encoder_weights="gpu", embed_cache_device="cuda",
+                          mm=MultimodalConfig(encoder_weights="gpu", embed_cache_device="cuda", embed_keep_bytes=keep_mib << 20,
                                               image_max_tokens=image_max_tokens))
         if attention_backend and attention_backend != "auto":
             llm_kwargs["attention_backend"] = attention_backend
@@ -183,16 +195,18 @@ class DecisionEngine:
                     owners += [req.uid] * len(mine)
                     offset += hi - lo
                 if rows:
-                    batch.decision_slots = rows
+                    batch.decision_slots, batch.decision_tokens = rows, self._letters
             out = original_forward_batch(batch, args)
             if owners:
-                self._captured.append((owners, batch.decision_logits[:, self._letters].float()))
+                self._captured.append((owners, batch.decision_logits.float()))
             return out
 
         self.engine.forward_batch = forward_batch
         self._letters = torch.tensor(self.letter_ids, device=self.engine.device)
-        self.requests = 0
-        self.batches = 0
+        self._tally = threading.Lock()
+        self.requests = self.batches = self.images = self.failed = self.active = 0
+        self.seconds = 0.0  # from a request's arrival to its answer, all requests added
+        self.peer: Peer | None = None
         self.mm = self.llm._mm_processor
         if self.mm is None:
             raise ValueError("the checkpoint has no multimodal processor")
@@ -364,22 +378,81 @@ class DecisionEngine:
         return {"answers": answers, "usage": {"input_tokens": job["input_tokens"], "output_tokens": 0}}
 
     def run(self, payload: dict) -> dict:
-        job = self._prepare(payload)
-        job["reply"] = queue.SimpleQueue()
-        self._queue.put(job)
-        result = job["reply"].get()
-        self.requests += 1
+        began, job, result = time.monotonic(), None, None
+        torch.set_num_threads(1)  # of this thread: PyTorch would start one a CPU thread under every connection
+        with self._tally:
+            self.active += 1
+        try:
+            job = self._prepare(payload)
+            job["reply"] = queue.SimpleQueue()
+            self._queue.put(job)
+            result = job["reply"].get()
+        finally:
+            with self._tally:
+                self.active -= 1
+                if result is not None:  # a refused request (HTTP 400) is not counted
+                    failed = isinstance(result, Exception)
+                    self.requests += 1
+                    self.failed += failed
+                    self.images += 0 if failed else len(job["image_bytes"])
+                    self.seconds += time.monotonic() - began
         if isinstance(result, Exception):
             raise RuntimeError(f"{type(result).__name__}: {result}") from result
         return result
+
+    def stats(self) -> dict:
+        """Counts since the start: a reader takes the difference between two looks (rdna3/ui.py)."""
+        with self._tally:
+            return {"requests": self.requests, "batches": self.batches, "images": self.images, "failed": self.failed,
+                    "active": self.active, "seconds": round(self.seconds, 3), "reused": self.engine.encoder_cache.reused,
+                    "sent": self.peer.sent if self.peer else 0}
+
+
+class Peer:
+    """The decision server of another card. A client that sends to each server in turn fills the slower one's queue while the faster
+    one waits: a request goes on to the server with the fewest."""
+
+    def __init__(self, url: str) -> None:
+        self.url = url.rstrip("/")
+        self.sent = self._there = 0
+        self._asleep = 0.0  # it did not answer: not asked again before this time
+        self._lock = threading.Lock()
+
+    def answer(self, body: bytes, here: int) -> tuple[int, bytes] | None:
+        """(status, body) from the peer; None when it has ``here`` requests or more, or does not answer: this server takes the request."""
+        with self._lock:
+            if time.monotonic() < self._asleep:
+                return None
+            try:
+                with urllib.request.urlopen(self.url + "/v1/stats", timeout=1) as r:
+                    there = max(json.load(r)["active"], self._there)
+            except (OSError, ValueError, KeyError):
+                self._asleep = time.monotonic() + 10
+                return None
+            if there >= here:
+                return None
+            self._there += 1
+        try:
+            req = urllib.request.Request(self.url + "/v1/systemone", body, {"Content-Type": "application/json", FROM_PEER: "1"})
+            with urllib.request.urlopen(req, timeout=600) as r:
+                reply = r.status, r.read()
+            self.sent += 1
+            return reply
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.read()
+        except OSError:
+            return None
+        finally:
+            with self._lock:
+                self._there -= 1
 
 
 def make_handler(engine: DecisionEngine, served_name: str):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
-        def _send(self, payload: dict, status: int = 200) -> None:
-            body = json.dumps(payload).encode()
+        def _send(self, payload: dict | bytes, status: int = 200) -> None:
+            body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -392,7 +465,7 @@ def make_handler(engine: DecisionEngine, served_name: str):
             elif self.path == "/v1/models":
                 self._send({"object": "list", "data": [{"id": served_name, "object": "model"}]})
             elif self.path == "/v1/stats":
-                self._send({"requests": engine.requests, "batches": engine.batches})
+                self._send(engine.stats())
             else:
                 self._send({"error": "not found"}, 404)
 
@@ -401,9 +474,13 @@ def make_handler(engine: DecisionEngine, served_name: str):
                 self._send({"error": "not found"}, 404)
                 return
             try:
-                length = int(self.headers.get("Content-Length", "0"))
-                payload = json.loads(self.rfile.read(length))
-                result = engine.run(payload)
+                body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                if engine.peer and engine.active > 1 and not self.headers.get(FROM_PEER):
+                    reply = engine.peer.answer(body, engine.active)
+                    if reply is not None:
+                        self._send(reply[1], reply[0])
+                        return
+                result = engine.run(json.loads(body))
                 result["model"] = served_name
                 self._send(result)
             except (ValueError, KeyError) as exc:
@@ -435,13 +512,18 @@ def main(argv=None) -> int:
                     help="shrink larger images to this many tokens (32x32 pixels each); changes the answers about them")
     ap.add_argument("--max-extend-tokens", type=int, default=16384, help="tokens of one forward; a longer prompt takes several")
     ap.add_argument("--kv-tokens", type=int, default=65536, help="K/V room: the longest request, and the most a batch holds")
+    ap.add_argument("--keep-images", type=int, default=1024, metavar="MIB",
+                    help="VRAM for the embeddings of the last pictures: one sent again skips the vision tower (300x300: 0.4 MiB); 0: none kept")
+    ap.add_argument("--peer", default=None, metavar="URL", help="the decision server of another card, which takes requests when it has fewer than this one")
     ap.add_argument("--attention-backend", default=None)
     args = ap.parse_args(argv)
 
+    _bound_heap()
     engine = DecisionEngine(args.model, device=args.device, max_images=args.max_images,
                             max_extend_tokens=args.max_extend_tokens, kv_tokens=args.kv_tokens, max_batch=args.max_batch,
                             batch_tokens=args.batch_tokens, vision_group=args.vision_group,
-                            image_max_tokens=args.image_max_tokens, attention_backend=args.attention_backend)
+                            image_max_tokens=args.image_max_tokens, attention_backend=args.attention_backend, keep_mib=args.keep_images)
+    engine.peer = Peer(args.peer) if args.peer else None
     server = ThreadingHTTPServer((args.host, args.port), make_handler(engine, args.served_name))
     print(f"listening on http://{args.host}:{args.port}", flush=True)
     try:

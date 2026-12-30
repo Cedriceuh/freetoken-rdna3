@@ -38,3 +38,20 @@ def test_blocked_gdn_prefill_matches_one_call():
     assert torch.equal(o1, o2)
     assert torch.equal(s1, s2)
     assert torch.equal(rows1, rows2)
+
+    # FREETOKEN_GDN_WMMA: another kernel, the same blocks and tracked rows
+    from freetoken.kernel import gdn_delta, packed_gemm
+
+    if not packed_gemm.available():
+        return
+    unit = lambda x: (x / x.float().norm(dim=-1, keepdim=True)).to(torch.bfloat16)  # noqa: E731
+    q, k = unit(q), unit(k)
+    g = torch.cat([part.cumsum(1) for a, b in fla.seq_bounds for part in g[:, a:b].split(64, 1)], 1)
+    close = lambda x, y: ((x.float() - y.float()).norm() / y.float().norm()).item() < 1e-2  # noqa: E731
+    s3, s4, s5 = (state0.clone() for _ in range(3))
+    o3, rows3 = G._gdn_prefill_blocked(q, k, v, g, beta, s3, fla, D ** -0.5, True, prepared=True)
+    o4, rows4 = G._gdn_prefill_blocked(q, k, v, g, beta, s4, fla, D ** -0.5, True, prepared=True, wmma=True)
+    fla.cu_seqlens = cu
+    o5, rows5 = G._gdn_prefill_delta(q, k, v, g, beta, s5, fla, D ** -0.5, True)
+    assert close(o4, o3) and close(s4, s3) and close(rows4, rows3)
+    assert torch.equal(o5, o4) and torch.equal(s5, s4) and torch.equal(rows5, rows4)

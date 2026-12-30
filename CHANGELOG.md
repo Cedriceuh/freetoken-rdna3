@@ -35,6 +35,14 @@ What each change measured, and how it was found: [docs/rdna3/journey.md](docs/rd
   `--max-running-req` give way to `--kv-tokens` and `--max-batch`; `--image-max-tokens` shrinks large pictures; a file that is not a
   picture gets HTTP 400
   ([journey.md](docs/rdna3/journey.md#72-decider-4b-images-in-groups-waiting-requests-in-one-prompt-pass-2026-12-29-and-30)).
+- The decision server's RAM no longer grows with the requests until its container's limit stops it. Its `/v1/stats` counts pictures,
+  failures, requests in flight and time, and the Monitor page of `rdna3/ui.py` follows the decision servers of every card.
+- Two decision servers share their requests (`--peer URL`): 145 -> 150 pictures a second for a client that sends to both in turn. The
+  embeddings of the last pictures stay in VRAM (`--keep-images`, 1 GiB): a picture sent again skips the vision tower. The scores are
+  computed in fp32.
+- Qwen4-35B-A3B reads new prompts 8 to 17 % sooner on two cards, 9 to 14 % on one from 4,000 tokens on, with the same VRAM
+  (`FREETOKEN_HC_SHARE`, `FREETOKEN_HC_PROMPT`, `FREETOKEN_GDN_WMMA`)
+  ([journey.md](docs/rdna3/journey.md#74-qwen4-35b-a3bs-prompts-half-the-work-on-each-card-2026-12-30)).
 - When another program takes a card's VRAM, prompts wait up to 60 s for it instead of being refused (`FREETOKEN_PREFILL_VRAM_WAIT_S`).
 - A start no longer takes twice as long on a host short of free memory (`FREETOKEN_MLOCK_EARLY`, on): the expert
   banks and the device-mapped host blocks are locked as they are filled instead of once the model is loaded, so the

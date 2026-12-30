@@ -270,11 +270,11 @@ class ParallelLMHead(VocabParallelEmbedding):
             # decision readout: the caller asked for logits at selected prompt rows (no effect when unset)
             slots = getattr(batch, "decision_slots", None)
             if (kept := getattr(batch, "kept_rows", None)) is not None:  # x: those rows, then each request's last
-                batch.decision_logits = self.logits(x[:kept])
+                batch.decision_logits = self._decision_logits(x[:kept], batch)
                 x = x[kept:]
             elif slots is not None and len(slots):
                 idx = torch.as_tensor(slots, dtype=torch.long, device=x.device)
-                batch.decision_logits = self.logits(x[idx].contiguous())
+                batch.decision_logits = self._decision_logits(x[idx].contiguous(), batch)
         if export_hidden and (features := getattr(batch, "features", None)) is not None:
             features.final_hidden(x)
         if batch.is_prefill and x.shape[0] > bs:  # bs rows: one per request already (the MTP head picks its own)
@@ -286,6 +286,17 @@ class ParallelLMHead(VocabParallelEmbedding):
         # outside the captured graph (the gathered full logits would be a non-contiguous view).
         decode_rows = batch.is_decode or getattr(batch, "phase", None) == "verify"
         return self.logits(x, local=self.decode_local and decode_rows)
+
+    def _decision_logits(self, x: torch.Tensor, batch) -> torch.Tensor:
+        """The logits of ``batch.decision_tokens`` alone, in fp32: bf16 holds a logit of 16 to 32 in steps of 0.125, which a
+        temperature of 0.05 turns into jumps of the answer. Without them, every token's as the head gives them."""
+        tokens = getattr(batch, "decision_tokens", None)
+        weight = getattr(self.tied_embedding if self.tied_embedding is not None else self, "weight", None)
+        if tokens is None or self.tp_size > 1 or weight is None or not weight.is_floating_point():
+            logits = self.logits(x)
+            return logits if tokens is None else logits[:, tokens]
+        out = x.float() @ weight[tokens].float().T
+        return out if self.bias is None else out + self.bias[tokens].float()
 
     def logits(self, x: torch.Tensor, local: bool = False) -> torch.Tensor:
         """``num_embeddings`` logits for each row of ``x`` (``local``: this rank's shard at TP > 1); reads no batch state."""

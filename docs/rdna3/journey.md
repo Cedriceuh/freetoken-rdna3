@@ -4014,6 +4014,21 @@ each. Public photos (Open Images, with human-checked labels), 8 to 16 a request 
   answers of 1,440: 880 before, 871-880 now, 19 answers changed in the first comparison.
 - **Load.** 25,920 pictures in nine minutes, then 20,416 of all sizes in three: no error, 4.8 GiB of RAM a server at most, flat. A picture that
   cannot be read, a 4000x3000 one, 16 of 1500x1500 or 20,000 words among ordinary requests get an answer or a clear refusal.
+- **RAM that grew all the same.** Longer in use, a server reached the 16 GiB of its container and the kernel killed it: 10.5 GiB
+  were in 515 heaps of glibc, which gives threads their own, up to eight a CPU thread, and keeps in each what was freed there. Every
+  connection is a thread, and PyTorch started its team of threads under each. The request side alone, without a card, a connection a
+  request, pictures of all sizes: 1.4 -> 5.4 GiB in four minutes and still climbing; with four heaps at most, buffers of 1 MiB or
+  more given back when freed and one PyTorch thread a connection, 0.9-1.1 GiB, flat over 48,000 pictures, and a request takes 0.32 s
+  instead of 1.33. On the cards, photos of up to 1600x1200 for three and a half minutes: 2.2-2.4 GiB, flat, 881 requests; before,
+  2.6 -> 3.1 GiB in 443 requests.
+- **Two servers, one queue** (`--peer URL`, 2026-12-30): a server hands a request to the other card's when that one has fewer. A client
+  that sends to both in turn: 145 -> 150 pictures/s, since the RX 7900 XTX no longer waits for work; one that keeps four requests on each
+  gains nothing.
+- **Pictures seen before** (`--keep-images MIB`, 1,024 by default): their embeddings stay in VRAM. Half the pictures sent again: 145 -> 178
+  pictures/s.
+- **The scores in fp32.** bf16 holds a score of 16 to 32 in steps of 0.125, which a temperature of 0.05 turns into jumps of the answer
+  (0.50, then 0.78). The letters' scores alone are now computed in fp32: 151 pictures/s against 150. What is left of the noise comes from
+  the other requests of the batch: 7 to 11 answers of 1,152 change from one run to the next, before and after.
 - **Not kept.** The tower's attention in fp16 (no faster); groups of 20,000 patches (15-25 % slower than 5,000-10,000); 4,096 or 16,384 prompt
   tokens a pass instead of 8,192 (the same within 3 %); Strassen's seven products of eight (the same precision, but 10 % slower: twice the
   memory read a product); int8 products (the matrix cores do them at bf16's rate); the text layers' products packed (1-2 %);
@@ -4045,8 +4060,49 @@ each. Public photos (Open Images, with human-checked labels), 8 to 16 a request 
   1.6 GiB more RAM and 0.35 GiB more VRAM on the XT (the second tower).
 - **Not kept.** The tower's weights in VRAM: one small picture 0.105 -> 0.086 s, the rest the same, 0.5 GiB a card.
 
-## 74. Still open
+## 74. Qwen4-35B-A3B's prompts, half the work on each card (2026-12-30)
 
+New texts, two prompts a size, time to the first token (ms); the n-gram table in RAM:
+
+| tokens | two cards, before | now | RX 7900 XTX alone, before | now | RX 7900 XT alone, before | now |
+|---:|---:|---:|---:|---:|---:|---:|
+| 640 | 116 / 115 | 105-109 | | | | |
+| 1,100 | 148 / 150 | 134-137 | | | | |
+| 4,000 | 387 / 454 | 362 / 393 | 608 / 574 | 539 / 512 | 645 / 771 | 587 / 700 |
+| 8,000 | 841 / 723 | 696 / 633 | 1,362 / 1,106 | 1,214 / 976 | 1,556 / 1,261 | 1,423 / 1,140 |
+| 16,000 | 1,349 / 1,347 | 1,201 / 1,190 | 2,557 / 2,364 | 2,251 / 2,071 | 2,507 / 2,492 | 2,270 / 2,269 |
+| 32,000 | 3,009 / 2,778 | 2,699 / 2,446 | 4,487 / 5,017 | 3,923 / 4,402 | 5,552 / 5,110 | 5,079 / 4,635 |
+| 105,000 | 10,054 / 9,553 | 9,008 / 8,539 | 15,088 / 14,938 | 13,278 / 13,117 | | |
+
+- **Where a 16k chunk went.** A census of its kernels on the XTX: 1,463 ms, of which 249 in the two products of the hyper-connections' mix, the
+  same on both cards. Each card now keeps the residual streams of half the rows (`FREETOKEN_HC_SHARE`): a block's sum goes to the card that
+  keeps the row, and the mixed rows cross in the other half's place, as many bytes as before. The second product, its activation and the
+  mix became one launch (`FREETOKEN_HC_PROMPT`): 8,192 gates a row no longer cross VRAM twice.
+- **The delta rule.** Its matrix-core kernel (section 72) never ran here: a long prompt saves a state on the way, and the kernel could only end
+  at the end of a text. It now stops where a state is asked for. One card, every head on it, gains the most.
+- **Short prompts wait for the card, not for the host**, which has launched everything at 72 ms of 152. The experts' kernel takes two blocks of
+  routes a program up to 12,288 routes: 143-146 -> 134-137 ms at 1,100 tokens.
+- **Answers.** 120 facts hidden in 30 prompts of 1,600 to 58,000 tokens: 120 right. Ten conversations of three turns, up to 60,000 tokens, read
+  again from a saved state: 30 right of 30. Twelve minutes of four conversations with pictures, up to 203,000 tokens: 1,479 turns, no error, VRAM
+  flat, as many right answers as the version before (795 of 1,200 on pictures against 740 of 1,133).
+- **More of the experts for the faster card: no.** On prompts both cards compute as long (1,223 ms on the XTX, 1,181 on the XT, for 16k tokens).
+  Writing, with the same kernels and only the experts moved, one request and four: 16/32 on the XTX 249 and 670 tok/s, 18/32 (the profile) 256
+  and 676, 20/32 248 and 664.
+- **Not kept.** Blocks of 128 or 256 routes, other shapes of the experts' waves, half the weight rows a wave (1.5 to 2 times slower),
+  weights asked for a step ahead: decoding the weights takes ~30 % of that kernel, and none of these shortens it. The image tower's MLP by blocks of rows
+  (4 to 7 % slower).
+
+## 75. Still open
+
+- Qwen3.8-Flash-Next EXL3 3.05 bpw, two cards, `--low-ram`: an answer made of `!!!!` alone (2026-12-30), the token a NaN gives. Three runs of
+  the same 16 prompts failed within twenty minutes, all at the last one, 1,723 tokens read right after 58,000; with the release's
+  code and with section 74's. The text's saved start stayed bad: asked again, `!!!!` again. A fourth run answered right, but one
+  of its saved states held NaN from the 20th linear layer on, on both cards. Then nothing: ten more runs of the same prompts, three of them with the
+  expert cache at other sizes, and 132 other prompts. After the clean runs checked, every expert in VRAM had the bytes of its copy in RAM. The cause is not
+  known. Not tried: `FREETOKEN_NO_SPILL=1` (EXL3's middle product keeps registers in scratch memory). Other modes and the 4.05 bpw
+  checkpoint were not run.
+- Section 74's settings on Qwen3.8-Flash-Next, same checkpoint and mode: from 8,000 tokens on, reads 12 to 20 % shorter (16k tokens 4,126 / 3,914 ->
+  3,302 / 3,292 ms), nothing clear below. Not in its profiles until the line above is explained.
 - A server that froze once in the middle of an answer (2026-12-28): Qwen3.8-Flash-Next NVFP4 on the RX 7900 XTX alone, `--no-mtp`,
   at 17k tokens. Its log stops, with no error; at that second the kernel's log has `sq_intr: error` of type 1 with `priv 1`, as for
   the kernels short of registers of section 65. Some kernels of the Qwen profiles spill too, but which one was running was

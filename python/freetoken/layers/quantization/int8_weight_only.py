@@ -83,6 +83,14 @@ class Int8WeightOnlyLinearMethod:
         pass
 
 
+def has_dense_weight(op: Any) -> bool:
+    """Whether ``dense_weight`` gives one."""
+    from freetoken.layers.quantization.linear.unquantized import UnquantizedLinearMethod
+
+    return op.bias is None and (isinstance(op.quant_method, Int8WeightOnlyLinearMethod)
+                                or isinstance(op.quant_method, UnquantizedLinearMethod) and op.weight.dtype is torch.bfloat16)
+
+
 def dense_weight(op: Any) -> torch.Tensor | None:
     """The bf16 weight of a projection without bias, dequantized if it is int8: for a prompt whose products run by blocks
     of rows. None for another scheme."""

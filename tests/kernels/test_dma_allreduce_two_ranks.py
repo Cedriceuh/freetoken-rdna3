@@ -119,6 +119,51 @@ def _run_small(rank, port, results):
     dist.destroy_process_group()
 
 
+def _run_trades(rank, port, results):
+    """``trade_async``: halves summed on the rank that keeps them, then given back; all-reduces in between, on the same slot."""
+    import torch.distributed as dist
+
+    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port), FREETOKEN_DMA_ALLREDUCE="1", FREETOKEN_DMA_ALLREDUCE_SLOT_MB="80",
+                      FREETOKEN_DMA_ALLREDUCE_MIN_KB="8192", FREETOKEN_DMA_ALLREDUCE_SMALL_KB="256")
+    dist.init_process_group("gloo", rank=rank, world_size=2)
+    torch.cuda.set_device(rank)
+    from freetoken.kernel.dma_allreduce import DmaAllReduce
+
+    ar, ok = DmaAllReduce(rank, 2, dist.group.WORLD), True
+    g = torch.Generator().manual_seed(7)
+    for it in range(40):
+        rows, unit = (16384, 5000, 9000, 4100, 12288)[it % 5], 4096
+        pair = [torch.randn((rows, 2048), generator=g).mul(1 + r).to(torch.bfloat16).cuda() for r in range(2)]
+        want = pair[0] + pair[1]
+        x = torch.empty_like(want)
+        x.copy_(pair[rank])  # a launch right before the first message
+        units = []
+        for a in range(0, rows, unit):
+            b = min(a + unit, rows)
+            cut = b if b - a < 8 else a + (b - a) * (5 + it % 3) // 11
+            units.append((slice(a, cut), slice(cut, b))[:: 1 if rank == 0 else -1])
+        sums = [ar.trade_async(x[other], x[mine], True) for mine, other in units]
+        if it % 3 == 0:  # a message of another kind while they are on their way
+            y = pair[rank].clone()
+            ar(y)
+            ok &= torch.equal(y, want)
+        for done in sums:
+            done.wait()
+        for mine, other in units:
+            x[other] = 0  # its bytes have left
+        done = [ar.trade_async(x[mine], x[other], False) for mine, other in units]
+        for d in done:
+            d.wait()
+        ok &= torch.equal(x, want)
+    results[rank] = bool(ok)
+    ar.close()
+    dist.destroy_process_group()
+
+
+def test_trades_two_ranks():
+    _spawn(_run_trades)
+
+
 def test_small_messages_both_ways_at_once():
     _spawn(_run_small)
 

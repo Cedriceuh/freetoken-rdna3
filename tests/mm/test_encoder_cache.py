@@ -44,3 +44,47 @@ def test_release_drops_a_claim_even_before_the_tensor_arrives():
     assert 5 in cache._entries
     cache.release(2, [5])
     assert cache._entries == {} and cache.stats() == (0, 0)
+
+
+def _use(cache: EncoderCache, item_hash: int, uid: int, rows: torch.Tensor) -> bool:
+    """One request with one image; whether the image had to be encoded."""
+    cache.register(item_hash, uid, len(rows))
+    encoded = not cache.has(item_hash)
+    if encoded:
+        cache.put(item_hash, rows)
+    cache.consume(item_hash, uid, len(rows))
+    return encoded
+
+
+def test_the_last_images_are_kept_for_the_next_requests():
+    group = torch.arange(24, dtype=torch.float32).reshape(12, 2)
+    a, b, c = group.split(4)  # 32 bytes each, slices of one tensor as the tower's groups are
+    cache = EncoderCache(storage="cuda", keep_bytes=64)
+    assert _use(cache, 1, 1, a) and _use(cache, 2, 2, b)
+    assert not _use(cache, 1, 3, a) and cache.reused == 1  # now the most recent
+    assert torch.equal(cache.get_slice(1, 0, 4, CPU), a)
+    assert cache._entries[1].tensor.untyped_storage().nbytes() == 32  # not the group's 96
+    assert _use(cache, 3, 4, c)  # no room for three: the oldest, 2, goes
+    assert cache.has(1) and not cache.has(2) and cache.has(3) and cache.stats() == (2, 64)
+
+
+def test_a_kept_image_in_use_is_not_evicted_and_an_aborted_one_goes_back():
+    rows = torch.ones(4, 2)
+    cache = EncoderCache(storage="cuda", keep_bytes=32)
+    assert _use(cache, 1, 1, rows)
+    cache.register(1, 2, 4)
+    assert _use(cache, 2, 3, rows)  # fills the room while request 2 holds image 1
+    assert cache.has(1) and cache.has(2)
+    cache.release(2, [1])
+    assert cache.has(1) and not cache.has(2)
+    cache.release(2, [1])  # again: nothing changes
+    assert cache.stats() == (1, 32) and cache._idle_bytes == 32
+    cache.register(4, 5, 4)
+    cache.release(5, [4])  # never encoded: nothing to keep
+    assert not cache.has(4) and cache._idle_bytes == 32
+
+
+def test_an_image_larger_than_the_room_is_freed():
+    cache = EncoderCache(storage="cuda", keep_bytes=16)
+    assert _use(cache, 1, 1, torch.ones(4, 2))
+    assert cache.stats() == (0, 0)

@@ -47,3 +47,31 @@ def test_decode_logits_stay_local_with_sparse_logits(monkeypatch):
         assert out.shape == ((3, 4) if local else (3, 8)), phase
     assert len(gathered) == 1
     assert head.logits(x).shape == (3, 8) and head.logits(x, local=True).shape == (3, 4)
+
+
+def test_decision_rows_give_the_named_tokens_in_fp32(monkeypatch):
+    """``batch.decision_tokens``: the logits of those tokens alone, without the bf16 rounding of the whole vocabulary's."""
+    from freetoken.distributed import set_tp_info, try_get_tp_info
+    from freetoken.layers import ParallelLMHead, VocabParallelEmbedding
+    from freetoken.layers import embedding as E
+
+    if try_get_tp_info() is None:
+        set_tp_info(rank=0, size=1)
+    tied = VocabParallelEmbedding(1000, 64)
+    tied.weight = torch.randn(1000, 64, generator=torch.Generator().manual_seed(3)).to(torch.bfloat16)
+    head = ParallelLMHead(1000, 64, tie_word_embeddings=True, tied_embedding=tied)
+    x = torch.randn(12, 64, generator=torch.Generator().manual_seed(4)).to(torch.bfloat16)
+    tokens, whole = torch.tensor([7, 3, 999]), x.float() @ tied.weight.float().T
+    for named in (tokens, None):
+        batch = SimpleNamespace(size=2, is_prefill=True, is_decode=False, features=None, decision_slots=[1, 4, 9],
+                                attn_metadata=SimpleNamespace(get_last_indices=lambda bs: torch.tensor([5, 11])))
+        if named is not None:
+            batch.decision_tokens = named
+        monkeypatch.setattr(E, "get_global_ctx", lambda: SimpleNamespace(batch=batch))
+        monkeypatch.setattr(E, "_DUMP_DIR", None)
+        out = head.forward(x)
+        assert torch.equal(out, head.logits(x[[5, 11]]))
+        if named is None:
+            assert torch.equal(batch.decision_logits, head.logits(x[[1, 4, 9]]))
+        else:
+            assert batch.decision_logits.dtype is torch.float32 and torch.allclose(batch.decision_logits, whole[[1, 4, 9]][:, tokens], atol=1e-4)

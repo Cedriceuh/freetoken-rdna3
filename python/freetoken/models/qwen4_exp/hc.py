@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Tuple
 
 import torch
 import torch.nn.functional as F
+from freetoken.kernel import hc_prompt
 from freetoken.kernel.triton.hc import (
     grouped_gemma_rmsnorm,
     hc_combine,
@@ -24,7 +25,7 @@ from freetoken.kernel.triton.hc import (
     hc_silu,
 )
 from freetoken.layers import BaseOP, LinearReplicated
-from freetoken.moe.prefill_hooks import settle
+from freetoken.moe.prefill_hooks import SHARE, settle
 
 if TYPE_CHECKING:
     from freetoken.models.config import ModelConfig
@@ -177,12 +178,24 @@ class GatedResidual(BaseOP):
         if fused is not None:
             return fused
         lora, s = self._down(rn)
+        up = hc_prompt.weight(self.input_mix_weight_up) if hc_prompt.takes(lora, rn, self.hc_count) else None
+        if up is not None:
+            return hc_prompt.mix(lora, up, rn), s
         gate = self.input_mix_weight_up.forward(hc_silu(lora, self.hc_count))
         return hc_gate_mix(rn, gate, self.hc_count), s
 
     def takes_blocks(self, rows: int) -> bool:
         """Whether a prompt of ``rows`` rows goes by blocks (FREETOKEN_HC_BLOCK), from its length alone."""
         return _HC_BLOCK > 0 and (rows + _HC_BLOCK // 2) // _HC_BLOCK >= 2
+
+    def by_blocks(self) -> bool:
+        """Whether ``_mix_blocks`` takes this hyper-connection's weights."""
+        from freetoken.layers.quantization.int8_weight_only import has_dense_weight
+
+        if self.inject_apart:
+            return False
+        down = self.input_mix_weight_down_block_inject if self.use_combine else self.input_mix_weight_down
+        return has_dense_weight(down) and has_dense_weight(self.input_mix_weight_up)
 
     def _mix_blocks(self, R: torch.Tensor, norm) -> Tuple[torch.Tensor, torch.Tensor | None] | None:
         """``mix`` of a prompt's rows by blocks (FREETOKEN_HC_BLOCK), ``norm(a, b)`` giving the normed streams of rows
@@ -192,23 +205,37 @@ class GatedResidual(BaseOP):
             return None
         from freetoken.layers.quantization.int8_weight_only import dense_weight
 
-        weights = [dense_weight(op) for op in (
-            self.input_mix_weight_down_block_inject if self.use_combine else self.input_mix_weight_down,
-            self.input_mix_weight_up)]
-        if any(w is None for w in weights):
+        down = dense_weight(self.input_mix_weight_down_block_inject if self.use_combine else self.input_mix_weight_down)
+        up = packed = hc_prompt.weight(self.input_mix_weight_up) if self.hc_count == hc_prompt.STREAMS else None
+        if packed is None:
+            up = dense_weight(self.input_mix_weight_up)
+        if down is None or up is None:
             return None
         mixed = R.new_empty(rows, self.hidden_size)
         inject = R.new_empty(rows, self.hc_count) if self.use_combine else None
         step = -(-rows // ((rows + _HC_BLOCK // 2) // _HC_BLOCK)) + 15 & ~15
-        for a in range(0, rows, step):
-            b = min(a + step, rows)
+        share = SHARE[0]
+        if share is None:
+            blocks = [(a, min(a + step, rows), None) for a in range(0, rows, step)]
+        else:  # FREETOKEN_HC_SHARE: this rank's rows, each unit's sent to the other rank as soon as they are mixed
+            blocks = [(share.parts(unit)[0].start, share.parts(unit)[0].stop, unit) for unit in share.units]
+        for a, b, unit in blocks:
+            if a == b:
+                share.arriving.append(share.spread(mixed, unit))
+                continue
             rn = norm(a, b)
-            cols = F.linear(rn, weights[0])
-            gate = F.linear(hc_silu(cols[:, : self.lowrank], self.hc_count), weights[1])
-            hc_gate_mix(rn, gate, self.hc_count, out=mixed[a:b])
+            cols = F.linear(rn, down)
+            if packed is not None:
+                hc_prompt.mix(cols[:, : self.lowrank], packed, rn, out=mixed[a:b])
+            else:
+                gate = F.linear(hc_silu(cols[:, : self.lowrank], self.hc_count), up)
+                hc_gate_mix(rn, gate, self.hc_count, out=mixed[a:b])
+                del gate
             if inject is not None:
                 inject[a:b] = cols[:, self.lowrank : self.lowrank + self.hc_count]
-            del rn, cols, gate  # the next block takes the same memory: it is in the cache
+            del rn, cols  # the next block takes the same memory: it is in the cache
+            if unit is not None:
+                share.arriving.append(share.spread(mixed, unit))
         return mixed, inject
 
     def _mix_int8(self, rn: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor | None] | None:
@@ -316,7 +343,9 @@ class GatedResidual(BaseOP):
 
             by_blocks = nxt._mix_blocks(R, norm)
             if by_blocks is not None:
+                settle(works)  # under FREETOKEN_HC_SHARE the rows sent have to have left
                 return R, by_blocks
+        assert SHARE[0] is None, "the rows of the streams are shared out, a whole combine has only its own"
         settle(works)
         if mix and _HC_CHAIN:
             chained = self._chain_alone(R, y, s, nxt)

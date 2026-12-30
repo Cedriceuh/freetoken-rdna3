@@ -369,21 +369,27 @@ th:first-child,td:first-child{text-align:left;padding-left:0} th:last-child,td:l
   <div id="v-on" hidden>
     <div class="panel"><h1 class="served" id="v-model"></h1><p class="hint" id="v-what"></p>
     <div class="live num">
-      <div class="big"><b id="v-total">0</b><small>tok/s</small><span id="v-total-sub"></span></div>
-      <div class="fig"><b id="v-each"></b><span>per request</span></div>
-      <div class="fig"><b id="v-ttft"></b><span>time to first token, median</span></div>
+      <div class="big"><b id="v-total">0</b><small id="v-unit">tok/s</small><span id="v-total-sub"></span></div>
+      <div class="fig gen"><b id="v-each"></b><span>per request</span></div>
+      <div class="fig gen"><b id="v-ttft"></b><span>time to first token, median</span></div>
+      <div class="fig dec"><b id="d-rate"></b><span>requests a second</span></div>
+      <div class="fig dec"><b id="d-time"></b><span>per request, on average</span></div>
       <div class="fig"><b id="v-done"></b><span>requests completed</span></div>
       <div class="end"><button class="ghost" id="v-measure" type="button">Measure</button> <button class="ghost" id="v-stop" type="button">Stop server</button></div>
     </div><p class="hint" id="v-note" role="status"></p></div>
     <div class="panel gap">
       <h2>Speed, last 5 minutes</h2>
-      <div class="curves" id="v-curves">
+      <div class="curves dec" id="d-curves"></div>
+      <div class="curves gen" id="v-curves">
         <div><p class="curve-head"><b>Decode</b><span>generating the answers, all requests together, in tokens a second</span></p><div class="curve" id="v-write" role="img"></div></div>
         <div><p class="curve-head"><b>Prefill</b><span id="v-read-hint">processing the prompts, cached part left out, in tokens a second</span></p><div class="curve" id="v-read" role="img"></div></div>
       </div>
     </div>
     <div class="grid lower">
-      <div class="panel"><h2>Requests</h2><div class="scroll"><table>
+      <div class="panel dec"><h2>Servers</h2><div class="scroll"><table>
+        <thead><tr id="d-head"></tr></thead><tbody id="d-rows"></tbody></table></div>
+        <p class="hint" id="d-hint"></p></div>
+      <div class="panel gen"><h2>Requests</h2><div class="scroll"><table>
         <thead><tr><th>Started<th>Prompt<th>Processed<th>First token<th>Generated<th>Decode<th>At once</tr></thead><tbody id="v-rows"></tbody></table></div>
         <p class="hint" id="v-rows-hint"></p></div>
       <div class="panel"><h2>Memory and cards</h2><div id="v-meters"></div>
@@ -684,11 +690,13 @@ function served() {
   return [size && (several > 1 ? several + ' concurrent requests of ' + size + ' tokens' : size + ' tokens' + (m.running > 1 ? ', shared by up to ' + m.running + ' requests' : ', one request at a time')),
     m.gpus > 1 ? m.gpus + ' cards' : 'one card', m.images ? 'vision' : 'text only', m.mtp && 'MTP', m.cpu && 'CPU hybrid', m.show].filter(Boolean).join('  ·  ');
 }
+// n counted from a to z, spread over the seconds of b it covers: [count, time covered] each
+const bins = () => Array.from({length: SPAN + 1}, () => [0, 0]);
+const spread = (from, b, a, z, n) => { for (let i = Math.max(0, Math.floor(a - from)); i <= Math.min(SPAN, Math.floor(z - from)); i++) { const s = Math.min(z, from + i + 1) - Math.max(a, from + i); if (s > 0) { b[i][0] += n * s / (z - a); b[i][1] += s; } } };
 // one value a second over SPAN, oldest first. Writing: the tokens counted between two looks (null: nobody was looking).
 // Reading: each chunk's tokens over the time it took, 0 between two reads
 function speeds(q) {
-  const from = Math.floor(L.now) - SPAN, bins = () => Array.from({length: SPAN + 1}, () => [0, 0]);
-  const add = (b, a, z, n) => { for (let i = Math.max(0, Math.floor(a - from)); i <= Math.min(SPAN, Math.floor(z - from)); i++) { const s = Math.min(z, from + i + 1) - Math.max(a, from + i); if (s > 0) { b[i][0] += n * s / (z - a); b[i][1] += s; } } };
+  const from = Math.floor(L.now) - SPAN, add = (...x) => spread(from, ...x);
   const w = bins(), r = bins(), c = L.wrote || [], reads = L.reads && [];
   for (const [t, n] of L.reads || []) if (reads.length && t - reads.at(-1)[0] < .05) reads.push([t, n + reads.pop()[1]]); else reads.push([t, n]); // logged together, read together
   for (let i = 1; i < c.length; i++) add(w, c[i - 1][0], c[i][0], c[i][1] - c[i - 1][1]);
@@ -705,10 +713,24 @@ function speeds(q) {
   const born = SPAN - (L.stats.uptime_s ?? SPAN); // before the server was ready there is nothing to draw
   return {from, write: w.map(([n, s]) => s ? n / s : null), read: reads ? r.map(([n, s], i) => i < born ? null : s ? n / s : 0) : null};
 }
+// decision servers: images (or requests, where the server does not count its images) a second, one curve a server. Answers
+// come by batches: a second's value is the average of the five before it
+const RECENT = 15;
+function decided() {
+  const from = Math.floor(L.now) - SPAN, images = L.decisions.some(d => d.stats.images), k = images ? 3 : 1;
+  const servers = L.decisions.map(d => {
+    const b = bins(), c = d.seen, z = c.at(-1), a = c.find(r => r[0] >= z[0] - RECENT), over = (i, j) => a === z || z[i] == null || a[i] == null ? null : (z[i] - a[i]) / (j == null ? z[0] - a[0] : z[j] - a[j]);
+    for (let i = 1; i < c.length; i++) if (c[i][k] != null) spread(from, b, c[i - 1][0], c[i][0], c[i][k] - c[i - 1][k]);
+    const data = b.map(([, s], i) => { if (!s) return null; const near = b.slice(Math.max(0, i - 4), i + 1); return near.reduce((x, y) => x + y[0], 0) / near.reduce((x, y) => x + y[1], 0); });
+    const card = d.cards.map(x => (L.cards.find(q => q.hip === x) || {}).name).filter(Boolean).join(' + ');
+    return {port: d.port, card, data, rate: over(k), asked: over(1), batch: over(1, 2), time: over(4, 1), stats: d.stats, name: (card ? card + ', ' : '') + 'port ' + d.port};
+  });
+  return {from, servers, images, unit: images ? 'images/s' : 'requests/s'};
+}
 const svg = (tag, at, ...kids) => { const e = document.createElementNS('http://www.w3.org/2000/svg', tag); for (const k in at) e.setAttribute(k, at[k]); e.append(...kids); return e; };
-function curve(box, data, name) {
+function curve(box, data, name, unit = 'tokens a second', most = 10) {
   const W = box.clientWidth, H = 156, left = 46, bottom = 22, top = 8; if (!W) return;
-  const max = Math.max(10, ...data.filter(v => v != null)), raw = max / 3, ten = 10 ** Math.floor(Math.log10(raw)), step = [1, 2, 5, 10].map(k => k * ten).find(s => s >= raw), high = Math.ceil(max / step) * step;
+  const max = Math.max(most, ...data.filter(v => v != null)), raw = max / 3, ten = 10 ** Math.floor(Math.log10(raw)), step = [1, 2, 5, 10].map(k => k * ten).find(s => s >= raw), high = Math.ceil(max / step) * step;
   const x = i => left + (W - left - 6) * i / SPAN, y = v => H - bottom - (H - bottom - top) * v / high, parts = [];
   data.forEach((v, i) => { if (v == null) return; if (i && data[i - 1] != null) parts.at(-1).push(i); else parts.push([i]); });
   const line = p => p.map((i, k) => (k ? 'L' : 'M') + x(i).toFixed(1) + ' ' + y(data[i]).toFixed(1)).join(''), kids = [];
@@ -716,19 +738,23 @@ function curve(box, data, name) {
   for (let m = SPAN / 60; m >= 0; m--) if (W > 520 || m % 2 || !m) kids.push(svg('text', {x: x(SPAN - 60 * m), y: H - 4, 'text-anchor': m === SPAN / 60 ? 'start' : m ? 'middle' : 'end'}, m ? m + ' min' + (m === SPAN / 60 ? ' ago' : '') : 'now'));
   for (const p of parts) kids.push(svg('path', {class: 'a', d: line(p) + 'L' + x(p.at(-1)).toFixed(1) + ' ' + y(0) + 'L' + x(p[0]).toFixed(1) + ' ' + y(0) + 'Z'}), svg('path', {class: 'l', d: line(p)}));
   if (V.at != null) { kids.push(svg('line', {class: 'x', x1: x(V.at), x2: x(V.at), y1: top, y2: H - bottom})); if (data[V.at] != null) kids.push(svg('circle', {cx: x(V.at), cy: y(data[V.at]), r: 4.5})); }
-  box.replaceChildren(svg('svg', {}, ...kids)); box.setAttribute('aria-label', name + ': ' + n0(data.findLast(v => v != null) || 0) + ' tokens a second now, ' + n0(max) + ' at most in the last 5 minutes');
+  box.replaceChildren(svg('svg', {}, ...kids)); box.setAttribute('aria-label', name + ': ' + n0(data.findLast(v => v != null) || 0) + ' ' + unit + ' now, ' + n0(max) + ' at most in the last 5 minutes');
 }
 function curves() {
   const s = V.speeds; if (!s) return;
+  if (s.servers) { // the same scale for every card
+    const most = Math.max(3, ...s.servers.flatMap(d => d.data.filter(v => v != null)));
+    return s.servers.forEach((d, i) => curve($('d-curves').children[i].lastChild, d.data, d.name, s.unit, most));
+  }
   curve($('v-write'), s.write, 'Decode'); if (s.read) curve($('v-read'), s.read, 'Prefill'); else $('v-read').replaceChildren();
   $('v-read').hidden = !s.read; put('v-read-hint', s.read ? 'processing the prompts, cached part left out, in tokens a second' : 'this server does not report it');
 }
 const PHASE = {starting: 'Starting the container'};
 function draw() {
   if (!L) return;
-  const on = L.status === 'ok' && L.stats, loading = ['starting', 'loading'].includes(L.status), st = $('state');
+  const on = L.status === 'ok' && (L.stats || L.decisions), loading = ['starting', 'loading'].includes(L.status), st = $('state');
   st.className = 'state ' + (V.lost ? '' : loading ? 'loading' : on ? 'ready' : '');
-  const label = V.lost ? 'Page disconnected' : loading ? 'Loading' : on ? 'Ready on port ' + L.port : L.status === 'failed' ? 'Did not start' : L.status === 'error' ? 'Server error' : 'No server running';
+  const label = V.lost ? 'Page disconnected' : loading ? 'Loading' : on ? (L.decisions && L.decisions.length > 1 ? 'Ready on ports ' + L.decisions.map(d => d.port).join(', ') : 'Ready on port ' + L.port) : L.status === 'failed' ? 'Did not start' : L.status === 'error' ? 'Server error' : 'No server running';
   if (st.lastChild.textContent !== label) st.lastChild.textContent = label;
   $('v-off').hidden = on || loading; $('v-load').hidden = !loading; $('v-on').hidden = !on;
   if (!on && !loading) {
@@ -745,13 +771,41 @@ function draw() {
   }
   if (!on) return;
   put('v-model', L.loaded ? L.loaded.title : L.model || 'Unknown model'); put('v-what', served());
+  for (const e of document.querySelectorAll('.gen')) e.hidden = !!L.decisions;
+  for (const e of document.querySelectorAll('.dec')) e.hidden = !L.decisions;
+  $('v-stop').hidden = $('v-measure').hidden = !L.ours;
+  if (L.decisions) answering(); else generating();
+  const meter = (a, b, f) => h('div', {className: 'meter'}, h('div', {className: 'row'}, h('b', {}, a), h('span', {}, b)), h('div', {className: 't'}, h('i', {style: 'width:' + Math.min(100, 100 * f) + '%'})));
+  $('v-meters').replaceChildren(...L.cards.map(c => meter(c.name, [c.used.toFixed(1) + ' of ' + g0(c.total) + ' GiB', c.busy != null && c.busy + ' % busy', c.memory && 'memory ' + g0(c.memory) + ' °C', c.watts && g0(c.watts) + ' W'].filter(Boolean).join(', '), c.used / c.total)),
+    ...(L.locked != null && SET ? [meter('RAM locked', g0(L.locked) + ' of ' + g0(SET.limits.total) + ' GiB', L.locked / SET.limits.total)] : []));
+  put('v-url', 'http://127.0.0.1:' + L.port + '/v1'); put('v-id', L.model || '');
+  const net = L.loaded && (L.loaded.host === '0.0.0.0' ? L.lan : L.loaded.host !== '127.0.0.1' && L.loaded.host); $('v-net').hidden = !net; put('v-lan', net ? 'http://' + net + ':' + L.port + '/v1' : '');
+}
+function answering() {
+  const q = V.speeds = decided(), sum = f => q.servers.some(d => d[f] != null) ? q.servers.reduce((n, d) => n + (d[f] || 0), 0) : null, n1 = x => x == null || !isFinite(x) ? '–' : x < 100 ? x.toFixed(1) : n0(x);
+  const secs = x => x == null || !isFinite(x) ? '–' : x.toFixed(2) + ' s', asked = sum('asked'), fails = q.servers.reduce((n, d) => n + (d.stats.failed || 0), 0), several = q.servers.length > 1, busy = q.servers.filter(d => d.asked && d.time != null);
+  if (several && L.loaded) put('v-what', [q.servers.length + ' servers, one card each', L.loaded.images ? 'vision' : 'text only', L.loaded.show].join('  ·  '));
+  put('v-total', n1(sum('rate'))); put('v-unit', q.unit); put('v-total-sub', asked == null ? 'counting' : asked ? (several ? q.servers.length + ' servers together' : 'one server') + ', last ' + RECENT + ' seconds' : 'idle');
+  put('d-rate', n1(asked)); $('d-rate').parentNode.hidden = !q.images; $('d-time').parentNode.hidden = !busy.length; put('d-time', secs(busy.length ? busy.reduce((n, d) => n + d.asked * d.time, 0) / busy.reduce((n, d) => n + d.asked, 0) : null)); put('v-done', n0(q.servers.reduce((n, d) => n + d.stats.requests, 0)));
+  put('v-note', L.ours ? '' : 'Started outside this page' + (L.container ? ', ' + (several ? 'containers ' : 'container ') + L.decisions.map(d => d.container).filter(Boolean).join(', ') : '') + ': stop it where it was started.');
+  if ($('d-curves').children.length !== q.servers.length) $('d-curves').replaceChildren(...q.servers.map(() => h('div', {}, h('p', {className: 'curve-head'}, h('b'), h('span')), h('div', {className: 'curve', role: 'img'}))));
+  q.servers.forEach((d, i) => { const [b, s] = $('d-curves').children[i].firstChild.children; b.textContent = d.card || 'Port ' + d.port; s.textContent = (d.card ? 'port ' + d.port + ', ' : '') + (q.images ? 'images' : 'requests') + ' a second'; });
+  const counts = q.servers.some(d => 'active' in d.stats); // an earlier server only counts requests and batches
+  const columns = [['Port', d => d.port], ['Card', d => d.card || '–'], q.images && ['Images/s', d => n1(d.rate)], ['Requests/s', d => n1(d.asked)], ['Per batch', d => n1(d.batch)],
+    counts && ['In flight', d => d.stats.active ?? '–'], counts && ['Time', d => secs(d.time)], ['Completed', d => n0(d.stats.requests)]].filter(Boolean);
+  $('d-head').replaceChildren(...columns.map(([name]) => h('th', {}, name)));
+  $('d-rows').replaceChildren(...q.servers.map(d => h('tr', {}, columns.map(([, of]) => h('td', {}, String(of(d)))))));
+  put('d-hint', 'Per batch: requests read together.' + (counts ? ' In flight: sent and not answered yet. Time: from a request to its answer.' : '') + (fails ? ' ' + n0(fails) + (fails > 1 ? ' requests' : ' request') + ' failed.' : '') + (q.images || q.servers.every(d => 'images' in d.stats) ? '' : ' This server does not count its images: start it again with the current version to see them.'));
+  curves();
+}
+function generating() {
   const s = L.stats, q = shape(), known = !!s.requests.running, writing = known ? q.live.filter(r => r.first != null).length : s.requests.active, tps = s.throughput.decode_tps;
-  put('v-total', n0(tps));
+  put('v-total', n0(tps)); put('v-unit', 'tok/s');
   put('v-total-sub', writing ? writing + (writing > 1 ? ' requests ' : ' request ') + (known ? 'generating' : 'running') : s.requests.active ? 'processing a prompt' : 'idle');
   put('v-each', writing && tps ? n0(tps / writing) + ' tok/s' : '–');
   const tt = q.done.slice(0, 50).filter(r => r.first != null).map(r => r.first - r.start).sort((a, b) => a - b);
   put('v-ttft', tt.length ? tt[tt.length >> 1].toFixed(2) + ' s' : '–'); put('v-done', n0(s.requests.completed));
-  $('v-stop').hidden = $('v-measure').hidden = !L.ours; $('v-stop').disabled = L.stopping; $('v-stop').textContent = L.stopping ? 'Stopping' : 'Stop server';
+  $('v-stop').disabled = L.stopping; $('v-stop').textContent = L.stopping ? 'Stopping' : 'Stop server';
   const me = L.measuring; $('v-measure').disabled = !!(me && me.step) || L.stopping;
   if (!V.said) { $('v-note').className = 'hint' + (me && me.error ? ' err' : ''); put('v-note', me ? (me.step ? 'Measuring: ' + me.step.toLowerCase() + '. Send nothing to the server meanwhile.' : me.error) : L.ours ? '' : 'Started outside this page' + (L.container ? ', container ' + L.container : '') + ': stop it where it was started.'); }
 
@@ -759,21 +813,17 @@ function draw() {
   $('v-rows').replaceChildren(...q.done.slice(0, 10).map(r => h('tr', {title: r.error || ''}, [new Date(r.start * 1000).toLocaleTimeString('en-GB'), r.prompt == null ? '–' : n0(r.prompt), r.cached == null ? '–' : n0(r.prompt - r.cached),
     r.first == null ? '–' : (r.first - r.start).toFixed(2) + ' s', r.error ? 'error' : r.wrote == null ? '–' : n0(r.wrote), r.first == null || !r.wrote || r.end - r.first < .05 ? '–' : n0(r.wrote / (r.end - r.first)) + ' tok/s', r.once].map(c => h('td', {}, String(c))))));
   put('v-rows-hint', !q.done.length ? 'No request yet.' : 'Prompt, Processed and Generated are in tokens. Processed leaves out what was already cached' + (q.done.some(r => r.cached != null) ? '.' : '; this server\'s image is too old to say it.'));
-  const meter = (a, b, f) => h('div', {className: 'meter'}, h('div', {className: 'row'}, h('b', {}, a), h('span', {}, b)), h('div', {className: 't'}, h('i', {style: 'width:' + Math.min(100, 100 * f) + '%'})));
-  $('v-meters').replaceChildren(...L.cards.map(c => meter(c.name, [c.used.toFixed(1) + ' of ' + g0(c.total) + ' GiB', c.busy != null && c.busy + ' % busy', c.memory && 'memory ' + g0(c.memory) + ' °C', c.watts && g0(c.watts) + ' W'].filter(Boolean).join(', '), c.used / c.total)),
-    ...(L.locked != null && SET ? [meter('RAM locked', g0(L.locked) + ' of ' + g0(SET.limits.total) + ' GiB', L.locked / SET.limits.total)] : []));
-  put('v-url', 'http://127.0.0.1:' + L.port + '/v1'); put('v-id', L.model || '');
-  const net = L.loaded && (L.loaded.host === '0.0.0.0' ? L.lan : L.loaded.host !== '127.0.0.1' && L.loaded.host); $('v-net').hidden = !net; put('v-lan', net ? 'http://' + net + ':' + L.port + '/v1' : '');
 }
 // the time under the pointer, on both curves
-$('v-curves').onmousemove = e => {
-  const b = $('v-write').getBoundingClientRect(), s = V.speeds, t = $('tip'); if (!s) return;
+const over = e => {
+  const s = V.speeds, t = $('tip'); if (!s) return;
+  const b = (s.servers ? $('d-curves').children[0].lastChild : $('v-write')).getBoundingClientRect();
   V.at = Math.max(0, Math.min(SPAN, Math.round((e.clientX - b.left - 46) / (b.width - 52) * SPAN))); curves();
-  const v = a => a == null || a[V.at] == null ? '–' : n0(a[V.at]) + ' tok/s'; t.hidden = false;
-  t.textContent = new Date((s.from + V.at) * 1000).toLocaleTimeString('en-GB') + '\nDecode   ' + v(s.write) + '\nPrefill  ' + v(s.read);
+  const v = a => a == null || a[V.at] == null ? '–' : s.servers ? a[V.at].toFixed(1) + ' ' + s.unit : n0(a[V.at]) + ' tok/s'; t.hidden = false;
+  t.textContent = [new Date((s.from + V.at) * 1000).toLocaleTimeString('en-GB'), ...(s.servers ? s.servers.map(d => d.port + '  ' + v(d.data)) : ['Decode   ' + v(s.write), 'Prefill  ' + v(s.read)])].join('\n');
   t.style.left = Math.min(e.clientX + 14, innerWidth - t.offsetWidth - 10) + 'px'; t.style.top = Math.max(4, e.clientY - t.offsetHeight - 12) + 'px';
 };
-$('v-curves').onmouseleave = () => { V.at = null; $('tip').hidden = true; curves(); };
+for (const id of ['v-curves', 'd-curves']) { $(id).onmousemove = over; $(id).onmouseleave = () => { V.at = null; $('tip').hidden = true; curves(); }; }
 addEventListener('resize', curves);
 async function note(fn) { // Stop and Measure: the answer under the figures for a while
   try { await fn(); } catch (e) { V.said = true; $('v-note').className = 'hint err'; put('v-note', e.message); setTimeout(() => { V.said = false; }, 6000); }

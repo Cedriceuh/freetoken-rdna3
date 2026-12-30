@@ -13,9 +13,11 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -29,15 +31,16 @@ import json, os, signal, socket, sys, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 state, a = os.environ["FAKE_DOCKER"] + "/server.json", sys.argv[1:]
 now = json.load(open(state)) if os.path.exists(state) else None
+every = now if isinstance(now, list) else [now] if now else []  # a list: the test's own containers
 if a[0] == "info":
     print('["name=seccomp,profile=builtin"]' if "Security" in " ".join(a) else "")
 elif a[0] == "image":
     print("sha256:0123456789abcdef")
 elif a[0] == "ps":
-    if now and "ancestor" not in " ".join(a): print(now["Id"])
+    if "ancestor" not in " ".join(a): print("\n".join(c["Id"] for c in every))
 elif a[0] == "inspect":
     if "--format" in a: print("/" + now["Name"] + " /dev/kfd " if now else "")
-    else: print(json.dumps([now] if now else []))
+    else: print(json.dumps(every))
 elif a[0] == "logs":
     path = os.environ["FAKE_DOCKER"] + "/engine.log"
     with open(path) as f:
@@ -225,6 +228,50 @@ def test_monitor_says_what_is_loaded_and_how_fast(tmp_path):
         assert p.get("live")["reads"] == live["reads"]
     finally:
         p.close()
+
+
+def test_monitor_follows_decision_servers_together(tmp_path):
+    """One a card, started elsewhere: they only count (models/qwen3_5_moe/decision_server.py), and have no /v1/requests."""
+    counts = [{"requests": 10, "batches": 5, "images": 100, "failed": 0, "active": 2, "seconds": 4.0}, {"requests": 7, "batches": 7}]
+
+    def server(doc):
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+
+            def do_GET(self):
+                known = {"/health": {"status": "ok", "model": "decider-4b"}, "/v1/stats": doc}.get(self.path)
+                body = json.dumps(known or {"error": "not found"}).encode()
+                self.send_response(200 if known else 404)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+        s = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+        return s
+
+    servers = [server(c) for c in counts]
+    ports = [s.server_address[1] for s in servers]
+    p = Page(tmp_path / "m")
+    try:
+        (p.tmp / "server.json").write_text(json.dumps([
+            {"Id": "dec%d" % i, "Name": "/decider-%d" % i, "Args": ["--model", "/models/decider", "--port", str(port)], "State": {"Pid": os.getpid()},
+             "Config": {"Env": ["HIP_VISIBLE_DEVICES=%d" % (1 - i)]}, "HostConfig": {"Devices": [{"PathOnHost": "/dev/kfd"}]}} for i, port in enumerate(ports)]))
+        live = p.until(lambda: (d := p.get("live?port=%d" % ports[0])).get("decisions") and len(d["decisions"]) == 2 and d)
+        assert live["status"] == "ok" and "stats" not in live
+        both = {d["port"]: d for d in live["decisions"]}
+        assert [both[port]["cards"] for port in ports] == [[1], [0]] and [both[port]["container"] for port in ports] == ["decider-0", "decider-1"]
+        assert both[ports[0]]["seen"][-1][1:] == [10, 5, 100, 4.0]
+        assert both[ports[1]]["seen"][-1][1:] == [7, 7, None, None]  # an earlier server: requests and batches alone
+        counts[0].update(requests=14, images=148)
+        seen = p.until(lambda: (r := next(d for d in p.get("live?port=%d" % ports[0])["decisions"] if d["port"] == ports[0])["seen"])[-1][1] == 14 and r)
+        assert seen[0][1] == 10 and seen[-1][3] == 148
+        counts[0].update(requests=1, images=8)  # started again: its counts begin again
+        assert p.until(lambda: (r := next(d for d in p.get("live?port=%d" % ports[0])["decisions"] if d["port"] == ports[0])["seen"])[-1][1] == 1 and r)[0][1] == 1
+    finally:
+        (p.tmp / "server.json").unlink(missing_ok=True)
+        p.close()
+        for s in servers:
+            s.shutdown()
 
 
 @pytest.fixture

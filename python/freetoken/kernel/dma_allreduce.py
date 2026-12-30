@@ -175,6 +175,9 @@ class DmaAllReduce:
             self._small_slot = [int(dev.value) + _HDR + r * self.slot_bytes for r in range(2)]  # the copy engines' addresses
             self._stage = torch.empty(self.min_bytes, dtype=torch.uint8, device=device)
         self._pieces = 0  # pieces each rank has sent so far: the same count on both ranks
+        # trade_async: its pieces' size, the count after the last trade, the count after the last message of another kind
+        self.trade_piece = int(os.environ.get("FREETOKEN_DMA_TRADE_KB", "2048")) << 10
+        self._traded = self._plain = 0
         dist.barrier(group=cpu_group)
 
     def close(self) -> None:
@@ -190,6 +193,47 @@ class DmaAllReduce:
         _hip().hipHostUnregister(ctypes.c_void_p(self._host))
         self._map.close()
         self._map = None
+
+    def supports_trade(self) -> bool:
+        return not self._shader_in and not torch.cuda.is_current_stream_capturing()
+
+    def trade_async(self, send: torch.Tensor, recv: torch.Tensor, add: bool) -> _Done:
+        """Queue each rank's ``send`` into the other's ``recv``, over it or added to it (``add``); the two directions may
+        differ in size. Neither may be touched until ``wait()``. Several trades are on their way at once: their pieces take
+        turns in the slot, and each waits only for the reader of the piece it writes over."""
+        hip = _hip()
+        start = torch.cuda.current_stream().record_event()
+        self._out.wait_event(start)
+        self._in.wait_event(start)
+        so, si = ctypes.c_void_p(self._out.cuda_stream), ctypes.c_void_p(self._in.cuda_stream)
+        el, piece = recv.element_size(), self.trade_piece
+        out, into = send.numel() * send.element_size(), recv.numel() * el
+        mine, theirs, src, flat = self._slot[self.rank], self._slot[self.peer], send.data_ptr(), recv.view(-1)
+        ring, turns, held = self._ring.view(recv.dtype), self._ring.numel() // piece, self.slot_bytes // piece
+        base = self._pieces
+        if base != self._traded:  # the other messages start at the slot's first byte: their readers have to be done
+            self._plain = base
+        for i, off in enumerate(range(0, max(out, into), piece)):
+            g, at = base + i + 1, (base + i) % held * piece
+            if off < out:
+                _check(hip.hipStreamWaitValue64(so, self._read[self.peer], max(g - held, self._plain), _GTE, _ALL), "hipStreamWaitValue64")
+                _check(hip.hipMemcpyAsync(ctypes.c_void_p(mine + at), ctypes.c_void_p(src + off), min(piece, out - off), _D2H, so), "D2H")
+            _check(hip.hipStreamWriteValue64(so, self._ready[self.rank], g, 0), "hipStreamWriteValue64")
+            if off < into:
+                ln, k = min(piece, into - off), (base + i) % turns * piece
+                _check(hip.hipStreamWaitValue64(si, self._ready[self.peer], g, _GTE, _ALL), "hipStreamWaitValue64")
+                to = self._ring.data_ptr() + k if add else recv.data_ptr() + off
+                _check(hip.hipMemcpyAsync(ctypes.c_void_p(to), ctypes.c_void_p(theirs + at), ln, _H2D, si), "H2D")
+                _check(hip.hipStreamWriteValue64(si, self._read[self.rank], g, 0), "hipStreamWriteValue64")
+                if add:
+                    with torch.cuda.stream(self._in):
+                        flat[off // el:(off + ln) // el].add_(ring[k // el:(k + ln) // el])
+            else:
+                _check(hip.hipStreamWriteValue64(si, self._read[self.rank], g, 0), "hipStreamWriteValue64")
+        self._pieces = self._traded = base + (max(out, into) + piece - 1) // piece
+        # both ways: ``send`` may be freed or written once its bytes have left
+        self._in.wait_event(self._out.record_event())
+        return _Done(self._in.record_event())
 
     def supports(self, x: torch.Tensor) -> bool:
         n = x.numel() * x.element_size()
