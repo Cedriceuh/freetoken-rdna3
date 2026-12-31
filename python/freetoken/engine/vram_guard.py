@@ -53,6 +53,18 @@ def free_vram(device: torch.device) -> int:
     return free if used is None else max(min(free, total - used), 0)
 
 
+def settled_free_vram(device: torch.device, pause: float = 0.2, patience: float = 3.0) -> int:
+    """``free_vram`` once the driver's count stands still. VRAM just given back stays in it for some tens of ms (ROCm 10.2,
+    plain segments): the plan of the expert cache read it 1.2 GiB short after the input table had moved to host memory."""
+    free, end = free_vram(device), time.monotonic() + patience
+    while time.monotonic() < end:
+        time.sleep(pause)
+        last, free = free, free_vram(device)
+        if free <= last:
+            break
+    return free
+
+
 def fit_tokens(headroom: int, fixed: int, per_token: int) -> int:
     """Tokens one prefill chunk can hold in ``headroom`` bytes when a chunk takes ``fixed + per_token * tokens``."""
     if per_token <= 0:

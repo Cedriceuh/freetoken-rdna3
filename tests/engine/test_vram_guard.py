@@ -74,6 +74,25 @@ def test_free_vram_takes_the_drivers_count(monkeypatch):
     assert vg.free_vram(torch.device("cpu")) == fake.total
 
 
+def test_the_plan_waits_for_the_drivers_count(monkeypatch):
+    # 1,212 MiB given back a moment ago, still in the driver's count at the first read
+    counts = [6045, 4831, 4831, 4831]
+    fake = FakeCard(other=0, reserved=4458, allocated=4415).patch(monkeypatch)
+    monkeypatch.setattr(vg, "vram_used_by_driver", lambda _d: (counts.pop(0) if len(counts) > 1 else counts[0]) * MIB)
+    monkeypatch.setattr(vg.time, "sleep", lambda _s: None)
+    assert vg.settled_free_vram(torch.device("cpu")) == fake.total - 4831 * MIB
+
+
+def test_a_count_that_never_stands_still_does_not_hold_the_start(monkeypatch):
+    FakeCard().patch(monkeypatch)
+    used, clock = [9000], [0.0]
+    monkeypatch.setattr(vg, "vram_used_by_driver", lambda _d: used.__setitem__(0, used[0] - 1) or used[0] * MIB)
+    monkeypatch.setattr(vg.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(vg.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+    vg.settled_free_vram(torch.device("cpu"))
+    assert clock[0] <= 3.5
+
+
 def test_cap_follows_what_lives_outside_torch(monkeypatch):
     fake, cap, guard, _ = _guard(monkeypatch)
     assert cap.cap == fake.total - 1800 * MIB - 512 * MIB

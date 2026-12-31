@@ -54,7 +54,7 @@ from .config import EngineConfig
 from .graph import GraphRunner, _determine_cuda_graph_bs
 from .sample import BatchSamplingArgs, Sampler
 from .spec_protocol import SpecRuntime
-from .vram_guard import VramCap, free_vram, vram_used_by_driver
+from .vram_guard import VramCap, settled_free_vram, vram_used_by_driver
 from freetoken.kvcache import create_kv_pool, resolve_pool_class
 from freetoken.kvcache.format import FP8_DS_MLA, NONE, NVFP4_DS_MLA, KVFormat
 from freetoken.kvcache.qsa_pool import QSAKVCache
@@ -1594,7 +1594,7 @@ class Engine:
         torch.cuda.synchronize(self.device)
         release_cached_vram()
         torch.cuda.reset_peak_memory_stats(self.device)
-        free_memory = free_vram(self.device)  # the driver's count: a desktop's buffers are not in HIP's
+        free_memory = settled_free_vram(self.device)  # the driver's count: a desktop's buffers are not in HIP's
         self._local_free = free_memory
         free_mem_tensor = torch.tensor([free_memory, -free_memory], device="cpu", dtype=torch.int64)
         torch.distributed.all_reduce(
