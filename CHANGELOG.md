@@ -17,8 +17,8 @@ What each change measured, and how it was found: [docs/rdna3/journey.md](docs/rd
 - `rdna3/serve.sh --max-ram GIB`: the most RAM the server may take, less to keep room for other programs, more on a
   machine kept for it. `--check` lists how many requests fit, by context.
 - Mistral 5 Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, 95B, text and images), on two cards or on one, with five profiles
-  of its own, its MTP draft head on: 130-148 tok/s decode and 5,780-8,010 tok/s of prompt from 10k to 250k tokens on the
-  XTX + XT, 54 GiB of RAM; four conversations of 262k in 63 GiB; up to 1M tokens. Agentic benchmark: 18 of 29 in one run
+  of its own, its MTP draft head on: 137-144 tok/s decode and 6,050-7,380 tok/s of prompt from 8k to 250k tokens on the
+  XTX + XT, 52 GiB of RAM; four conversations of 262k in 61 GiB; up to 1M tokens. Agentic benchmark: 18 of 29 in one run
   ([mistral5-nano.md](docs/rdna3/mistral5-nano.md)). `rdna3/serve.sh --check` suggests its profiles; `--vision` serves its image encoder (+3 GiB of RAM).
 - Qwen4-35B-A3B answers sooner and writes faster than the release before: four conversations of 262k on two cards, new prompts' first
   token 20-43 % sooner, one request 264 -> 283 tok/s, four together 569 -> 651; the RX 7900 XTX alone 151 -> 198 tok/s, its prompts under 400 tokens 5-9 % slower. Its n-gram table goes to
@@ -43,6 +43,19 @@ What each change measured, and how it was found: [docs/rdna3/journey.md](docs/rd
 - Qwen4-35B-A3B reads new prompts 8 to 17 % sooner on two cards, 9 to 14 % on one from 4,000 tokens on, with the same VRAM
   (`FREETOKEN_HC_SHARE`, `FREETOKEN_HC_PROMPT`, `FREETOKEN_GDN_WMMA`)
   ([journey.md](docs/rdna3/journey.md#74-qwen4-35b-a3bs-prompts-half-the-work-on-each-card-2026-12-30)).
+- Qwen4-35B-A3B on one card: new prompts of up to 1,100 tokens give their first token 14 to 30 % sooner, longer ones 1 to 9 %, and it writes 4 to 5 % faster
+  between them (`MEMORY_RATIO` 0.87, `FREETOKEN_PREFILL_CACHED_MAX`, `FREETOKEN_PROMPT_PLAN`). Two servers of one card each share their requests
+  (`--peer URL`): 3.3 -> 4.1 requests a second with a picture, 3.7 -> 4.9 without, eight in flight
+  ([journey.md](docs/rdna3/journey.md#75-prompts-on-one-card-two-servers-that-share-requests-mistral-5-nanos-prompts-2026-12-30-and-31)).
+- Mistral 5 Nano: an agent's turn no longer waits longer as the conversation grows, 1.17 -> 0.54 s at 253k tokens on two cards (its text was encoded whole
+  every turn). New prompts give their first token 11 to 22 % sooner up to 2,800 tokens on two cards, 7 to 22 % up to 5,500 on one
+  (`FREETOKEN_MISTRAL_PROMPT_EARLY`). One card reads long prompts in chunks of 16,384 tokens instead of 8,192, each token taking half the VRAM: 26,500 tokens in
+  4.7 s instead of 6.3 on an RX 7900 XTX, 5.4 instead of 6.8 on an XT (`FREETOKEN_MISTRAL_EXPERT_PART_MIB`, `FREETOKEN_GDP_PIECE`).
+- Qwen3.8-Flash-Next EXL3 on one card writes 4 to 13 % faster on the RX 7900 XTX, 1 to 9 % on the XT: the plan of the expert cache read the free VRAM 1.2 GiB short, just after the
+  start had given it back
+  ([journey.md](docs/rdna3/journey.md#76-a-bench-that-taught-the-model-to-stop-and-12-gib-the-plan-did-not-see-2026-12-31)).
+- `rdna3/bench/depth_sweep.py` leaves its cut answers out of the conversation: the model copied them and stopped after a few words, which falsified the writing speeds.
+  The published figures are taken again.
 - When another program takes a card's VRAM, prompts wait up to 60 s for it instead of being refused (`FREETOKEN_PREFILL_VRAM_WAIT_S`).
 - A start no longer takes twice as long on a host short of free memory (`FREETOKEN_MLOCK_EARLY`, on): the expert
   banks and the device-mapped host blocks are locked as they are filled instead of once the model is loaded, so the

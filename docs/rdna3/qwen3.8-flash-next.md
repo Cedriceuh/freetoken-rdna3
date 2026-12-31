@@ -44,17 +44,17 @@ On the 128 GB reference machine (RX 7900 XTX + RX 7900 XT); RAM is what the serv
 
 ## Speeds
 
-One request alone, MTP head on, a conversation grown from ~10k tokens to the full context
+One request alone, MTP head on, a conversation grown from ~8k tokens to the full context
 ([method and every table](benchmarks.md#summary)):
 
 | | Decode | Reading a new block | Agent turn |
 |---|---:|---:|---:|
-| XTX + XT, NVFP4 | 100-124 tok/s | 2510-4070 tok/s | 0.84-0.90 s |
-| XTX + XT, EXL3 3.05 bpw | 109-134 tok/s | 3290-3650 tok/s | 0.58-0.72 s |
-| XTX, NVFP4 | 50-56 tok/s | 2060-2730 tok/s | 1.81-1.90 s |
-| XTX, EXL3 3.05 bpw | 64-71 tok/s | 2340-2530 tok/s | 1.16-1.40 s |
-| XT, NVFP4 | 42-47 tok/s | 1900-2440 tok/s | 1.92-1.96 s |
-| XT, EXL3 3.05 bpw | 54-61 tok/s | 2110-2270 tok/s | 1.27-1.50 s |
+| XTX + XT, NVFP4 | 109-121 tok/s | 3320-4150 tok/s | 0.80-0.92 s |
+| XTX + XT, EXL3 3.05 bpw | 114-133 tok/s | 3510-3830 tok/s | 0.53-0.62 s |
+| XTX, NVFP4 | 52-56 tok/s | 2240-2780 tok/s | 1.68-1.84 s |
+| XTX, EXL3 3.05 bpw | 67-70 tok/s | 2390-2770 tok/s | 1.12-1.18 s |
+| XT, NVFP4 | 44-46 tok/s | 2040-2440 tok/s | 1.76-1.94 s |
+| XT, EXL3 3.05 bpw | 56-60 tok/s | 2180-2490 tok/s | 1.20-1.28 s |
 
 Several requests at once, the MTP head, precision and images: [benchmarks.md](benchmarks.md).
 

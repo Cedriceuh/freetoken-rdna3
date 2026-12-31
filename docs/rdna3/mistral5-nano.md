@@ -37,40 +37,40 @@ new part of the prompt, "agent turn" the wait before the first token when ~1k to
 
 | Context | Writing | Reading | Agent turn |
 |---:|---:|---:|---:|
-| 10k | 148 tok/s | 8,010 tok/s | 0.59 s |
-| 16k | 146 tok/s | 6,690 tok/s | 0.58 s |
-| 25k | 146 tok/s | 6,940 tok/s | 0.59 s |
-| 38k | 143 tok/s | 6,610 tok/s | 0.64 s |
-| 59k | 147 tok/s | 6,810 tok/s | 0.71 s |
-| 85k | 139 tok/s | 6,930 tok/s | 0.77 s |
-| 121k | 136 tok/s | 6,600 tok/s | 0.89 s |
-| 168k | 138 tok/s | 6,540 tok/s | 0.99 s |
-| 206k | 130 tok/s | 6,070 tok/s | 1.04 s |
-| 253k | 135 tok/s | 5,780 tok/s | 1.15 s |
+| 8k | 142 tok/s | 7,300 tok/s | 0.49 s |
+| 16k | 144 tok/s | 7,110 tok/s | 0.50 s |
+| 25k | 144 tok/s | 7,380 tok/s | 0.51 s |
+| 42k | 144 tok/s | 7,010 tok/s | 0.47 s |
+| 58k | 144 tok/s | 6,820 tok/s | 0.50 s |
+| 85k | 144 tok/s | 7,200 tok/s | 0.50 s |
+| 122k | 141 tok/s | 7,040 tok/s | 0.51 s |
+| 163k | 139 tok/s | 6,690 tok/s | 0.52 s |
+| 209k | 137 tok/s | 6,640 tok/s | 0.57 s |
+| 250k | 137 tok/s | 6,050 tok/s | 0.52 s |
 
 **One RX 7900 XTX**
 
 | Context | Writing | Reading | Agent turn |
 |---:|---:|---:|---:|
-| 10k | 83 tok/s | 3,300 tok/s | 1.36 s |
-| 16k | 80 tok/s | 4,020 tok/s | 1.31 s |
-| 25k | 84 tok/s | 4,390 tok/s | 1.31 s |
-| 38k | 82 tok/s | 3,570 tok/s | 1.36 s |
-| 59k | 83 tok/s | 4,040 tok/s | 1.46 s |
-| 85k | 84 tok/s | 4,210 tok/s | 1.49 s |
-| 122k | 80 tok/s | 4,380 tok/s | 1.64 s |
+| 8k | 85 tok/s | 4,460 tok/s | 1.12 s |
+| 16k | 82 tok/s | 4,320 tok/s | 1.08 s |
+| 25k | 82 tok/s | 4,790 tok/s | 1.13 s |
+| 42k | 79 tok/s | 4,960 tok/s | 1.07 s |
+| 58k | 82 tok/s | 4,790 tok/s | 1.05 s |
+| 85k | 84 tok/s | 4,940 tok/s | 1.08 s |
+| 122k | 82 tok/s | 5,060 tok/s | 1.07 s |
 
 **One RX 7900 XT**
 
 | Context | Writing | Reading | Agent turn |
 |---:|---:|---:|---:|
-| 10k | 69 tok/s | 3,050 tok/s | 1.52 s |
-| 16k | 71 tok/s | 3,730 tok/s | 1.42 s |
-| 25k | 70 tok/s | 4,050 tok/s | 1.44 s |
-| 38k | 70 tok/s | 3,240 tok/s | 1.48 s |
-| 59k | 69 tok/s | 3,580 tok/s | 1.58 s |
-| 85k | 70 tok/s | 3,720 tok/s | 1.70 s |
-| 122k | 69 tok/s | 3,830 tok/s | 1.78 s |
+| 8k | 71 tok/s | 4,120 tok/s | 1.22 s |
+| 16k | 67 tok/s | 3,990 tok/s | 1.20 s |
+| 25k | 69 tok/s | 4,340 tok/s | 1.22 s |
+| 42k | 67 tok/s | 4,250 tok/s | 1.17 s |
+| 58k | 68 tok/s | 4,100 tok/s | 1.17 s |
+| 85k | 65 tok/s | 4,200 tok/s | 1.18 s |
+| 122k | 65 tok/s | 4,270 tok/s | 1.19 s |
 
 Medians of two passes at temperature 0.6 on answers the model composes, the draft head on.
 

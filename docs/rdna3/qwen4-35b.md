@@ -40,7 +40,7 @@ On the 128 GB reference machine; RAM is what the server locks after its start, w
 | Cards | Options | Holds | RAM locked |
 |---|---|---|---:|
 | one XTX or XT | | 1 request of 131,072 tokens | 26 GiB |
-| one XTX or XT | `--ctx 262144` | 1 request of 262,144 tokens, decode 4-5 % slower ([measured](benchmarks.md#one-card-with-the-full-262144-tokens---ctx-262144)) | 26 GiB |
+| one XTX or XT | `--ctx 262144` | 1 request of 262,144 tokens, decode 4-12 % slower on the XTX, 10-22 % on the XT ([measured](benchmarks.md#one-card-with-the-full-262144-tokens---ctx-262144)) | 26 GiB |
 | XTX + XT | | 4 requests sharing 262,144 tokens | 32 GiB |
 | XTX + XT | `--agents 4` | 4 requests of 262,144 each | 47 GiB |
 | XTX + XT | `--agents 6` | 6 requests of 262,144 each | 58 GiB |
@@ -77,18 +77,18 @@ this repository's source and documentation, with a value planted in each block a
 
 ## Speeds
 
-One request alone, MTP head on, a conversation grown from ~10k tokens ([method](benchmarks.md#how-the-numbers-are-taken),
+One request alone, MTP head on, a conversation grown from ~8k tokens ([method](benchmarks.md#how-the-numbers-are-taken),
 [every step](#depth-sweep-two-cards-and-one)):
 
 | Cards | Options | Up to | Decode | Reading a new block | Agent turn |
 |---|---|---:|---:|---:|---:|
-| XTX + XT |  | 250k | 244-274 tok/s | 7240-9020 tok/s | 0.20-0.25 s |
-| XTX |  | 120k | 144-152 tok/s | 5770-6490 tok/s | 0.26-0.30 s |
-| XTX | `--ctx 262144` | 250k | 137-148 tok/s | 4500-6310 tok/s | 0.32-0.35 s |
-| XT |  | 120k | 128-135 tok/s | 5440-5840 tok/s | 0.33-0.36 s |
-| XT | `--ctx 262144` | 250k | 124-130 tok/s | 5030-5790 tok/s | 0.40-0.42 s |
+| XTX + XT |  | 253k | 276-334 tok/s | 10080-12280 tok/s | 0.12-0.18 s |
+| XTX |  | 121k | 204-245 tok/s | 7560-8310 tok/s | 0.18-0.22 s |
+| XTX | `--ctx 262144` | 258k | 186-210 tok/s | 6920-8270 tok/s | 0.26-0.30 s |
+| XT |  | 121k | 168-185 tok/s | 6300-7190 tok/s | 0.25-0.29 s |
+| XT | `--ctx 262144` | 258k | 144-151 tok/s | 5780-7120 tok/s | 0.34-0.39 s |
 
-On two cards a prompt of 238,160 tokens the cache does not hold is read in 28.6 s.
+The `--ctx 262144` rows come from an earlier release and an earlier form of the test. On two cards a prompt of 238,160 tokens the cache does not hold is read in 28.6 s.
 
 Four conversations of 223k to 240k tokens started at the same moment (917k tokens in all, real text, `--vision` on):
 all four were read within 147 s, the twelve values asked for at different depths of the four prompts were all
@@ -203,26 +203,21 @@ One conversation grown to the setup's maximum context, as in [benchmarks.md](ben
 
 | Depth | `xtx-xt` TG | PP new | turn | `xtx` TG | PP new | turn | `xt` TG | PP new | turn |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 11k | 267.1 | 9020 | 0.23 s | 150.2 | 5770 | 0.29 s | 133.4 | 5680 | 0.35 s |
-| 16k | 274.3 | 8010 | 0.20 s | 151.3 | 6010 | 0.26 s | 134.9 | 5470 | 0.33 s |
-| 25k | 253.4 | 8610 | 0.20 s | 144.3 | 6490 | 0.28 s | 129.4 | 5840 | 0.33 s |
-| 38k | 256.4 | 8320 | 0.22 s | 152.4 | 6070 | 0.29 s | 128.0 | 5490 | 0.34 s |
-| 58k | 272.9 | 8070 | 0.22 s | 150.8 | 6180 | 0.30 s | 133.9 | 5570 | 0.34 s |
-| 85k | 261.6 | 8020 | 0.22 s | 147.1 | 6160 | 0.28 s | 128.3 | 5540 | 0.34 s |
-| 119k | 262.9 | 7430 | 0.23 s | 149.6 | 6080 | 0.30 s | 130.4 | 5440 | 0.36 s |
-| 170k | 244.1 | 7990 | 0.24 s | | |  | | |  |
-| 212k | 248.9 | 7750 | 0.23 s | | |  | | |  |
-| 250k | 244.1 | 7240 | 0.25 s | | |  | | |  |
+| 8k | 299.7 | 12022 | 0.14 s | 220.2 | 8314 | 0.20 s | 172.7 | 7186 | 0.26 s |
+| 16k | 283.6 | 11935 | 0.14 s | 227.4 | 8126 | 0.21 s | 184.6 | 6764 | 0.26 s |
+| 25k | 281.8 | 12281 | 0.15 s | 205.2 | 8157 | 0.22 s | 167.7 | 6879 | 0.27 s |
+| 49k | 276.4 | 12078 | 0.12 s | 204.0 | 7960 | 0.18 s | 170.9 | 6612 | 0.25 s |
+| 59k | 333.7 | 11898 | 0.15 s | 245.3 | 7665 | 0.22 s | 184.7 | 6320 | 0.28 s |
+| 87k | 298.6 | 11738 | 0.15 s | 213.5 | 7779 | 0.20 s | 173.1 | 6496 | 0.26 s |
+| 121k | 287.5 | 11324 | 0.16 s | 229.0 | 7557 | 0.21 s | 182.7 | 6301 | 0.29 s |
+| 162k | 284.7 | 10745 | 0.16 s |  | |  |  | |  |
+| 208k | 280.2 | 10076 | 0.18 s |  | |  |  | |  |
+| 253k | 301.5 | 10107 | 0.17 s |  | |  |  | |  |
 
 TG and PP in tok/s. Decode hardly slows down with depth on any of the three. On two cards it follows the kind of text:
-345 tok/s in the median for new code, 252 for an opinion on the files, 218 for prose (162 / 148 / 139 on the XTX, 144 /
-129 / 123 on the XT); a text the model copies goes faster still, up to ~500. Two cards write 1.7 times as fast as the XTX
-alone: a step takes less time (every expert is in VRAM, where the XTX alone holds 74 % of them), and keeps more guesses
-(both draft up to 5 tokens a step, as many as their own step times make worth it).
-
-`rdna3/bench/quick_bench.py` (three runs each: 512 tokens on a short prompt, a cold 8.35k-token read, an agent turn) gave
-238-241 tok/s, 0.92-0.93 s and 0.17 s on `xtx-xt`; 143-150 tok/s, 1.32-1.62 s and 0.22 s on `xtx`; 129-132 tok/s,
-1.43-1.44 s and 0.27 s on `xt`. No error in the servers' logs.
+385 tok/s in the median for new code, 289 for an opinion on the files, 245 for prose (269 / 218 / 189 on the XTX, 200 /
+174 / 161 on the XT); a text the model copies goes faster still. Two cards write 1.3 times as fast as the XTX
+alone, whose cache holds 82 % of the experts (the XT's 65 %).
 
 ## Memory
 

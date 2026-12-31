@@ -42,28 +42,28 @@ running together share the cards, and each one is slower.
 
 | Model | RAM locked | Writing | Reading | Agent turn |
 |---|---:|---:|---:|---:|
-| Qwen4-35B-A3B, NVFP4 | 32 GiB | 244-274 tok/s | 7240-9020 tok/s | 0.20-0.25 s |
-| Mistral 5 Nano, MXFP4 experts | 52 GiB | 130-148 tok/s | 5780-8010 tok/s | 0.58-1.15 s |
-| Qwen3.8-Flash-Next, EXL3 3.05 bpw | 63 GiB | 109-134 tok/s | 3290-3650 tok/s | 0.58-0.72 s |
-| Qwen3.8-Flash-Next, NVFP4 | 85 GiB | 100-124 tok/s | 2510-4070 tok/s | 0.84-0.90 s |
+| Qwen4-35B-A3B, NVFP4 | 32 GiB | 276-334 tok/s | 10080-12280 tok/s | 0.12-0.18 s |
+| Mistral 5 Nano, MXFP4 experts | 52 GiB | 137-144 tok/s | 6050-7380 tok/s | 0.47-0.57 s |
+| Qwen3.8-Flash-Next, EXL3 3.05 bpw | 63 GiB | 114-133 tok/s | 3510-3830 tok/s | 0.53-0.62 s |
+| Qwen3.8-Flash-Next, NVFP4 | 85 GiB | 109-121 tok/s | 3320-4150 tok/s | 0.80-0.92 s |
 
 **One RX 7900 XTX** (1 request, 131k tokens of context; 262k with `--ctx 262144`, at a lower decode speed)
 
 | Model | RAM locked | Writing | Reading | Agent turn |
 |---|---:|---:|---:|---:|
-| Qwen4-35B-A3B, NVFP4 | 26 GiB | 144-152 tok/s | 5770-6490 tok/s | 0.26-0.30 s |
-| Mistral 5 Nano, MXFP4 experts | 49 GiB | 80-84 tok/s | 3300-4390 tok/s | 1.31-1.64 s |
-| Qwen3.8-Flash-Next, EXL3 3.05 bpw | 53 GiB | 64-71 tok/s | 2340-2530 tok/s | 1.16-1.40 s |
-| Qwen3.8-Flash-Next, NVFP4 | 74 GiB | 50-56 tok/s | 2060-2730 tok/s | 1.81-1.90 s |
+| Qwen4-35B-A3B, NVFP4 | 26 GiB | 204-245 tok/s | 7560-8310 tok/s | 0.18-0.22 s |
+| Mistral 5 Nano, MXFP4 experts | 49 GiB | 79-85 tok/s | 4320-5060 tok/s | 1.05-1.13 s |
+| Qwen3.8-Flash-Next, EXL3 3.05 bpw | 53 GiB | 67-70 tok/s | 2390-2770 tok/s | 1.12-1.18 s |
+| Qwen3.8-Flash-Next, NVFP4 | 74 GiB | 52-56 tok/s | 2240-2780 tok/s | 1.68-1.84 s |
 
 **One RX 7900 XT** (1 request, 131k tokens of context; 262k with `--ctx 262144`, at a lower decode speed)
 
 | Model | RAM locked | Writing | Reading | Agent turn |
 |---|---:|---:|---:|---:|
-| Qwen4-35B-A3B, NVFP4 | 26 GiB | 128-135 tok/s | 5440-5840 tok/s | 0.33-0.36 s |
-| Mistral 5 Nano, MXFP4 experts | 49 GiB | 69-71 tok/s | 3050-4050 tok/s | 1.42-1.78 s |
-| Qwen3.8-Flash-Next, EXL3 3.05 bpw | 53 GiB | 54-61 tok/s | 2110-2270 tok/s | 1.27-1.50 s |
-| Qwen3.8-Flash-Next, NVFP4 | 74 GiB | 42-47 tok/s | 1900-2440 tok/s | 1.92-1.96 s |
+| Qwen4-35B-A3B, NVFP4 | 26 GiB | 168-185 tok/s | 6300-7190 tok/s | 0.25-0.29 s |
+| Mistral 5 Nano, MXFP4 experts | 49 GiB | 65-71 tok/s | 3990-4340 tok/s | 1.17-1.22 s |
+| Qwen3.8-Flash-Next, EXL3 3.05 bpw | 53 GiB | 56-60 tok/s | 2180-2490 tok/s | 1.20-1.28 s |
+| Qwen3.8-Flash-Next, NVFP4 | 74 GiB | 44-46 tok/s | 2040-2440 tok/s | 1.76-1.94 s |
 
 Every measurement, by model: [Qwen4-35B-A3B](docs/rdna3/qwen4-35b.md), [Qwen3.8-Flash-Next](docs/rdna3/qwen3.8-flash-next.md) ([benchmarks](docs/rdna3/benchmarks.md)), [Mistral 5 Nano](docs/rdna3/mistral5-nano.md).
 
@@ -182,7 +182,7 @@ The figures above are for a server started without other options. These options 
 | `--no-mtp` | you want to turn off the draft head, which is on by default and only makes writing faster | -1 to -2 GiB | unchanged | writing falls from 100-124 to 73-81 tok/s on two cards, from 50-56 to 42-50 on an XTX |
 
 Measured with: `--vision`, Qwen4-35B-A3B for the memory and Qwen3.8-Flash-Next for the speed; `--low-ram`, on two
-cards; `--hybrid`, an earlier build; `--no-mtp`, Qwen3.8-Flash-Next NVFP4. Every setting, including the ones already chosen for you:
+cards; `--hybrid` and `--no-mtp`, earlier builds and Qwen3.8-Flash-Next NVFP4. Every setting, including the ones already chosen for you:
 [options](docs/rdna3/options.md#at-a-glance-what-each-choice-costs-in-ram-and-vram).
 
 ## Documentation

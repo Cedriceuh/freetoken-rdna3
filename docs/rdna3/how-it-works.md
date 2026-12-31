@@ -42,7 +42,7 @@ usual on consumer boards): every exchange between them goes through system RAM.
 
 | Where | What |
 |---|---|
-| GPU VRAM | dense weights (int8) except the input embedding, the KV cache of the attention layers, the GDN recurrent states of the running requests, and an **expert cache** filling everything else (on `xtx-xt`: 8.1k of the 24,576 experts, on each card) |
+| GPU VRAM | dense weights (int8) except the input embedding, the KV cache of the attention layers, the GDN recurrent states of the running requests, and an **expert cache** filling everything else (on `xtx-xt`: 7.5k of the 24,576 experts, on each card) |
 | System RAM | **every expert** (~63 GiB, pinned; each rank holds its own share of every expert), the input embedding (1.2 GiB, a row per token read across PCIe), the PLE rows prefills read (a RAM cache, 0.12-0.17 GiB), conversations moved off the GPUs (the RAM tier), the GDN states saved for the conversations in the prefix cache (2.2 GiB on two cards, 0.8 on one), the ranks' exchange buffer |
 | Disk | the n-gram embedding tables, read row by row on demand (direct I/O, no page cache; a large fill over four io_uring rings) |
 
@@ -283,7 +283,7 @@ branch `3.05bpw_h5_ng5` (routed experts at 3 bits per weight, most other linears
   weight reader (the CPU expert executor of `--hybrid` does read EXL3 experts: [cpu-experts.md](cpu-experts.md)). FTW conversion is untested. The vision tower reads the checkpoint's bf16
   `qkv` (image input checked with one image).
 
-Measured with the profiles' settings, MTP head on, one request (decode: composed text, temperature 0.6, from ~10k tokens to the setup's maximum context;
+Measured with the profiles' settings, MTP head on, one request (decode: composed text, temperature 0.6, from ~8k tokens to the setup's maximum context;
 RAM: locked while serving;
 [benchmarks.md](benchmarks.md#depth-sweep-exl3-checkpoints) has every step, the cold reads and the sampled decode):
 
@@ -291,11 +291,11 @@ RAM: locked while serving;
 |---|---:|---:|
 | download | 135 GB | 85 GB |
 | experts in RAM (without the MTP head's) | 63.3 GiB | 42.6 GiB |
-| decode, `xtx-xt` / `xtx` / `xt` | 100-124 / 50-56 / 42-47 tok/s | 109-134 / 64-71 / 54-61 tok/s |
-| reading a new block, `xtx-xt` | 2510-4070 tok/s | 3290-3650 tok/s |
-| agent turn, first token, `xtx-xt` | 0.84-0.90 s | 0.58-0.72 s |
+| decode, `xtx-xt` / `xtx` / `xt` | 109-121 / 52-56 / 44-46 tok/s | 114-133 / 67-70 / 56-60 tok/s |
+| reading a new block, `xtx-xt` | 3320-4150 tok/s | 3510-3830 tok/s |
+| agent turn, first token, `xtx-xt` | 0.80-0.92 s | 0.53-0.62 s |
 | RAM locked, `xtx-xt` / one card | 85 / 74 GiB | 63 / 53 GiB |
-| expert cache per card, `xtx-xt` | 8.1k | 11.3k |
+| expert cache per card, `xtx-xt` | 7.5k | 10.4k |
 | agentic benchmark (29 bugs) | 12 and 18 (two runs) | 13 (one run) |
 
 The agentic benchmark scores come from earlier builds than the other rows. The checkpoints answer differently, so the MTP head

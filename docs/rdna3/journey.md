@@ -4092,13 +4092,128 @@ New texts, two prompts a size, time to the first token (ms); the n-gram table in
   weights asked for a step ahead: decoding the weights takes ~30 % of that kernel, and none of these shortens it. The image tower's MLP by blocks of rows
   (4 to 7 % slower).
 
-## 75. Still open
+## 75. Prompts on one card, two servers that share requests, Mistral 5 Nano's prompts (2026-12-30 and 31)
+
+**Qwen4-35B-A3B on one card.** Time to the first token of a new prompt (ms), the release before and this one in turn, two servers each, seven
+prompts a size; the two agree within 2 %:
+
+| tokens | 64 | 140 | 370 | 1,120 | 1,950 | 2,580 | 4,050 | 8,170 | 19,750 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| RX 7900 XTX, before | 121 | 162 | 201 | 237 | 296 | 369 | 508 | 983 | 2,468 |
+| now | 85 | 114 | 150 | 201 | 274 | 336 | 484 | 965 | 2,395 |
+| RX 7900 XT, before | 149 | 205 | 252 | 296 | 356 | 437 | 590 | 1,159 | 2,931 |
+| now | 116 | 159 | 204 | 256 | 335 | 408 | 580 | 1,145 | 2,869 |
+
+- **More experts in VRAM.** `MEMORY_RATIO` 0.80 -> 0.87: 7,523 -> 8,515 of the 10,496 experts on the XTX, 5,836 -> 6,678 on the XT. The first
+  try, 0.90, looked better still with `--vision` and was a loss without it: 664 MiB left on the XT, its prompts cut into chunks of 1,024 tokens, half the
+  speed. A ratio is to be checked both ways.
+- **Every chunk through the expert cache** (`FREETOKEN_PREFILL_CACHED_MAX=8192`), where chunks above 2,400 tokens streamed whole layers.
+- **What a layer decides, in one launch** (`FREETOKEN_PROMPT_PLAN`): the slots and copies 180 -> 13 µs, the sorted routes 141 -> 15 µs a layer.
+- Writing between the prompts: 192 -> 202 tok/s on the XTX, 155 -> 161 on the XT, for the larger cache.
+- **The bits.** Greedy answers changed (3 to 5 of 36 the same), where nothing but copies had. The experts' kernel (`FREETOKEN_NVFP4_PROMPT`) starts its sums at a
+  column that follows the slot an expert holds, so any change of the cache moves the last bits: the release before gives 12 and 13 of 36 between
+  ratios 0.80 and 0.87. With that start fixed in a test copy: 37 prompts of 37 and their 1,480 layer outputs the same to the bit, 36 answers of 36, on
+  each card.
+
+**Two servers of one card each** (`--peer`). Eight requests in flight, ~1,300 tokens read and 60 to 75 written, a client that sends to both in turn; two
+passes each: with a picture 3.24 / 3.35 -> 4.11 / 4.08 requests a second (95th percentile 4.60 / 4.28 -> 2.81 / 2.69 s), text 3.77 / 3.68 -> 4.92 / 4.91 (3.78 / 3.79 ->
+2.15 / 2.07 s). Before, the faster card waited while the other had a queue. One server stopped during a run: its share goes to the other, 60 answers of
+60. 334 requests of 20 to 20,000 tokens at once on both, pictures' tower loaded: no error, 1,091 MiB (XTX) and 657 MiB (XT) free at the least.
+
+**Mistral 5 Nano.** Its routed branch reads only a block's input, so a short prompt's missing experts can cross PCIe under the mixer, as a decode step's
+do, and the next block's after them (`FREETOKEN_MISTRAL_PROMPT_EARLY`). Time to the first token of a new prompt (ms), eight
+prompts a size, two servers each (one for the XT, now):
+
+| tokens | 46 | 125 | 330 | 1,150 | 1,900 | 2,800 | 4,200 | 5,500 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| two cards, before | 203 | 329 | 432 | 588 | 681 | 834 | 883 | |
+| now | 180 | 280 | 356 | 457 or 517 | 530 or 606 | 670 or 725 | 896 | |
+| RX 7900 XTX, before | 428 | 735 | 980 | 1,271 | 1,508 | 1,563 | 1,591 | 1,621 |
+| now | 386 | 651 | 876 | 1,090 | 1,173 | 1,253 | 1,353 | 1,434 |
+| RX 7900 XT, before | 452 | 785 | 1,065 | 1,391 | 1,655 | 1,693 | 1,722 | 1,758 |
+| now | 409 | 717 | 989 | 1,226 | 1,309 | 1,386 | 1,488 | 1,620 |
+
+Chunks of up to 3,584 tokens on two cards and 6,144 on one take that path, 2,048 before; past them, streaming whole layers is as fast.
+
+- **A copy list overwritten too soon.** The first version was faster still on one card (-38 % at 1,900 tokens), and wrong: 2 greedy answers of 36 as before, some in loops. A
+  layer's plan rewrote the list from which the copies of the layer before were still being read: 164 to 311 wrong rows a layer in a bench of 512 experts. Each of
+  two plans now has its own list, in turn; the test fails without it. Speed alone would have passed.
+- **The copy engine for those copies: no on two cards.** A batch there holds back the exchange between the cards until its end. The copy kernel reads
+  host memory as fast (~26 GB/s). On one card the two are the same.
+- **Two starts of 20 ran slower** from 1,000 to 3,000 tokens (+13 %, for the server's whole life), still 11 to 13 % under the time before. Nothing in their logs tells
+  them apart, and nine starts in a row looked for it in vain. Not explained.
+- **The text encoded whole at every turn.** The Qwen models take a conversation's earlier tokens from the prompt before (section 27's
+  `FREETOKEN_TOKENIZE_PREFIX_CACHE`); that cache knew no turn marker of Mistral's template and was off for it, without a word in the log. It now cuts after `[/INST]`,
+  `[/TOOL_RESULTS]` and `</s>`: a turn's encoding 270 -> 8 ms at 134k tokens, 600 -> 12 ms at 290k, 400 prompts cut at random places all with the tokens of the
+  whole encoding. On two cards an agent turn of ~1k tokens no longer grows with the conversation: 0.49 s at 8k, 0.54 s at 253k (1.17 s without it), and a block of 43k tokens
+  read there comes 7 % sooner (5,969 -> 6,409 tok/s).
+- 36 greedy answers of 36 the same on one card and on two; 168 requests of 20 to 20,000 tokens, four at once: no error.
+- **Longer chunks on one card.** A chunk there costs ~0.75 s whatever its length, the experts' way across PCIe, so longer is faster, and VRAM was the limit: ~143 KiB a
+  token, where the guard planned 40. A chunk of 16,384 tokens ended the server on the XT. The experts' intermediate rows (640 of the 1,149 MiB of 8,192 tokens) now go 320 MiB at
+  a time, then the GDP recurrence 4,096 tokens at a time: ~79 KiB a token, and the guard's figures are the model's own. First token, ms:
+
+  | tokens | 4,400 | 11,900 to 12,200 | 26,500 | 124,600 |
+  |---|---:|---:|---:|---:|
+  | RX 7900 XTX, chunks of 8,192 | 1,309 | 3,077 | 6,313 | |
+  | 16,384 | 1,314 | 2,127 | 4,690 | 23,014 |
+  | 24,576 | 1,314 | 2,127 | 5,344 | 23,437 |
+  | RX 7900 XT, chunks of 8,192 | 1,473 | 3,344 | 6,835 | |
+  | 16,384 | 1,462 | 2,446 | 5,445 | 26,976 |
+
+  Of 14 prompts of 9,000 to 105,000 tokens with a code hidden in each, both releases gave the 14 codes. The sentences around them differ (1 answer of 14 the same), as they do between
+  chunks of 8,192 and 6,144 in the release before (0 of 14). 103 requests on the XT with `--vision`: no error, 603 MiB free. On two cards chunks stay at 12,288: 16,384
+  read 124,600 tokens 4 % sooner, and make the other conversations wait a third longer.
+
+**Tried, not kept.**
+
+- Mistral 5 Nano's experts on the matrix cores, as Qwen4's: exact, and slower in three forms (one layer, 16,384 tokens, XTX: 43 to 45 ms against 32).
+- The VRAM the shorter chunks leave on two cards given to the expert cache (`MEMORY_RATIO` 0.81 -> 0.85, 7,258 -> 7,809 slots): the same writing speed (127 tok/s, four at once 294 and 295), first tokens
+  2 to 5 % sooner, 1 GiB less free on each card.
+- Keeping the experts prompts ask for most, instead of the last used: 30 % fewer missing in prompts, twice as many while writing.
+- Waking the cards when a request arrives. After 20 to 100 ms of rest both run at less than half their clock and take 25 ms to climb back, 9 to 11 ms lost a prompt.
+  Small regular work does not keep the clock up (+20 to 27 W for nothing); a first launch at the request's arrival gained 0 to 2 %.
+- Filling the idle cache with the experts asked for most, in simulation only: 3 to 11 % of a first token for a server used alone. It needs the decode kernels to count
+  their routes.
+
+## 76. A bench that taught the model to stop, and 1.2 GiB the plan did not see (2026-12-31)
+
+**The depth sweep.** Taken again for the release, Qwen3.8-Flash-Next NVFP4 on two cards fell to 69-81 tok/s at three depths out of ten, and one answer was empty. The answers were
+short: 43 of 60 under 150 tokens, 25 under 20, some cut in the middle of a word, more of them as the conversation grew; the release before did the same (33 and 20 of 60).
+The answers of 150 tokens and more were written at 120 tok/s, 109 at the least. The sweep asks for 300 tokens at most and put each cut answer back into the
+conversation, and the model did as it had seen. One conversation of 76,000 tokens, its next request asked eight times:
+
+| history | cache | answers under 20 tokens |
+|---|---|---:|
+| answers cut at 300 tokens | warm | 8 of 8 |
+| | cold | 8 of 8 |
+| the same requests, whole answers | warm | 0 of 8 |
+| | cold | 0 of 8 |
+
+So neither the engine nor its caches. The sweep now asks its three requests from the same point and leaves their answers out: 109-121 tok/s at every depth. Every figure of
+the release was taken again with it; the ones before carry the defect, by an amount that was not measured.
+
+**The plan of the expert cache.** Qwen3.8-Flash-Next EXL3 on one card wrote ~8 % slower than published, with 1.2 GiB more VRAM left free. Since section 71 the
+start uses plain allocator segments. VRAM given back then stays in the driver's count for a moment, under 50 ms, and the plan read that count right after the input table
+(1,212 MiB) had moved to host memory. It now waits until two readings 0.2 s apart agree. Expert slots, and writing speed over the depths (the sweep's earlier form, the same
+text for both):
+
+| | slots, before | now | writing, before | now | VRAM free after it |
+|---|---:|---:|---:|---:|---:|
+| RX 7900 XTX | 4,985 | 5,684 | 55-67 tok/s | 62-72 | 2,553 MiB |
+| RX 7900 XT | 3,389 | 4,073 | 48-55 tok/s | 51-57 | 1,877 MiB |
+| both | 10,315 | 10,470 | 102-129 tok/s | 100-128 | 1,831 and 2,593 MiB |
+
+Qwen4-35B-A3B's and Mistral 5 Nano's plans did not change.
+
+## 77. Still open
 
 - Qwen3.8-Flash-Next EXL3 3.05 bpw, two cards, `--low-ram`: an answer made of `!!!!` alone (2026-12-30), the token a NaN gives. Three runs of
   the same 16 prompts failed within twenty minutes, all at the last one, 1,723 tokens read right after 58,000; with the release's
   code and with section 74's. The text's saved start stayed bad: asked again, `!!!!` again. A fourth run answered right, but one
   of its saved states held NaN from the 20th linear layer on, on both cards. Then nothing: ten more runs of the same prompts, three of them with the
-  expert cache at other sizes, and 132 other prompts. After the clean runs checked, every expert in VRAM had the bytes of its copy in RAM. The cause is not
+  expert cache at other sizes, and 132 other prompts. After the clean runs checked, every expert in VRAM had the bytes of its copy in RAM. A second hunt (101 requests, VRAM taken and given back
+  beside the server as a desktop does): none. In the one saved state kept, layer 24's experts are the first place a NaN can have come from; its kernels, 2,500 calls each on
+  the XT under load, gave the same bits every time, but so did a kernel known to fail in service, so that bench clears nothing. The cause is not
   known. Not tried: `FREETOKEN_NO_SPILL=1` (EXL3's middle product keeps registers in scratch memory). Other modes and the 4.05 bpw
   checkpoint were not run.
 - Section 74's settings on Qwen3.8-Flash-Next, same checkpoint and mode: from 8,000 tokens on, reads 12 to 20 % shorter (16k tokens 4,126 / 3,914 ->

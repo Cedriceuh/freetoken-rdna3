@@ -28,7 +28,7 @@ in two runs.
 |---|---|
 | Choice | Split every layer over the XTX and the XT, both working on every token |
 | Alternatives | One card with more experts offloaded; each card serving its own requests |
-| For | Decode 100-124 tok/s instead of 50-56 (73-81 against 42-50 without the MTP head); the 262k context without the decode it costs one card; 44 GB of VRAM for one expert cache |
+| For | Decode 109-121 tok/s instead of 52-56 (73-81 against 42-50 without the MTP head, an earlier build); the 262k context without the decode it costs one card; 44 GB of VRAM for one expert cache |
 | Against | Every layer ends with an all-reduce through system RAM (no GPU peer-to-peer on the reference machine); both cards are busy for every request; more code (uneven split, host all-reduce) |
 | Evidence | Depth sweeps of `xtx-xt` vs `xtx` ([benchmarks.md](benchmarks.md)) |
 
@@ -134,7 +134,7 @@ in two runs.
 |---|---|
 | Choice | Keep the routed experts in EXL3 (host banks and GPU cache) behind gfx1100 Triton kernels; decode every other linear to bf16 at load (then int8 like NVFP4's); expert slices cut on whole 128-wide Hadamard blocks (384 / 256 on two cards); the expert kernel declares its prefill temporaries and the cache planner keeps them free |
 | Alternatives | Converting the experts to NVFP4 (loses the 3-bit size); serving every linear in EXL3; cutting the slices inside a Hadamard block (would need re-encoding); a bigger generic VRAM headroom |
-| For | 42.6 GiB of experts instead of 63.3 at 3.05 bpw, 11.3k experts cached per card instead of 8.1k; at 3.05 bpw decode 109-134 tok/s up to 250k on `xtx-xt` (NVFP4 100-124), agent turns 0.58-0.72 s (0.84-0.90), 63 GiB of RAM instead of 85; the dense layers keep the tested int8 path |
+| For | 42.6 GiB of experts instead of 63.3 at 3.05 bpw, 10.4k experts cached per card instead of 7.5k; at 3.05 bpw decode 114-133 tok/s up to 250k on `xtx-xt` (NVFP4 109-121), agent turns 0.53-0.62 s (0.80-0.92), 63 GiB of RAM instead of 85; the dense layers keep the tested int8 path |
 | Against | One agentic-benchmark run per checkpoint so far (13 and 12 of 29; NVFP4 12 and 18 in two runs); the 60 / 40 split NVFP4 avoids; the even split of two equal cards refused; 0.6 GiB per card of prefill temporaries; more kernels to maintain (rotations per routed expert) |
 | Evidence | [how-it-works.md](how-it-works.md#exl3-checkpoints), [journey.md](journey.md#16-exl3-checkpoints-2026-10-04) (the first agent test crashed on a full 7900 XTX before the temporaries were kept free) |
 

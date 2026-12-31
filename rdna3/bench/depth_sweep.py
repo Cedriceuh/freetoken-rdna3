@@ -11,7 +11,8 @@ source and documentation. At each step:
   TG          decode tokens/s after the first token over three answers of up to 300 tokens the model has to compose (new
               code, an opinion on what it read, prose), at temperature 0.6; no request comes twice in a pass. None asks to
               copy or list the text: with draft tokens, text the model copies decodes up to twice as fast and says nothing
-              about ordinary use
+              about ordinary use. Each request starts from the same conversation and its answer stays out of it: a model
+              that finds answers cut at 300 tokens in its history soon stops its own after a few words
   agent turn  time to the first token of a following ~1k-token turn on the now-cached conversation
 Prints a Markdown table: the median of the passes (TG: of their answers). Run it alone on the server, a first time with
 --max 25000 --passes 1 if its kernels are not compiled yet. --max must stay ~3k below the server's context (the step's
@@ -28,6 +29,7 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+SENTENCE = 120  # tokens: room for "one short sentence" to end by itself
 TARGETS = (9_000, 16_000, 25_000, 40_000, 60_000, 87_000, 123_000, 165_000, 207_000, 250_000)
 CODE = (
     "a Python rate limiter shared by several processes through a file, with its error handling",
@@ -115,8 +117,9 @@ def chat(url: str, model: str, messages: list, max_tokens: int, temperature: flo
     if not stamps:
         raise RuntimeError("the server streamed no text")
     n = int(usage.get("completion_tokens", len(stamps)))
+    text = "".join(pieces) if n < max_tokens else ""  # a cut answer does not go back into the conversation
     tg = (n - 1) / (stamps[-1] - stamps[0]) if len(stamps) > 1 and stamps[-1] > stamps[0] else float("nan")
-    return stamps[0] - t0, tg, int(usage.get("prompt_tokens", 0)), n, "".join(pieces)
+    return stamps[0] - t0, tg, int(usage.get("prompt_tokens", 0)), n, text
 
 
 def one_pass(url: str, model: str, targets: list[int], seed: int) -> list[dict]:
@@ -125,21 +128,19 @@ def one_pass(url: str, model: str, targets: list[int], seed: int) -> list[dict]:
         block = corpus.take(max(5_000, target - depth))  # a smaller block times the turn, not the reading
         messages.append({"role": "user", "content": f"Part {len(rows) + 1} of the files:\n\n{block}\n\n"
                                                     "In one short sentence, what is this part about?"})
-        ttft, _, prompt, n, answer = chat(url, model, messages, 40)
+        ttft, _, prompt, n, answer = chat(url, model, messages, SENTENCE)
         new = prompt - depth
         corpus.per_token = 0.97 * len(block) / new  # a little short: the last step must fit
         messages.append({"role": "assistant", "content": answer or "Noted."})
         tgs = []
         for task in tasks(len(rows), seed):
-            messages.append({"role": "user", "content": task})
-            _, tg, _, _, answer = chat(url, model, messages, 300, 0.6)
-            messages.append({"role": "assistant", "content": answer or "Noted."})
-            tgs.append(tg)
+            _, tg, _, n, _ = chat(url, model, messages + [{"role": "user", "content": task}], 300, 0.6)
+            tgs.append(tg if n >= 50 else float("nan"))  # a few tokens give no speed
         messages.append({"role": "user", "content": corpus.take(1000) + "\n\nIn one short sentence, what is this?"})
-        turn, _, prompt2, n2, answer2 = chat(url, model, messages, 40)
+        turn, _, prompt2, n2, answer2 = chat(url, model, messages, SENTENCE)
         messages.append({"role": "assistant", "content": answer2 or "Noted."})
         depth = prompt2 + (n2 if answer2 else 0)
-        rows.append({"depth": prompt, "tgs": tgs, "pp": new / ttft, "new": new, "turn": turn})
+        rows.append({"depth": prompt, "tgs": tgs, "pp": new / ttft if new >= 4_000 else float("nan"), "new": new, "turn": turn})
         print(f"  depth {prompt / 1000:6.1f}k  TG {' / '.join(f'{t:.1f}' for t in tgs)} tok/s  PP {new / ttft:6.0f} tok/s "
               f"({new} new)  agent turn {turn:.2f} s", flush=True)
     return rows
@@ -161,8 +162,9 @@ def main() -> None:
     print(f"\n{a.label + ': ' if a.label else ''}median of {a.passes} pass(es)\n")
     print("| Depth | TG (tok/s) | PP of the new block (tok/s) | Agent turn (s) |\n|---:|---:|---:|---:|")
     for i in range(len(targets)):
-        col = lambda k: statistics.median(p[i][k] for p in passes)
-        tg = statistics.median([t for p in passes for t in p[i]["tgs"] if t == t] or [float("nan")])  # t != t: one token, no speed
+        known = lambda values: statistics.median([v for v in values if v == v] or [float("nan")])  # v != v: too short to time
+        col = lambda k: known(p[i][k] for p in passes)
+        tg = known(t for p in passes for t in p[i]["tgs"])
         print(f"| {col('depth') / 1000:.1f}k | {tg:.1f} | {col('pp'):.0f} | {col('turn'):.2f} |")
 
 
