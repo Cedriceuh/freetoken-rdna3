@@ -67,6 +67,8 @@ class ServerArgs(SchedulerConfig):
     # prompt_tokens_details.cached_tokens, Anthropic cache_read_input_tokens, Responses
     # input_tokens_details.cached_tokens). Mirrors sglang's --enable-cache-report.
     enable_cache_report: bool = False
+    # URL of a second server of the same model, on another card: a request that would wait here goes there when it has fewer
+    peer: str | None = None
     # Attach llama.cpp's per-request `timings` object to OpenAI chat/completions and
     # Responses responses (plus queue_ms and, under speculative decoding, draft_n /
     # draft_n_accepted). Opt-in like vLLM's --enable-per-request-metrics.
@@ -437,6 +439,14 @@ def parse_args(
         help="Require this key on every route except /health, sent as "
         "'Authorization: Bearer <key>' or 'x-api-key: <key>'. Defaults to $FREETOKEN_API_KEY; "
         "unset serves without authentication.",
+    )
+
+    parser.add_argument(
+        "--peer",
+        metavar="URL",
+        default=ServerArgs.peer,
+        help="Another server of the same model, usually one card each (http://127.0.0.1:1236): a request that would wait "
+        "here (--max-running-requests already in progress) is answered by it when it has fewer. Give each server the other's address.",
     )
 
     parser.add_argument(

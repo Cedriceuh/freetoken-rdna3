@@ -106,15 +106,18 @@ __device__ __forceinline__ uint32_t expert_activation(float x0, float x1, float 
 
 // PER_ROW: the routes that share a row of activations. ACTIVATE: the first projection, its output is the second one's
 // fp16 input; otherwise the bf16 projection.
+// PLACED: the rows between the two projections lie in the order of the sorted ids, not of the routes.
 // AHEAD: the weights are read 32 * AHEAD inputs at a time. A row's cache line is gone from the cache at the next turn, so
 // more is better, until its registers leave too few waves. 2 or 4.
-template <int PER_ROW, bool ACTIVATE, int AHEAD>
+template <int PER_ROW, bool ACTIVATE, int AHEAD, bool PLACED>
 __global__ void __launch_bounds__(kExpertThreads) expert_gemm_kernel(
     const uint16_t* a, int64_t stride_a, const uint8_t* packed, const uint8_t* scale, uint16_t* out, int64_t stride_out,
-    const int32_t* sorted_ids, const int32_t* block_rows, const int32_t* padded, int n_out, int k_in, int routes, float clamp) {
-    const int first = blockIdx.y * kExpertRows, column = (blockIdx.x * kExpertThreads + threadIdx.x) * kExpertColumns;
+    const int32_t* sorted_ids, const int32_t* block_rows, const int32_t* padded, int n_out, int k_in, int routes, float clamp,
+    int start) {
+    const int row = blockIdx.y * kExpertRows, first = start * kExpertRows + row;
+    const int column = (blockIdx.x * kExpertThreads + threadIdx.x) * kExpertColumns;
     if (first >= *(expert_ints)padded || column >= n_out) return;
-    const int64_t bank = static_cast<int64_t>(((expert_ints)block_rows)[blockIdx.y]) * n_out + column;
+    const int64_t bank = static_cast<int64_t>(((expert_ints)block_rows)[start + blockIdx.y]) * n_out + column;
     const uint8_t* weights = packed + bank * (k_in / 2);
     const uint8_t* scales = scale + bank * (k_in / 32);
     const expert_ints ids = (expert_ints)sorted_ids + first;
@@ -154,7 +157,8 @@ __global__ void __launch_bounds__(kExpertThreads) expert_gemm_kernel(
                 uint32_t at[8];
 #pragma unroll
                 for (int g = 0; g < 8; ++g)
-                    at[g] = (ids[m + g] < routes ? static_cast<uint32_t>(ids[m + g] / PER_ROW) : 0u) * row_bytes + (k2 + part * 32) * 2;
+                    at[g] = (ids[m + g] >= routes ? 0u : PLACED && !ACTIVATE ? static_cast<uint32_t>(row + m + g)
+                                                                             : static_cast<uint32_t>(ids[m + g] / PER_ROW)) * row_bytes + (k2 + part * 32) * 2;
                 expert_u32v x0, x1;
                 asm(EXPERT_CORE
                     : "=&{s[32:63]}"(x0), "=&{s[64:95]}"(x1), "={v[40:71]}"(low), "={v[72:103]}"(high)
@@ -170,7 +174,7 @@ __global__ void __launch_bounds__(kExpertThreads) expert_gemm_kernel(
         if (r >= routes) break;
         const float y0 = (m < 16 ? low[2 * m % 32] : high[2 * m % 32]) * unbias;
         const float y1 = (m < 16 ? low[2 * m % 32 + 1] : high[2 * m % 32 + 1]) * unbias;
-        uint32_t* to = reinterpret_cast<uint32_t*>(out + r * stride_out + column);
+        uint32_t* to = reinterpret_cast<uint32_t*>(out + (PLACED && ACTIVATE ? row + m : r) * stride_out + column);
         *to = ACTIVATE ? expert_activation(y0, y1, clamp) : expert_bf16(y0) | static_cast<uint32_t>(expert_bf16(y1)) << 16;
     }
 }
@@ -210,7 +214,7 @@ __global__ void __launch_bounds__(kCombineThreads) expert_combine_kernel(
 struct ExpertGemm {
     static void run(tvm::ffi::TensorView a, tvm::ffi::TensorView packed, tvm::ffi::TensorView scale, tvm::ffi::TensorView out,
                     tvm::ffi::TensorView sorted_ids, tvm::ffi::TensorView block_rows, tvm::ffi::TensorView padded,
-                    float clamp) {
+                    float clamp, int placed, int start) {
         using namespace host;
         auto device = SymbolicDevice{};
         auto A = SymbolicSize{"activation rows"};
@@ -234,25 +238,31 @@ struct ExpertGemm {
         TensorMatcher({E}).with_dtype<int32_t>().with_device<kDLCUDA, kDLROCM>(device).verify(sorted_ids);
         TensorMatcher({B}).with_dtype<int32_t>().with_device<kDLCUDA, kDLROCM>(device).verify(block_rows);
         TensorMatcher({One}).with_dtype<int32_t>().with_device<kDLCUDA, kDLROCM>(device).verify(padded);
-        const bool ten = R.unwrap() == A.unwrap() * 10;  // the first projection reads a token's row for its ten routes
-        RuntimeCheck(ten || R.unwrap() == A.unwrap(), "expert GEMM: ten routes a row, or one");
+        // the first projection reads a token's row for its ten routes; placed: the chunk's routes, and one side has a row for each
+        // sorted id of the blocks from `start` on
+        const int64_t routes = placed > 0 ? placed : R.unwrap();
+        const bool ten = routes == A.unwrap() * 10 && (placed == 0 || od.unwrap().code == kDLFloat);
+        const int64_t rows = placed > 0 ? (ten ? R.unwrap() : A.unwrap()) : E.unwrap();
+        RuntimeCheck(placed > 0 ? rows % kExpertRows == 0 && start >= 0 && start * kExpertRows + rows <= E.unwrap() && (ten || R.unwrap() == routes)
+                                : start == 0 && (ten || R.unwrap() == A.unwrap()), "expert GEMM: ten routes a row, or one");
         RuntimeCheck(ad.unwrap().code == kDLFloat && ad.unwrap().bits == 16 && od.unwrap().bits == 16 &&
                          od.unwrap().code == (ten ? kDLFloat : kDLBfloat),
                      "expert GEMM: fp16 activations; fp16 then bf16 outputs");
         const int k = static_cast<int>(K.unwrap()), n = static_cast<int>(N.unwrap());
         RuntimeCheck(KB.unwrap() * 2 == k && KS.unwrap() * 32 == k && k % 64 == 0 && n % 64 == 0 && os.unwrap() % 2 == 0, "expert GEMM: tile");
-        RuntimeCheck(R.unwrap() % A.unwrap() == 0 && E.unwrap() <= B.unwrap() * kExpertRows, "expert GEMM: routes");
+        RuntimeCheck(E.unwrap() <= B.unwrap() * kExpertRows, "expert GEMM: routes");
         constexpr int kWide = kExpertThreads * kExpertColumns;
-        const dim3 grid((n + kWide - 1) / kWide, static_cast<int>(E.unwrap() / kExpertRows));
+        const dim3 grid((n + kWide - 1) / kWide, static_cast<int>(rows / kExpertRows));
         auto launch = LaunchKernel(grid, kExpertThreads, device.unwrap());
         auto go = [&](auto kernel) {
             launch(kernel, static_cast<const uint16_t*>(a.data_ptr()), static_cast<int64_t>(as.unwrap()),
                    static_cast<const uint8_t*>(packed.data_ptr()), static_cast<const uint8_t*>(scale.data_ptr()),
                    static_cast<uint16_t*>(out.data_ptr()), static_cast<int64_t>(os.unwrap()),
                    static_cast<const int32_t*>(sorted_ids.data_ptr()), static_cast<const int32_t*>(block_rows.data_ptr()),
-                   static_cast<const int32_t*>(padded.data_ptr()), n, k, static_cast<int>(R.unwrap()), clamp);
+                   static_cast<const int32_t*>(padded.data_ptr()), n, k, static_cast<int>(routes), clamp, start);
         };
-        ten ? go(expert_gemm_kernel<10, true, 2>) : go(expert_gemm_kernel<1, false, 4>);
+        if (placed > 0) ten ? go(expert_gemm_kernel<10, true, 2, true>) : go(expert_gemm_kernel<1, false, 4, true>);
+        else ten ? go(expert_gemm_kernel<10, true, 2, false>) : go(expert_gemm_kernel<1, false, 4, false>);
     }
 
     static void combine(tvm::ffi::TensorView y, tvm::ffi::TensorView weights, tvm::ffi::TensorView out) {

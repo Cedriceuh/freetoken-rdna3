@@ -12,7 +12,7 @@ from typing import Any, Dict
 
 import torch
 
-from freetoken.kernel import moe_sum_reduce_triton, nvfp4_grouped, nvfp4_moe, nvfp4_prompt
+from freetoken.kernel import moe_sum_reduce_triton, nvfp4_grouped, nvfp4_moe, nvfp4_prompt, prompt_plan
 from freetoken.kernel.backend import is_flashinfer_installed
 from freetoken.kernel.no_spill import ENABLED as NO_SPILL
 from freetoken.kernel.triton.nvfp4_act_quant import quantize_nvfp4
@@ -324,7 +324,11 @@ def fused_experts_nvfp4(
     native = (nvfp4_prompt.ENABLED and nvfp4_prompt.supports(hidden_states, gate_up_packed, gate_up_scale)
               and nvfp4_prompt.supports(hidden_states, down_packed, down_scale))
     if native:
-        parts_up = parts_down = ((slots(moe_align_block_size(topk_ids, nvfp4_prompt.BLOCK, num_experts)), None),)
+        if prompt_plan.takes_align(topk_ids, num_experts):
+            aligned = prompt_plan.align(topk_ids, nvfp4_prompt.BLOCK, slot_map)
+        else:
+            aligned = slots(moe_align_block_size(topk_ids, nvfp4_prompt.BLOCK, num_experts))
+        parts_up = parts_down = ((aligned, None),)
     elif NVFP4_PREFILL_TUNED and num_experts <= 256:
         rows, ups, downs = _few_experts_tiles(M)
         aligned = ([slots(moe_align_block_size(topk_ids, rows[0], num_experts))] if len(rows) == 1

@@ -10,7 +10,8 @@ encodes the text between them, and each such piece is encoded on its own. The to
 token that strips no whitespace therefore depend only on the text up to it, and the tokens after it only on the text
 after it. :class:`PromptPrefixCache` keeps the last prompts it encoded and, for a new prompt, finds the longest common
 prefix with one of them, takes that prompt's tokens up to the last cut token (``<|im_start|>``-like) inside the shared
-part and encodes only the rest: the same tokens as encoding the whole prompt.
+part and encodes only the rest: the same tokens as encoding the whole prompt. A template without a turn-start token is cut
+after its turn ends (Mistral's ``[/INST]``, ``[/TOOL_RESULTS]`` and ``</s>``).
 
 FREETOKEN_TOKENIZE_PREFIX_CACHE=n: keep the last n prompts (default 32, a few MiB each at most: agents with sub-agents
 hold more conversations than the server runs at once, and one more than n encodes every prompt whole again; 0 = off).
@@ -20,6 +21,7 @@ FREETOKEN_TOKENIZE_PREFIX_CHECK=1: also encode every prompt whole, log a mismatc
 from __future__ import annotations
 
 import os
+import re
 import threading
 from collections import OrderedDict
 from typing import List
@@ -33,7 +35,9 @@ _ENTRIES = int(os.environ.get("FREETOKEN_TOKENIZE_PREFIX_CACHE", "32"))
 _CHECK = os.environ.get("FREETOKEN_TOKENIZE_PREFIX_CHECK", "0") == "1"
 # prompts shorter than this are encoded whole and not kept (the encode costs well under a millisecond)
 _MIN_CHARS = 16384
-_CUT_CANDIDATES = ("<|im_start|>", "<|start_header_id|>", "<|turn_start|>", "<start_of_turn>")
+# the added tokens at the turns' boundaries, by family of templates; the last one is Mistral's
+_CUT_FAMILIES = (("<|im_start|>",), ("<|start_header_id|>",), ("<|turn_start|>",), ("<start_of_turn>",),
+                 ("[/INST]", "[/TOOL_RESULTS]", "</s>"))
 _PROBES = ("a", " a", "  a", "\n", "\n\nx", "user\nhello world", "assistant\n<think>\n\n</think>\n\n", "123 456",
            "́e", "̸x", "é", "日本語", "  \t\n x", "<|im_end|>\n", "'s", "", " ")
 
@@ -73,7 +77,7 @@ class PromptPrefixCache:
         self.entries = entries
         self._cache: OrderedDict[int, _Entry] = OrderedDict()
         self._next = 0
-        self.cut, self.cut_id = None, None
+        self.cuts: dict[str, int] = {}  # the cut tokens' texts and ids
         self.usable = entries > 0 and self._pick_cut()
         self._lock = threading.Lock()  # the frontend's count_tokens runs tokenize in worker threads
         self.reused = 0  # tokens the last encode took from a cached prompt
@@ -86,32 +90,37 @@ class PromptPrefixCache:
         if not getattr(tok, "is_fast", False) or getattr(tok, "split_special_tokens", False):
             return False
         added = getattr(tok, "added_tokens_decoder", None) or {}
-        for cand in _CUT_CANDIDATES:
-            hit = [(i, t) for i, t in added.items() if getattr(t, "content", None) == cand]
-            if len(hit) != 1:
-                continue
-            i, t = hit[0]
-            if t.lstrip or t.rstrip or t.single_word or t.normalized:
-                continue
-            # no other added token may contain the cut text (it would win the match), and the split must hold on the
-            # probes: encode(a + cut + b) == encode(a + cut) + encode(b)
-            if any(cand in getattr(o, "content", "") and j != i for j, o in added.items()):
-                continue
-            if all(self._encode(a + cand + b) == self._encode(a + cand) + self._encode(b)
-                   for a in _PROBES for b in _PROBES):
-                self.cut, self.cut_id = cand, i
+        for family in _CUT_FAMILIES:
+            ids = [self._cut_id(cand, added) for cand in family]
+            if None not in ids:
+                self.cuts = dict(zip(family, ids))
+                self._cut_re = re.compile("|".join(re.escape(c) for c in family))
+                self._cut_ids = torch.tensor(ids, dtype=torch.int32)
                 return True
         return False
 
-    def _entry(self, text: str, ids: torch.Tensor) -> _Entry | None:
-        char_ends, pos = [], text.find(self.cut)
-        while pos >= 0:
-            char_ends.append(pos + len(self.cut))
-            pos = text.find(self.cut, pos + 1)
-        tok_ends = ((ids == self.cut_id).nonzero().view(-1) + 1).tolist()
-        if len(tok_ends) != len(char_ends):  # the cut text did not always become the cut token: keep nothing
+    def _cut_id(self, cand: str, added: dict) -> int | None:
+        """The id of the added token ``cand`` when a prompt can be cut after it, else None."""
+        hit = [(i, t) for i, t in added.items() if getattr(t, "content", None) == cand]
+        if len(hit) != 1:
             return None
-        return _Entry(text, ids, char_ends, tok_ends)
+        i, t = hit[0]
+        if t.lstrip or t.rstrip or t.single_word or t.normalized:
+            return None
+        # no other added token may contain the cut text (it would win the match), and the split must hold on the
+        # probes: encode(a + cut + b) == encode(a + cut) + encode(b)
+        if any(cand in getattr(o, "content", "") and j != i for j, o in added.items()):
+            return None
+        holds = all(self._encode(a + cand + b) == self._encode(a + cand) + self._encode(b)
+                    for a in _PROBES for b in _PROBES)
+        return i if holds else None
+
+    def _entry(self, text: str, ids: torch.Tensor) -> _Entry | None:
+        found = [(m.end(), self.cuts[m.group()]) for m in self._cut_re.finditer(text)]
+        at = torch.isin(ids, self._cut_ids).nonzero().view(-1)
+        if ids[at].tolist() != [i for _, i in found]:  # a cut text did not become its token: keep nothing
+            return None
+        return _Entry(text, ids, [end for end, _ in found], (at + 1).tolist())
 
     def encode(self, text: str) -> torch.Tensor:
         """``tokenizer.encode(text, add_special_tokens=False)`` as an int32 vector."""

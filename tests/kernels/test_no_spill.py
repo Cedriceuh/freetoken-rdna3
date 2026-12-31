@@ -142,7 +142,7 @@ def test_kernels_need_no_scratch_memory(tmp_path, code, kernels):
                                                     ("gdn_step", 2, "_module"), ("moe_front", 2, "_module"),
                                                     ("nvfp4_grouped", 2, "_module"), ("host_allreduce", 1, "_chain"),
                                                     ("gdn_delta", 3, "_module"), ("prompt_attention", 2, "_module"), ("packed_gemm", 3, "_module"),
-                                                    ("vit_packed", 2, "_module"), ("hc_prompt", 1, "_module"), ("nvfp4_prompt", 7, "_module")])
+                                                    ("vit_packed", 2, "_module"), ("hc_prompt", 1, "_module"), ("nvfp4_prompt", 7, "_module"), ("prompt_plan", 2, "_module")])
 def test_native_kernels_need_no_scratch_memory(tmp_path, monkeypatch, module, kernels, build):
     """Mistral's indexer scores, Qwen4's attention and fused decode kernels, decider-4b's prompt and tower kernels, built for gfx1100
     without a GPU."""

@@ -19,6 +19,7 @@ from freetoken.distributed import DistributedCommunicator, get_tp_info
 from freetoken.distributed.split import intermediate_partition, shared_intermediate_partition
 from freetoken.moe import prefill_hooks
 from freetoken.utils import side_stream
+from freetoken.layers.moe import voted_experts
 from freetoken.layers import (
     BaseOP,
     LinearColParallelMerged,
@@ -34,6 +35,14 @@ if TYPE_CHECKING:
 # with FREETOKEN_MISTRAL_FUSED: a decode step routes a block's experts before its mixer, whose first launch also copies the
 # missing ones from host memory (0: routed after the mixer, copied by the expert GEMVs)
 _EARLY_ROUTE = os.environ.get("FREETOKEN_MISTRAL_EARLY_ROUTE", "1") != "0"
+# FREETOKEN_MISTRAL_PROMPT_EARLY: the same for a prompt chunk that reads its experts from the slot cache. The missing ones,
+# then those the next block's router names on this block's input, cross on the copy stream under the mixer and the shared
+# expert (0: copied after the mixer, with nothing beside them). Only copies: the same bits
+_EARLY_PROMPT = os.environ.get("FREETOKEN_MISTRAL_PROMPT_EARLY", "1") != "0"
+_PREDICT = os.environ.get("FREETOKEN_PREFILL_PREDICT", "1") == "1"
+_MIN_VOTES = os.environ.get("FREETOKEN_PREFILL_PREDICT_MIN_VOTES", "auto")
+_PROMPT_VOTES = 4 if _MIN_VOTES == "auto" else int(_MIN_VOTES)  # on two cards, 2: +1-2 % from 126 tokens on; 8: +5 % at 46
+_MOE_BLOCKS: dict[int, "Mistral5MoE"] = {}  # expert bank index -> block of the main model
 _AR_OVERLAP = os.environ.get("FREETOKEN_MISTRAL_AR_OVERLAP", "1") != "0"  # SideReduce
 # with it and FREETOKEN_INT8_DENSE: the missing experts cross on the copy engine, driven by a host thread, while the mixer
 # and the shared expert run
@@ -564,6 +573,8 @@ class Mistral5MoE(Mistral5Router):
                     config, args.moe_bank_index(layer_id),
                     prefix=f"{prefix}.experts",
                 )
+                if shortcut_reader:
+                    _MOE_BLOCKS[self.experts.layer_id] = self
 
     _merged: torch.Tensor | None = None
 
@@ -594,6 +605,33 @@ class Mistral5MoE(Mistral5Router):
         routed = self.route_latent(x)
         plan = self.experts.admit(routed[2])
         return (routed, plan)
+
+    def admit_prompt(self, x: torch.Tensor, streams: torch.Tensor):
+        """A prompt chunk read from the slot cache, before the mixer: (weights, ids, latent, slot map), its missing experts
+        queued on the copy stream; None for the other paths."""
+        experts = self.experts
+        if (not _EARLY_PROMPT or experts is None or not experts.prefill_cached(x.shape[0])
+                or not experts.offload_cache.can_copy_async_prefill(experts.layer_id)):
+            return None
+        cache = experts.offload_cache
+        _, weights, ids, latent = self.route_latent(x)
+        ids, predicted = ids.to(torch.int32).contiguous(), None
+        nxt = _MOE_BLOCKS.get(experts.layer_id + 1) if _PREDICT and not cache.prefill_all_resident else None
+        if nxt is not None:
+            guess = nxt.route(nxt.read_routed(streams))[2]
+            predicted = (nxt.experts.layer_id, voted_experts(guess.to(torch.int64), self.num_experts, _PROMPT_VOTES))
+            cache.prefetch_dma = False  # a batch on the copy engine holds back the next mixer's exchange between the cards
+        if experts.layer_id == 0:
+            cache.drain_prefill_prefetch()
+        slot_map = cache.ensure_prefill_routed(experts.layer_id, ids, predicted, async_copy=True)
+        return weights.contiguous(), ids, latent.to(torch.bfloat16), slot_map
+
+    def forward_prompt(self, ffn_input: torch.Tensor, admitted) -> tuple[torch.Tensor, torch.Tensor]:
+        """After the mixer: (routed output, shared output) of ``admit_prompt``'s chunk."""
+        weights, ids, latent, slot_map = admitted
+        shared = self.shared_experts.forward(ffn_input)
+        combined = self.experts.prefill_finish(latent, weights, ids, slot_map).to(torch.bfloat16)
+        return linear_bf16(self.routed_expert_norm.forward(combined), weight_of(self.routed_expert_up_proj)), shared
 
     def forward_overlapped(self, routed_normed: torch.Tensor, side: SideReduce, between) -> torch.Tensor:
         """A prompt chunk's routed branch; ``between()`` queues other work once the experts' first projection is queued."""

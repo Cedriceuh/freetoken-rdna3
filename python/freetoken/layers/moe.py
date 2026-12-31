@@ -48,6 +48,16 @@ PREFILL_CACHED_DEFAULT = 1280
 _HITS_IN_PLACE = os.getenv("FREETOKEN_PREFILL_HITS_IN_PLACE", os.getenv("FREETOKEN_MISTRAL_FUSED", "0")) == "1"
 
 
+def voted_experts(predicted: torch.Tensor, num_experts: int, min_votes: int) -> torch.Tensor:
+    """The expert ids at least ``min_votes`` rows of ``predicted`` (int64) name, as one id a row (the most named one in
+    the places of the others, so the shape stays fixed and nothing syncs)."""
+    flat = predicted.reshape(-1)
+    # index_add_, not bincount: CUDA's bincount reads the min and max back to the host
+    votes = torch.zeros(num_experts, dtype=torch.int64, device=flat.device).index_add_(0, flat, torch.ones_like(flat))
+    ids = torch.arange(num_experts, device=votes.device)
+    return torch.where(votes >= min_votes, ids, votes.argmax()).view(-1, 1)
+
+
 def prefill_cached_limit(experts) -> int:
     """The longest prefill chunk ``experts`` (a MoE layer) may read through the slot cache: FREETOKEN_PREFILL_CACHED_MAX
     when set; else, for the layers whose model predicts the next layer's experts, the expert kernel's own

@@ -27,6 +27,26 @@ if TYPE_CHECKING:
 # a quarter of the bytes of the two partial sums, and each runs the whole output projection: 75 MiB of weights more a card
 _GATHER = os.environ.get("FREETOKEN_GDP_GATHER", "1") != "0"
 _GATHER_MIN_ROWS = 1024
+# FREETOKEN_GDP_PIECE: tokens a prompt chunk's recurrence takes at a time; 0: the whole chunk. A multiple of 64, as the
+# positions whose states are kept: the conv rows kept with one are then in its piece
+_PIECE = int(os.environ.get("FREETOKEN_GDP_PIECE", "4096")) & ~63
+
+
+def gdp_pieces(bounds: list, size: int) -> list:
+    """The sequences' rows ``bounds`` [start, end) as pieces (first sequence, end, start, end) of about ``size`` rows: whole
+    sequences together, or a part of one, cut at multiples of ``size`` from its start."""
+    if size <= 0:
+        return [(0, len(bounds), bounds[0][0], bounds[-1][1])]
+    pieces, i = [], 0
+    while i < len(bounds):
+        lo, hi = bounds[i]
+        cuts = [*range(lo, max(hi - size // 2, lo + 1), size), hi]
+        j = i + 1
+        while len(cuts) == 2 and j < len(bounds) and bounds[j][1] - lo <= size:
+            cuts[1], j = bounds[j][1], j + 1
+        pieces += [(i, j, a, b) for a, b in zip(cuts, cuts[1:])]
+        i = j
+    return pieces
 
 
 class _ConvWeight2d(BaseOP):
@@ -309,18 +329,51 @@ class Mistral5GDP(BaseOP):
 
     def _prefill_fused(self, x, state, conv_state, indices, cu_seqlens, has_initial_state, bounds, snap_tokens,
                        snap_state, track_conv, track_dst, track_conv_src) -> torch.Tensor:
-        """FREETOKEN_MISTRAL_FUSED prefill: one projection, the token-major conv, the recurrence with read-ahead. The
-        sequence bounds and the snapshot positions come from the host. With ``o_proj.defer_all_reduce``: the partial sum,
-        or this rank's heads [total, local_gate_dim] (_GATHER)."""
-        from freetoken.kernel.triton.causal_conv1d_triton import causal_conv1d_varlen_rows
+        """FREETOKEN_MISTRAL_FUSED prefill, a few thousand tokens at a time: the states carry from one piece to the next, the
+        buffers do not grow with the chunk. The sequence bounds and the snapshot positions come from the host. With
+        ``o_proj.defer_all_reduce``: the partial sum, or this rank's heads [total, local_gate_dim] (_GATHER)."""
         from freetoken.kernel.triton.mistral5_fused import as_bf16
+
+        pieces, heads, weight = gdp_pieces(bounds, _PIECE), None, as_bf16(self._merged)
+        if has_initial_state is None:
+            has_initial_state = torch.zeros(indices.numel(), dtype=torch.bool, device=x.device)
+        for first, end, lo, hi in pieces:
+            skip = lo - bounds[first][0]  # tokens of a cut sequence read by the pieces before
+            snaps = [(row, seq - first, n - skip) for row, (seq, n) in enumerate(snap_tokens)
+                     if first <= seq < end and (end - first > 1 or 0 < n - skip <= hi - lo)]
+            track = {}
+            if snaps and track_conv is not None:
+                rows = slice(snaps[0][0], snaps[-1][0] + 1)
+                track = dict(snap_state=snap_state, track_conv=track_conv, track_dst=track_dst[rows],
+                             track_conv_src=track_conv_src[rows] - lo)
+            if len(pieces) == 1:
+                lens = cu_seqlens
+            elif end - first > 1:
+                lens = cu_seqlens[first:end + 1] - lo
+            else:
+                lens = torch.zeros(2, dtype=torch.int32, device=x.device)
+                lens[1:].fill_(hi - lo)
+            part = self._prefill_piece(
+                x[lo:hi], weight, state, conv_state, indices[first:end], lens,
+                has_initial_state[first:end] if skip == 0 else torch.ones(1, dtype=torch.bool, device=x.device),
+                [(max(a, lo) - lo, min(b, hi) - lo) for a, b in bounds[first:end]], [(seq, n) for _, seq, n in snaps], **track)
+            if len(pieces) == 1:
+                heads = part
+                break
+            if heads is None:
+                heads = torch.empty((x.shape[0], part.shape[1]), dtype=part.dtype, device=part.device)
+            heads[lo:hi] = part
+        return self._output(heads)
+
+    def _prefill_piece(self, x, weight, state, conv_state, indices, cu_seqlens, has_initial_state, bounds, snap_tokens,
+                       snap_state=None, track_conv=None, track_dst=None, track_conv_src=None) -> torch.Tensor:
+        """One projection, the token-major conv, the recurrence with read-ahead -> the normed heads."""
+        from freetoken.kernel.triton.causal_conv1d_triton import causal_conv1d_varlen_rows
         from freetoken.kernel.triton.mistral5_prefill import gdp_prefill
 
         total = x.shape[0]
         raw, gate, decay_logits, beta_logits = torch.split(
-            F.linear(x, as_bf16(self._merged)), self._merged_cuts, dim=-1)
-        if has_initial_state is None:
-            has_initial_state = torch.zeros(indices.numel(), dtype=torch.bool, device=x.device)
+            F.linear(x, weight), self._merged_cuts, dim=-1)
         if track_conv is not None:
             window = raw[track_conv_src.to(torch.long)].transpose(-1, -2).contiguous()
             track_conv.index_copy_(0, track_dst.to(device=track_conv.device, dtype=torch.long),
@@ -332,7 +385,7 @@ class Mistral5GDP(BaseOP):
         core = gdp_prefill(
             mixed, self._log_decay(decay_logits).contiguous(), torch.sigmoid(beta_logits.float()).contiguous(), state,
             indices, bounds, scale=self.scale, snaps=snap_tokens, snap_state=snap_state, snap_dst=track_dst)
-        return self._output(self.o_norm.forward(core.reshape(total, self.local_gate_dim), gate.contiguous()))
+        return self.o_norm.forward(core.reshape(total, self.local_gate_dim), gate.contiguous())
 
     def _output(self, heads: torch.Tensor) -> torch.Tensor:
         """A prompt's output projection: from both ranks' heads where they are swapped, else this rank's share reduced."""

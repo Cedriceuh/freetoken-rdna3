@@ -48,6 +48,7 @@ from .anthropic_api import register_anthropic_routes
 from .accounting import AdmissionClosedError, register_accounting_routes
 from .control_api import register_control_routes
 from .openai_api import register_openai_routes
+from .peer import PeerMiddleware
 from . import request_ring
 from .access_log_filter import install_polling_access_log_filter
 from .request_logger import init as init_request_logging, log_request
@@ -1135,7 +1136,9 @@ def run_api_server(config: ServerArgs, start_backend: Callable[[], "Any"], run_s
     host = config.server_host
     port = config.server_port
 
-    install_api_key(app, config.api_key)
+    if config.peer:
+        app.add_middleware(PeerMiddleware, url=config.peer, slots=config.max_running_req, model=config.served_model_name)
+    install_api_key(app, config.api_key)  # after the peer's: outside it, a request without the key goes nowhere
     # Create/validate FREETOKEN_API_LOG_DIR and start the writer thread up front, so a
     # bad path is reported at boot rather than silently on the first request.
     install_cors(app, config.cors_origins)

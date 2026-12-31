@@ -414,6 +414,52 @@ def test_predicted_prefetch_then_fixup_keeps_every_routed_expert(async_copy, def
                 assert int(cache.id_of_slot[s]) == layer * E + e
 
 
+@cuda
+@pytest.mark.parametrize("dma", [True, False])
+def test_the_next_plan_leaves_the_running_prefetch_its_own_list(dma, monkeypatch):
+    """With ``async_copy`` a layer plans its slots while the copies predicted for it are still under way: that plan's own
+    predictions must not overwrite the list those copies are read from."""
+    from freetoken.moe import offload_cache as oc
+
+    dev = torch.device("cuda")
+    L, E, S = 4, 16, 60
+    g = torch.Generator().manual_seed(9)
+    sizes = {"gate_up_packed": (1024, 256), "gate_up_scale": (1024, 32), "gate_up_global": (4096,),
+             "down_packed": (512, 512), "down_scale": (512, 64), "down_global": (2048,)}
+    sources = {n: [torch.randint(0, 256, (E, *s), dtype=torch.uint8, generator=g).pin_memory() for _ in range(L)]
+               for n, s in sizes.items()}
+    cache = oc.OffloadMoeCache(num_layers=L, num_experts=E, cache_size=S, device=dev, quant_format="nvfp4",
+                               prefill_overlap=True, prefill_hit_d2d=True)
+    cache.set_bank_sources(sources)
+    cache.reset()
+    cache.prefetch_dma = dma
+    busy, launch = torch.randn(4096, 4096, device=dev), cache._launch_prefetch
+
+    def late(layer_id, slot_of):  # the copy stream has other work first
+        with torch.cuda.stream(cache.prefill_copy_stream):
+            for _ in range(20):
+                busy @ busy
+        launch(layer_id, slot_of)
+
+    monkeypatch.setattr(cache, "_launch_prefetch", late)
+    routed = [[0, 1, 2, 3], [4, 5, 6, 7, 8, 9], [10, 11], [1, 3, 5, 12, 14]]
+    for _ in range(2):  # the first round compiles the kernels, long enough for every copy to end
+        cache.reset()
+        got = []
+        for layer in range(L):
+            ahead = (layer + 1, torch.tensor(routed[layer + 1], device=dev).view(-1, 1)) if layer + 1 < L else None
+            ids = torch.tensor(routed[layer], dtype=torch.int32, device=dev).view(-1, 1)
+            row = cache.ensure_prefill_routed(layer, ids, ahead, async_copy=True)
+            cache.wait_prefill_fix()
+            slots = row[ids.view(-1).long()].long()
+            got.append({n: cache.bank_caches[n][slots] for n in sizes})  # what the layer's GEMMs read
+            cache.demote_prefill_slots()
+        torch.cuda.synchronize()
+    for layer in range(L):
+        for n in sizes:
+            assert torch.equal(got[layer][n].cpu().view(torch.uint8), sources[n][layer][routed[layer]].view(torch.uint8)), (layer, n)
+
+
 def test_path_is_decided_once_per_forward_for_every_layer(monkeypatch):
     """The first MoE layer decides from the chunk length; later layers, the MTP head's (one row a request) included,
     follow it: after a full-layer chunk the last layer has queued the head's experts into a double buffer."""

@@ -33,6 +33,8 @@ from freetoken.moe.fused import blocks_to_slots, moe_align_block_size
 from freetoken.moe.fused_ds_fp4 import _grouped_decode
 
 _HIP_EXPERTS = os.getenv("FREETOKEN_MISTRAL_HIP_EXPERTS", "1") != "0"
+# the routes between the two projections, MiB at a time whatever the chunk; 0: all of them
+_PART_MIB = float(os.getenv("FREETOKEN_MISTRAL_EXPERT_PART_MIB", "320"))
 
 # Bank role names for the unified offload cache (Mistral's iter_expert_pieces roles).
 MISTRAL_MXFP4_BANK_SCHEMA = ("w1", "w1_scale", "w2", "w2_scale")
@@ -215,14 +217,32 @@ def routed_experts_mistral_fp4_prefill(
         from freetoken.kernel.mistral5_experts import ROWS, expert_combine, expert_gemm
 
         cfg["BLOCK_SIZE_M"] = ROWS
-    sorted_ids, expert_ids, ntpp = moe_align_block_size(slots.contiguous(), cfg["BLOCK_SIZE_M"], num_rows)
+    bm = cfg["BLOCK_SIZE_M"]
+    sorted_ids, expert_ids, ntpp = moe_align_block_size(slots.contiguous(), bm, num_rows)
     if slot_map is not None:
         expert_ids = blocks_to_slots(expert_ids, slot_map)
     tw = topk_weights.reshape(-1).contiguous()
     xq = mxfp8_roundtrip(x, act_block, dtype=torch.float16 if hip else None)
-    h = torch.empty((T, top_k, i_local), dtype=xq.dtype, device=x.device)
     between, prefill_hooks.BETWEEN[0] = prefill_hooks.BETWEEN[0], None
-    blocks, bm = [(sorted_ids, expert_ids, ntpp)], cfg["BLOCK_SIZE_M"]
+    if hip and _PART_MIB > 0:
+        size = max(1, int(_PART_MIB * 2**20) // (bm * i_local * 2))
+        y = torch.empty((routes, latent), dtype=torch.bfloat16, device=x.device)
+        blocks = sorted_ids.numel() // bm
+        # the caller's work (an all-reduce of the other branch) goes after a third of the blocks
+        cut = max(1, routes * 13 // (40 * bm)) if between is not None else 0
+        bounds = [*range(0, cut, size), *range(cut, blocks, size), blocks]
+        h = torch.empty((min(size, blocks) * bm, i_local), dtype=xq.dtype, device=x.device)
+        part = sorted_ids, expert_ids, ntpp
+        for at, to in zip(bounds, bounds[1:]):
+            if between is not None and at == cut:
+                between()
+            acts = h[:(to - at) * bm]
+            expert_gemm(xq, w1_packed, w1_scale.view(torch.uint8), acts, *part, clamp_scale, placed=routes, start=at)
+            expert_gemm(acts, w2_packed, w2_scale.view(torch.uint8), y, *part, placed=routes, start=at)
+        combined = expert_combine(y.view(T, top_k, latent), topk_weights.float().contiguous())
+        return comm.all_reduce(combined) if comm is not None else combined
+    h = torch.empty((T, top_k, i_local), dtype=xq.dtype, device=x.device)
+    blocks = [(sorted_ids, expert_ids, ntpp)]
     if between is not None:
         # two thirds of the blocks, the caller's work, the others: its all-reduce ends before the second projection
         cut = routes * 13 // (20 * bm)

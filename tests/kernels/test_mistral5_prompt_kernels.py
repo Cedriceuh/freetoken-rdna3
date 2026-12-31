@@ -90,6 +90,24 @@ def test_hip_experts_keep_their_bits_from_cache_slots_and_around_other_work(inne
     assert torch.equal(got, want)
 
 
+@pytest.mark.parametrize("inner", [2240, 4096])
+def test_hip_experts_by_parts_of_the_chunk_have_the_bits_of_the_whole(inner, monkeypatch):
+    from freetoken.moe import fused_mistral_fp4 as experts, prefill_hooks
+
+    monkeypatch.setenv("FREETOKEN_MISTRAL_FUSED", "1")
+    monkeypatch.setattr(experts, "_HIP_EXPERTS", True)
+    banks, x, slots, weights = _expert_case(inner, 500)
+    got = {}
+    for part in (0, 0.2, 2, 13, 320):
+        monkeypatch.setattr(experts, "_PART_MIB", part)
+        got[part] = experts.routed_experts_mistral_fp4_prefill(x, slots, weights, *banks, clamp_scale=CLAMP, num_rows=EXPERTS)
+        calls = []
+        prefill_hooks.BETWEEN[0] = lambda: calls.append(1)
+        got[part, "other work"] = experts.routed_experts_mistral_fp4_prefill(x, slots, weights, *banks, clamp_scale=CLAMP, num_rows=EXPERTS)
+        assert calls == [1] and prefill_hooks.BETWEEN[0] is None
+    assert all(torch.equal(y, got[0]) for y in got.values())
+
+
 def test_relu2_in_place_matches_the_reference():
     from freetoken.kernel.triton.mistral5_prefill import relu2_
     from freetoken.models.mistral5_nano.reference import clamped_relu2
@@ -167,6 +185,60 @@ def test_fused_prep_stores_the_reference_fp8_rows():
     assert torch.equal(got[~zero], want[:, :512][~zero]) and not (want[:, :512][zero] & 127).any()
     want_scales = want[:, 512:528].contiguous().view(torch.float32)
     assert torch.equal(torch.cat([s.view(-1, 2)[at] for s in scales], 1).cpu(), want_scales)
+
+
+def test_gdp_pieces_cover_the_sequences_in_order():
+    from freetoken.models.mistral5_nano.gdp import gdp_pieces
+
+    assert gdp_pieces([(0, 5), (5, 900)], 0) == [(0, 2, 0, 900)]
+    assert gdp_pieces([(0, 4100)], 4096) == [(0, 1, 0, 4100)]
+    assert gdp_pieces([(0, 100), (100, 4000), (4000, 14000), (14000, 14007)], 4096) == [
+        (0, 2, 0, 4000), (2, 3, 4000, 8096), (2, 3, 8096, 14000), (3, 4, 14000, 14007)]
+
+
+def test_gdp_by_pieces_of_the_chunk_has_the_bits_of_the_whole(monkeypatch):
+    from types import SimpleNamespace
+
+    from freetoken.layers import GatedRMSNorm
+    from freetoken.models.mistral5_nano import gdp
+
+    monkeypatch.setenv("FREETOKEN_MISTRAL_FUSED", "1")
+    g, heads = torch.Generator().manual_seed(9), 3
+    rows = [heads * 7 * 128 - heads * 3 * 64, heads * 64, heads, heads * 3]  # q | k | v, gate, decay, beta
+
+    def rand(*shape, scale=1.0, dtype=torch.float32):
+        return (torch.randn(*shape, generator=g) * scale).to("cuda", dtype)
+
+    layer = gdp.Mistral5GDP.__new__(gdp.Mistral5GDP)
+    layer.scale, layer.local_gate_dim, layer._merged_cuts = 128**-0.5, heads * 64, rows
+    layer._merged = rand(1, 1, dtype=torch.bfloat16)
+    layer.A_log, layer.dt_bias = rand(heads, scale=0.1), rand(heads, scale=0.1) - 4
+    conv = rand(rows[0], 4, scale=0.5, dtype=torch.bfloat16)
+    layer._conv_weight = lambda: conv
+    layer.o_norm = GatedRMSNorm(heads * 64, eps=1e-6, activation="silu", group_size=64, norm_before_gate=False)
+    layer.o_norm.weight = torch.ones(heads * 64, device="cuda", dtype=torch.bfloat16)
+    layer.o_proj = SimpleNamespace(forward=lambda y: y)
+
+    bounds, snaps = [(0, 300), (300, 9800), (9800, 10900), (10900, 11300)], [(1, 5120), (2, 128)]
+    # the projection looked up: the last bits of F.linear follow the row count
+    x, projected = torch.arange(bounds[-1][1], device="cuda")[:, None], rand(bounds[-1][1], sum(rows), dtype=torch.bfloat16)
+    monkeypatch.setattr(gdp, "F", SimpleNamespace(linear=lambda x, weight: projected[x[:, 0]]))
+    start = rand(6, heads, 64, 128, scale=0.1), rand(6, rows[0], 3, dtype=torch.bfloat16)
+    at = torch.stack([torch.arange(n - 3, n) + bounds[seq][0] for seq, n in snaps]).cuda()
+    got = {}
+    for size in (0, 1024, 4096):
+        monkeypatch.setattr(gdp, "_PIECE", size)
+        state, convs = start[0].clone(), start[1].clone()
+        kept, kept_conv = torch.zeros_like(state), torch.zeros_like(convs)
+        y = layer._prefill_fused(
+            x, state, convs, torch.tensor([4, 0, 5, 2], dtype=torch.int32, device="cuda"),
+            torch.tensor([0, *(hi for _, hi in bounds)], dtype=torch.int32, device="cuda"),
+            torch.tensor([True, False, True, False], device="cuda"), bounds, snaps, kept, kept_conv,
+            torch.tensor([3, 1], device="cuda"), at)
+        got[size] = y, state, convs, kept, kept_conv
+    assert got[0][3][3].any() and got[0][3][1].any()
+    for size in (1024, 4096):
+        assert [torch.equal(a, b) for a, b in zip(got[size], got[0])] == [True] * 5, size
 
 
 @pytest.mark.parametrize("rank", [0, 1])

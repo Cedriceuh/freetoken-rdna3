@@ -10,6 +10,7 @@ from freetoken.distributed import DistributedCommunicator, get_tp_info
 from freetoken.distributed.split import is_uneven, shared_intermediate_partition
 from freetoken.kernel.triton.moe_shared_gate import shared_gate_mul_add, shared_gate_sigmoid, shared_gate_sum_mul_add
 from freetoken.layers.quantization.moe.exl3 import TritonExl3MoEKernel
+from freetoken.layers.moe import voted_experts as _voted
 from freetoken.layers.quantization.moe.nvfp4 import TritonNvfp4MoEKernel
 from freetoken.moe import fused_exl3, fused_nvfp4, prefill_hooks
 from freetoken.models.qwen3_5_moe.moe import Qwen3_5MoE, _SharedExpert, silu_and_mul
@@ -45,7 +46,9 @@ _PREDICT_EXTRA = int(os.environ.get("FREETOKEN_PREFILL_PREDICT_EXTRA", "0"))
 # FREETOKEN_PREFILL_PREDICT_MIN_VOTES: copy ahead only the experts at least this many tokens' predictions name (the
 # others, when routed, go through the fix-up copy); only copies, so the same bits. "auto" (default): 2 with NVFP4
 # experts, whose short turns keep PCIe busy throughout (agent turns -6 %, one-word turns -6 %), 1 otherwise (EXL3: 1-3 %
-# slower at 2)
+# slower at 2), and 1 for a cache of at least three quarters of the experts, which leaves PCIe idle for longer than the
+# spare copies take (Qwen4-35B-A3B on a 7900 XTX, 81 % of them: first token -4 to -6 % up to 1.2k tokens; on a 7900 XT,
+# 64 %: none, and +5 % at 70 tokens)
 _PREDICT_MIN_VOTES = os.environ.get("FREETOKEN_PREFILL_PREDICT_MIN_VOTES", "auto")
 
 
@@ -59,18 +62,11 @@ def _block_tokens(kernel) -> int:
 
 def _min_votes(cache) -> int:
     if _PREDICT_MIN_VOTES == "auto":
-        return 2 if cache is not None and cache.quant_format == "nvfp4" else 1
+        few = cache is not None and 4 * cache.cache_size < 3 * cache.num_layers * cache.num_experts
+        return 2 if few and cache.quant_format == "nvfp4" else 1
     return int(_PREDICT_MIN_VOTES)
 
 
-def _voted(predicted: torch.Tensor, num_experts: int, min_votes: int) -> torch.Tensor:
-    """The expert ids at least ``min_votes`` rows of ``predicted`` name, as one id a row (the most named one in the
-    places of the others, so the shape stays fixed and nothing syncs)."""
-    flat = predicted.reshape(-1)
-    # index_add_, not bincount: CUDA's bincount reads the min and max back to the host
-    votes = torch.zeros(num_experts, dtype=torch.int64, device=flat.device).index_add_(0, flat, torch.ones_like(flat))
-    ids = torch.arange(num_experts, device=votes.device)
-    return torch.where(votes >= min_votes, ids, votes.argmax()).view(-1, 1)
 _BLOCKS: dict = {}  # MoE layer id -> block of the main model (the MTP head's is left out)
 # FREETOKEN_PREFILL_AR_OVERLAP (default 1): a prefill chunk whose routed experts run in token blocks (NVFP4 / EXL3
 # prefill blocks) finishes each block's rows (the fused epilogue, with the whole chunk's warps) and starts their

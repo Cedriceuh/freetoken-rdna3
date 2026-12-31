@@ -410,8 +410,12 @@ class OffloadMoeCache:
         self._prefill_tickets: list[int | None] = [None, None]  # the copies of a buffer's misses, where CopyBatches runs them
         self._probe_copy_engine = False
         self._prefill_prefetch: dict = {}  # layer -> (ready event, slots) of a predicted prefetch on the copy stream
+        self.prefetch_dma = True  # a prefetch's big banks on the copy engine; False: all of it in the copy kernel
         self._prefetch_deferred = None  # FREETOKEN_PREFILL_PREFETCH_DEFER: the plan copy not yet read (_flush_prefetch)
         self._prefetch_plan_host: torch.Tensor | None = None
+        self._plan_on_host = False  # the plan's launch wrote _prefetch_plan_host itself (FREETOKEN_PROMPT_PLAN)
+        # the slots a prefill layer filled, until the next layer's plan or drain_prefill_prefetch demotes them
+        self._demote_next: list = []
         self.prefill_chunk_cached = False  # this forward's choice (layers/moe.py prefill_cached), set at layer 0
         self._hit_d2d_fallback_logged = False
         self._batch_memcpy = None
@@ -859,6 +863,7 @@ class OffloadMoeCache:
         self._prefill_prefetch = {}  # their slots index the old cache
         self._prefetch_deferred = None
         self._prefill_loaded = []
+        self._demote_next = []
         # 2. Drop old GPU tensors (free-before-alloc).
         self.banks = []
         self.bank_caches = {}
@@ -1458,8 +1463,10 @@ class OffloadMoeCache:
         self._prefill_masks = torch.zeros((2 * E,), dtype=torch.int8, device=self.device)
         self._prefill_miss = torch.empty((2 * E,), dtype=torch.int8, device=self.device)
         self._prefill_keys = torch.empty((self.cache_size,), dtype=torch.int64, device=self.device)
-        self._prefill_pf_idx = torch.empty((2 * E,), dtype=torch.int32, device=self.device)
-        self._prefill_pf_num = torch.zeros((1,), dtype=torch.int64, device=self.device)
+        # the prefetch plan, (indices, count): two, in turn, since the next layer plans while the copies of this one's run
+        self._prefill_pf = [(torch.empty((2 * E,), dtype=torch.int32, device=self.device),
+                             torch.zeros((1,), dtype=torch.int64, device=self.device)) for _ in range(2)]
+        self._prefill_pf_idx, self._prefill_pf_num = self._prefill_pf[0]
 
     def _prefetch_ok(self, layer_id: int) -> bool:
         return (self.prefill_copy_stream is not None and 0 <= layer_id < self.num_layers and self._copy_fused_ok
@@ -1480,7 +1487,8 @@ class OffloadMoeCache:
         ``demote_prefill_slots`` makes the experts the prefill brought in the next victims, so a prefill does not push
         the decode's working set out. A wrong prediction costs a copy, never a result: the GEMMs read only the experts
         the routing picked, all resident by then. One host sync per layer (the copy engine takes host pointers)."""
-        from freetoken.moe.offload_kernels import prefill_routed_plan
+        from freetoken.kernel import prompt_plan
+        from freetoken.moe.offload_kernels import prefill_demote, prefill_routed_plan
 
         self._flush_prefetch()
         if self.prefill_all_resident:
@@ -1490,12 +1498,24 @@ class OffloadMoeCache:
         loaded = []
         if pending is not None:
             event, slot_of = pending
-            torch.cuda.current_stream(self.device).wait_event(event)
+            if not async_copy:  # else the fix-up copy queued behind it on the same stream is waited for, before the GEMMs
+                torch.cuda.current_stream(self.device).wait_event(event)
             loaded.append(slot_of)
         nxt, pred_ids = predicted if predicted is not None and self._prefetch_ok(predicted[0]) else (-1, None)
         slot_of_fix = torch.empty(self.num_experts, dtype=torch.int32, device=self.device)
         slot_of_pf = torch.empty(self.num_experts, dtype=torch.int32, device=self.device)
-        prefill_routed_plan(self, layer_id, topk_ids, nxt, pred_ids, slot_of_fix, slot_of_pf)
+        demote, self._demote_next = self._demote_next, []
+        self._prefill_pf.reverse()
+        self._prefill_pf_idx, self._prefill_pf_num = self._prefill_pf[0]
+        self._plan_on_host = False
+        if prompt_plan.takes_plan(self, topk_ids, pred_ids):
+            host = self._pinned_prefetch_plan() if nxt >= 0 and _PREFETCH_DEFER else None
+            prompt_plan.plan(self, layer_id, topk_ids, nxt, pred_ids, slot_of_fix, slot_of_pf, demote, host)
+            self._plan_on_host = host is not None
+        else:
+            if demote:
+                prefill_demote(self, demote)
+            prefill_routed_plan(self, layer_id, topk_ids, nxt, pred_ids, slot_of_fix, slot_of_pf)
         self._pending_src_layer = layer_id
         self._pending_whole_layer = False
         if async_copy:  # FREETOKEN_PREFILL_COPY_OVERLAP: the caller runs the shared expert, then wait_prefill_fix()
@@ -1540,7 +1560,7 @@ class OffloadMoeCache:
         feats = self._row_bytes[self.layer_layout[layer_id]]
         big = tuple(k for k, f in enumerate(feats) if f >= _SMALL_BANK_FEAT_BYTES)
         small = tuple(k for k, f in enumerate(feats) if f < _SMALL_BANK_FEAT_BYTES)
-        use_dma = bool(big) and self._resolve_batch_memcpy()
+        use_dma = bool(big) and self.prefetch_dma and self._resolve_batch_memcpy()
         if use_dma and _PREFETCH_DEFER:
             self._defer_prefetch(layer_id, slot_of, small, big)
             return
@@ -1593,10 +1613,9 @@ class OffloadMoeCache:
         self._flush_prefetch()
         E = self.num_experts
         idx, num = self._prefill_pf_idx, self._prefill_pf_num
-        if self._prefetch_plan_host is None:
-            self._prefetch_plan_host = torch.empty(1 + 2 * E, dtype=torch.int32, pin_memory=True)
         cur = torch.cuda.current_stream(self.device)
-        self._prefetch_plan_host.copy_(torch.cat((num.to(torch.int32), idx)), non_blocking=True)
+        if not self._plan_on_host:  # FREETOKEN_PROMPT_PLAN's launch writes it there itself
+            self._pinned_prefetch_plan().copy_(torch.cat((num.to(torch.int32), idx)), non_blocking=True)
         plan = torch.cuda.Event()
         plan.record(cur)
         if small:
@@ -1605,6 +1624,11 @@ class OffloadMoeCache:
                 fast_index_copy_multi_jit(*self._subset_copy_plan(layer_id, small), idx[:E], idx[E:], num,
                                           blocks_per_bank=self._copy_blocks_per_bank)
         self._prefetch_deferred = (layer_id, slot_of, plan, big, bool(small))
+
+    def _pinned_prefetch_plan(self) -> torch.Tensor:
+        if self._prefetch_plan_host is None:
+            self._prefetch_plan_host = torch.empty(1 + 2 * self.num_experts, dtype=torch.int32, pin_memory=True)
+        return self._prefetch_plan_host
 
     def _flush_prefetch(self) -> None:
         """Queue a deferred prefetch's copy-engine part (waits for its plan, not for the GPU queue to drain)."""
@@ -1637,6 +1661,7 @@ class OffloadMoeCache:
     def drain_prefill_prefetch(self) -> None:
         """Wait on the compute stream for prefetches no layer consumed (a prediction for a layer that did not run)."""
         self._flush_prefetch()
+        self._demote_now()
         cur = torch.cuda.current_stream(self.device)
         for event, _ in self._prefill_prefetch.values():
             cur.wait_event(event)
@@ -1645,12 +1670,22 @@ class OffloadMoeCache:
     def demote_prefill_slots(self) -> None:
         """After a layer's prefill GEMMs through the slot cache: the slots the prefill filled for it (predicted and
         missed) become the least recently used (usage 0), the first ones a later miss takes."""
-        from freetoken.moe.offload_kernels import prefill_demote
+        from freetoken.kernel import prompt_plan
 
         if getattr(self, "_prefill_loaded", None):
-            prefill_demote(self, self._prefill_loaded)
+            self._demote_next = self._prefill_loaded
+            # a next layer's plan is coming: FREETOKEN_PROMPT_PLAN's launch does it first
+            if not (prompt_plan.available() and self._prefetch_deferred is not None):
+                self._demote_now()
         self._prefill_loaded = None
         self._flush_prefetch()
+
+    def _demote_now(self) -> None:
+        from freetoken.moe.offload_kernels import prefill_demote
+
+        slots, self._demote_next = self._demote_next, []
+        if slots:
+            prefill_demote(self, slots)
 
     def materialize_layer(self, layer_id: int) -> None:
         from freetoken.moe.offload_kernels import materialize_layer

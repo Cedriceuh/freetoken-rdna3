@@ -157,7 +157,9 @@ class Mistral5DecoderLayer(BaseOP):
         pending.clear()
         normed = ports.pop(0)
         is_prefill = bool(getattr(batch, "is_prefill", getattr(batch, "phase", None) == "prefill"))
-        side = ops.SideReduce.get(normed.shape[0]) if self._is_moe and is_prefill and self.mlp.experts is not None else None
+        admitted = self.mlp.admit_prompt(ports[0], streams) if self._is_moe and is_prefill else None
+        side = (ops.SideReduce.get(normed.shape[0]) if self._is_moe and is_prefill and self.mlp.experts is not None
+                and admitted is None else None)
         if side is not None:
             return self._prefill_overlapped(streams, normed, ports[0], batch, side)
         early = self.mlp.route_early(ports[0]) if self._is_moe and not is_prefill else None
@@ -174,6 +176,9 @@ class Mistral5DecoderLayer(BaseOP):
         ffn_write = self.ffn_wide_residual._write_c
         if not self._is_moe:
             return streams, dict(write=ffn_write, update=self.mlp.forward(ffn_input))
+        if admitted is not None:
+            routed, shared = self.mlp.forward_prompt(ffn_input, admitted)
+            return streams, dict(write=ffn_write, update=routed, update2=shared)
         res = self.mlp.forward(ports.pop(0), ffn_input, is_prefill=is_prefill, sum_update=False, early=early)
         return streams, dict(write=ffn_write, update=res["routed_output"], update2=res["shared_output"])
 
