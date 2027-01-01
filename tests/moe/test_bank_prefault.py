@@ -7,6 +7,7 @@ import sys
 import pytest
 import torch
 
+from freetoken.kernel import host_pages
 from freetoken.moe import host_banks as hb
 
 pytestmark = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="MADV_POPULATE_WRITE is Linux's")
@@ -32,7 +33,7 @@ def _populate_supported() -> bool:
     probe = mmap.mmap(-1, PAGE)
     libc = ctypes.CDLL(None, use_errno=True)
     libc.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
-    return libc.madvise(ctypes.addressof(ctypes.c_char.from_buffer(probe)), PAGE, hb._MADV_POPULATE_WRITE) == 0
+    return libc.madvise(ctypes.addressof(ctypes.c_char.from_buffer(probe)), PAGE, host_pages.MADV_POPULATE_WRITE) == 0
 
 
 def test_pages_are_in_memory_before_the_fill(monkeypatch):
@@ -79,7 +80,7 @@ def test_switch_off_and_pinned_banks_start_no_thread(monkeypatch):
 
 def test_a_kernel_without_the_advice_leaves_the_fill_alone(monkeypatch):
     monkeypatch.setenv("FREETOKEN_BANK_PREFAULT", "2")
-    monkeypatch.setattr(hb, "_MADV_POPULATE_WRITE", 9999)  # EINVAL, as on a kernel before 5.14
+    monkeypatch.setattr(host_pages, "MADV_POPULATE_WRITE", 9999)  # EINVAL, as on a kernel before 5.14
     banks = _banks()
     pre = hb.Prefault([[b] for b in banks])
     pre.close()

@@ -77,6 +77,28 @@ def _dummy_fill(role: str, tensor: torch.Tensor) -> None:
         tensor.normal_()
 
 
+class _PackThreads:
+    """PyTorch splits every copy over 32 KiB among the host's threads, and waking them costs more than the copy of one
+    expert's rows: an NVFP4 expert of Qwen3.8-Flash-Next packs in 565 us with the 64 threads of a Threadripper, in
+    253 with one. So pieces of a few experts are packed by this thread alone, a whole layer's by all."""
+
+    _WHOLE = 64 << 20
+
+    def __init__(self) -> None:
+        self._before = torch.get_num_threads()
+        self._alone = False
+
+    def fit(self, out: dict[str, torch.Tensor]) -> None:
+        alone = sum(t.nbytes for t in out.values()) < self._WHOLE
+        if alone != self._alone:
+            torch.set_num_threads(1 if alone else self._before)
+            self._alone = alone
+
+    def close(self) -> None:
+        if self._alone:
+            torch.set_num_threads(self._before)
+
+
 def build_expert_banks(
     method,
     num_layers: int,
@@ -152,6 +174,7 @@ def build_expert_banks(
         )
 
     prefault = None
+    threads = _PackThreads()
     position = {l: i for i, l in enumerate(ids)}
 
     def _fill(sink) -> None:
@@ -170,6 +193,7 @@ def build_expert_banks(
             if prefault is not None:
                 prefault.reach(position.get(layer_id, 0))
             out = {role: banks[role][layer_id][e0:e1] for role in specs}
+            threads.fit(out)
             got = pack(piece, out)
             for role, values in got.items():
                 alphas[role][layer_id * E + e0 : layer_id * E + e1] = values.to(alphas[role].dtype)
@@ -182,7 +206,10 @@ def build_expert_banks(
             raise ValueError(f"expert banks were not filled: {len(missing)} (layer, expert) rows missing (first {missing[:4]})")
 
     if layer_sink is not None:
-        _fill(layer_sink)  # the converter writes each layer out and releases it: its pages come and go with the fill
+        try:
+            _fill(layer_sink)  # the converter writes each layer out and releases it: its pages come and go with the fill
+        finally:
+            threads.close()
     else:
         # every bank gets filled: its pages are faulted in a few layers ahead of the fill
         prefault = Prefault([[hb[role][l] for role in specs] for l in ids]) if hb is not None else None
@@ -193,6 +220,7 @@ def build_expert_banks(
             else:
                 _fill(None)
         finally:
+            threads.close()
             if prefault is not None:
                 prefault.close()
 
@@ -398,6 +426,7 @@ def load_expert_banks(
     format fills its own layers and the banks merge over the union of roles (``merge_expert_banks``).
     """
     from freetoken.checkpoint.ftw import is_ftw_checkpoint, load_ftw_banks, load_ftw_banks_to_device
+    from freetoken.models import shared_read
 
     mixed = is_mixed(layer_methods)
     if mixed and layer_residency is not None:
@@ -424,6 +453,7 @@ def load_expert_banks(
         parallel = False
 
     auto = parallel is None
+    peers = shared_read.current()
     if auto:
         from freetoken.models.weight import experts_scattered
 
@@ -439,7 +469,10 @@ def load_expert_banks(
                 "override with --expert-load parallel)"
             )
             parallel = False
-    logger.info_rank0(f"expert banks: slow path ({'parallel' if parallel else 'serial'} build)")
+        if peers is not None:
+            parallel = peers.same(parallel)  # a read the ranks share needs all of them
+    how = "serial" if not parallel else "parallel" if peers is None else "one read for all ranks"
+    logger.info_rank0(f"expert banks: slow path ({how} build)")
     # parallel's reader resolves hub ids + handles single-file/no-index checkpoints, so it won't
     # OSError on those (which would leak the banks it pre-allocated, since host banks live for
     # the process). Only NotImplementedError (quant has no parallel reader; raised before any

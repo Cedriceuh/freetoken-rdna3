@@ -25,6 +25,9 @@ Use "ft --version" to print the FreeToken version.""",
 
 
 def _run_serve(argv: list[str]) -> int:
+    from freetoken.page_cache import warm_dense
+
+    warm_dense(argv)  # before the imports below, which take seconds
     from freetoken.server import launch_server
 
     launch_server(argv=argv, prog="ft serve")

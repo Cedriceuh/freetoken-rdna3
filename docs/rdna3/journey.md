@@ -4205,8 +4205,50 @@ text for both):
 
 Qwen4-35B-A3B's and Mistral 5 Nano's plans did not change.
 
-## 77. Still open
+## 77. A start in half the time (2027-01-01)
 
+Where a start went, by stacks taken every 50 ms in every process of Qwen3.8-Flash-Next NVFP4 on two cards (110 s): imports and process groups 13 s, the dense
+weights 7, their int8 conversion and compaction 10, the experts 43 and the MTP head's 8, the K/V in RAM 9 to 12, the rest captures and warm-ups. The drive was
+idle a third of the time, and read every expert twice.
+
+- **One read for both cards.** A reader thread in one rank gained nothing: it shared the interpreter with the packing and read 1.75 GB/s. In a process of its own,
+  without PyTorch, it reads at the drive's 3.4 GB/s, in parts of 512 MiB: whole shards (up to 18.6 GB in Mistral 5 Nano) had cost 19 GiB more RAM at the peak.
+- **The experts beside the dense weights.** A thread fills the banks from the moment the model's structure is known. It locks them in RAM and registers them only when
+  the engine asks for the banks: the VRAM plan is read before that, and the driver refuses a registration while another thread captures a graph.
+- **The dense weights before they are needed**, read during the imports. The first attempt gained nothing and made Mistral 5 Nano's dense part take 20 s: the expert
+  reader, opening a shard, dropped the whole file from the page cache, what had just been read included. It now drops the bytes it reads itself.
+- **2 MiB pages.** `hipHostMalloc` takes its memory 4 KiB at a time, on one thread: 6 GiB in 4.3 s; mapped as huge pages by four threads, locked and registered: 0.35 s,
+  with the same GPU reads (28 GB/s) and writes. Near the end of the RAM the kernel makes such pages by moving others: without a limit, the same Flash-Next start took
+  123 s. A first limit gave up too early: Qwen4-35B-A3B started right after Flash-Next had stopped took 51 s instead of 32. The limit is now what small pages cost.
+- **Small ones.** One expert packed by one thread instead of PyTorch's 64: 565 -> 253 us. The int8 conversion on the GPU, with the CPU's bits (PyTorch divides a GPU tensor by a
+  Python number through its reciprocal: the divisor has to be a tensor). The picture encoder's first pass while the experts are read. Mistral's tokenizer: 5 s of
+  merges, kept on disk. Python's bytecode in the image, which had 14 files of 684.
+- **A block that stayed.** The compaction keeps its copies in one block of free VRAM, which the allocator rounds up to 2 MiB. On Qwen4-35B-A3B and the XTX the rest was
+  over 1 MiB, a weight of the model settled in it, and the whole 2.8 GiB stayed reserved, 430 MiB of it for good. The block now leaves no rest.
+- **Kernels kept from one image to the next.** A volume an image meant 2 to 4 minutes of compilation after each build. tvm-ffi names a module after the path of its source, not its
+  content: a digest of the sources went into the compiler's flags first. An image built again with other Python code then started without compiling anything.
+
+Seconds until `/health` says `ok`, the files out of the page cache, kernels compiled, the launcher's own command:
+
+| | before | now | RAM at the peak, before | now |
+|---|---:|---:|---:|---:|
+| Qwen3.8-Flash-Next NVFP4, 2 x 262k | 110-121 | 62-70 | 92.3 GiB | 88.9 |
+| Mistral 5 Nano, 4 x 262k | 110-113 | 36-38 | 67.3 GiB | 65.9 |
+| Qwen4-35B-A3B NVFP4, 4 x 262k | 62-68 | 31-38 | 52.0 GiB | 50.0 |
+| Qwen3.8-Flash-Next EXL3 3.05 bpw, 4 x 262k | 127 | 79 | 82.7 GiB | 80.3 |
+| the same on the RX 7900 XTX alone | 99 | 60 | 59.2 GiB | 51.8 |
+
+The same greedy answers to five prompts on each (one start each way for EXL3). What is left of Flash-Next's start: 78 GiB to read, 22 s of this drive, and 11 s of imports and process groups.
+
+The writing and reading speeds of Qwen3.8-Flash-Next did not change, from 8k to 259k tokens, nor its agent turns. Qwen4-35B-A3B's turns did: section 78.
+
+## 78. Still open
+
+- Qwen4-35B-A3B NVFP4, two cards, 4 x 262k: since section 77, an agent's turn of ~900 new tokens waits 0.43 to 0.49 s for its first token on most starts, where the
+  release before took 0.14 to 0.22 s on each of its three; a server keeps its pace until it stops. Some reads of 6,000 to 14,000 tokens take 0.3 to 0.5 s more too. The writing speed and the answers
+  are the same. In those turns both ranks wait for their card (stacks every 50 ms: 53 samples of 73 in the wait, against 7 to 10 of 26), not for the processor. Two
+  starts of twelve were fast, one of them the only one with `FREETOKEN_EARLY_EXPERTS=0`. Ruled out: the 2 MiB pages (slow without them too) and the VRAM held by the compaction
+  (slow after its fix). To do: several starts with each switch of section 77 at 0, then a profile of one turn.
 - Qwen3.8-Flash-Next EXL3 3.05 bpw, two cards, `--low-ram`: an answer made of `!!!!` alone (2026-12-30), the token a NaN gives. Three runs of
   the same 16 prompts failed within twenty minutes, all at the last one, 1,723 tokens read right after 58,000; with the release's
   code and with section 74's. The text's saved start stayed bad: asked again, `!!!!` again. A fourth run answered right, but one

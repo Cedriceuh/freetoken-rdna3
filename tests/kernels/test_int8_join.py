@@ -36,6 +36,9 @@ def _root(*shape: int):
     values = {k: v.cpu() for k, v in root.state_dict().items()}
     iwo.compact_device_tensors(root)
     assert all(torch.equal(values[k], v.cpu()) for k, v in root.state_dict().items())
+    reserved = torch.cuda.memory_reserved()
+    torch.cuda.empty_cache()
+    assert torch.cuda.memory_reserved() == reserved  # the copies' block was given back: nothing can settle in it
     return root
 
 

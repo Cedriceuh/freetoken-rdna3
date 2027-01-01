@@ -41,23 +41,25 @@ _E2M1_MAX = 6.0
 
 def quantize_nvfp4(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """modelopt NVFP4 of one ``[out, in]`` weight: packed e2m1 codes ``[out, in/2]`` uint8 (element 2b in the low
-    nibble), e4m3 scales per 16 inputs ``[out, in/16]``, and the per-tensor fp32 scale, with
-    ``w ~= e2m1 * scale * global``. The global scale puts the largest block scale on e4m3's maximum."""
-    out_dim, in_dim = w.shape
+    nibble), e4m3 scales per 16 inputs ``[out, in/16]``, and the per-tensor fp32 scale ``[1]``, with
+    ``w ~= e2m1 * scale * global``. The global scale puts the largest block scale on e4m3's maximum.
+    ``[n, out, in]`` quantizes n weights at once, each with its own global scale: the same bits, ``[n, ...]``."""
+    *lead, out_dim, in_dim = w.shape
     assert in_dim % 16 == 0, in_dim
     x = w.float()
-    amax = x.abs().max().clamp(min=1e-12)
-    g = amax / (_E2M1_MAX * _E4M3_MAX)
-    blocks = x.view(out_dim, in_dim // 16, 16)
+    amax = x.abs().amax((-2, -1)).clamp(min=1e-12)
+    glob = amax / (_E2M1_MAX * _E4M3_MAX)
+    g = glob.view(*lead, 1, 1, 1)
+    blocks = x.reshape(*lead, out_dim, in_dim // 16, 16)
     block_amax = blocks.abs().amax(-1, keepdim=True)
     scale = (block_amax / _E2M1_MAX / g).clamp(max=_E4M3_MAX).to(torch.float8_e4m3fn)
     denom = scale.float() * g
     q = torch.where(denom > 0, blocks / denom.clamp(min=1e-30), torch.zeros_like(blocks))
     grid = torch.tensor(_E2M1, device=w.device)
     mag = (q.abs().unsqueeze(-1) - grid).abs().argmin(-1)  # nearest magnitude (ties -> the smaller)
-    codes = (mag | ((q < 0) & (mag > 0)).to(mag.dtype) << 3).to(torch.uint8).view(out_dim, in_dim)
-    packed = codes[:, 0::2] | (codes[:, 1::2] << 4)
-    return packed.contiguous(), scale.view(out_dim, in_dim // 16).contiguous(), g.reshape(1)
+    codes = (mag | ((q < 0) & (mag > 0)).to(mag.dtype) << 3).to(torch.uint8).view(*lead, out_dim, in_dim)
+    packed = codes[..., 0::2] | (codes[..., 1::2] << 4)
+    return packed.contiguous(), scale.view(*lead, out_dim, in_dim // 16).contiguous(), glob.reshape(*lead, 1)
 
 
 class Qwen4ExpMTP(BaseOP):

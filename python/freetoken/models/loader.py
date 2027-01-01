@@ -209,12 +209,12 @@ class ShardReader:
         return [name for name, shard in self._map.items() if shard == file]
 
     def get_tensor(self, name: str) -> torch.Tensor:
-        import safetensors
+        from .dense_read import open_shard
 
         file = self._map[name]
         h = self._handles.get(file)
         if h is None:
-            h = safetensors.safe_open(file, framework="pt", device=self._device).__enter__()
+            h = open_shard(file, self._device).__enter__()
             self._handles[file] = h
         return h.get_tensor(name)
 

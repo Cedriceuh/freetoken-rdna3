@@ -11,7 +11,6 @@ module; otherwise the defaults below (built purely from the parsed config) apply
 
 from __future__ import annotations
 
-import glob
 import json
 import mmap
 import os
@@ -206,7 +205,11 @@ def iter_expert_tensors_parallel(
     instead of idling between shards (the gap that made the naive sequential version slow).
     Peak host memory is ~(prefetch+1) shards + the banks the caller fills. Order is
     shard-then-header order (NOT global), so the consumer must place by ``name``.
+
+    Inside ``shared_read.sharing`` (the engine's expert load) a process of its own reads the shards, once for all the
+    tensor-parallel ranks, in parts of 512 MiB at most; the tensors then come in file order.
     """
+    from freetoken.models import shared_read
     from freetoken.models.loader import safetensors_weight_map
     from freetoken.utils.hf import download_hf_weight
 
@@ -217,6 +220,13 @@ def iter_expert_tensors_parallel(
         if is_expert(name):
             shards.setdefault(shard, []).append(name)
     shard_list = sorted(shards)
+
+    shared = shared_read.current()
+    if shared is not None:
+        read = _iter_shared(shared, model_path, shards, workers, chunk)
+        if read is not None:
+            yield from read
+            return
 
     q: queue.Queue = queue.Queue(maxsize=max(1, prefetch))
     pool = _ShardBuffers()
@@ -303,6 +313,47 @@ def iter_expert_tensors_parallel(
         raise err[0]
 
 
+def _iter_shared(shared, model_path: str, shards: dict[str, list[str]], workers: int, chunk: int):
+    """The tensors of ``shards`` through ``shared``, or None if the ranks do not read the same ones."""
+    from freetoken.utils.progress import byte_bar
+
+    files, metas = [], {}
+    for shard in sorted(shards):
+        path = os.path.join(model_path, shard)
+        with open(path, "rb") as fh:
+            n = struct.unpack("<Q", fh.read(8))[0]
+            hdr = json.loads(fh.read(n))
+        ranges = []
+        for name in shards[shard]:
+            meta = hdr[name]
+            ranges.append((name, 8 + n + meta["data_offsets"][0], 8 + n + meta["data_offsets"][1]))
+            metas[name] = (_ST_DTYPE[meta["dtype"]], meta["shape"])
+        if max(e for _, _, e in ranges) > os.path.getsize(path):
+            raise ValueError(f"{path} is shorter than its header says: an interrupted download?")
+        files.append((path, ranges))
+    read = shared.read(files, workers=workers, chunk=chunk)
+    if read is None:
+        return None
+
+    def tensors():
+        bar = byte_bar(sum(e - b for _, ranges in files for _, b, e in ranges), "Loading experts (one read)")
+        try:
+            for view, first, names in read.parts():
+                for name, b, e in names:
+                    dtype, shape = metas[name]
+                    # over a slice of the view: it is what marks the buffer as read from (see _idle)
+                    t = torch.frombuffer(view[b - first:e - first], dtype=dtype)
+                    yield name, (t.view(*shape) if shape else t)
+                    del t
+                del view
+                bar.update(names[-1][2] - names[0][1])
+        finally:
+            bar.close()
+            read.close()
+
+    return tensors()
+
+
 _SCATTERED_AVG_BYTES = 16 << 20  # avg expert tensor below this -> "scattered" -> prefer parallel
 
 
@@ -317,19 +368,12 @@ def experts_scattered(model_path: str) -> bool:
     effort heuristic: ANY failure (unresolvable path, no safetensors, GGUF, unreadable
     header) -> False (serial), so the real loader still runs and reports real errors."""
     try:
-        from freetoken.utils.hf import download_hf_weight
+        from freetoken.models.loader import iter_weight_files
 
-        model_path = download_hf_weight(model_path)  # resolve hub ids -> local (parity w/ serial)
-        index = os.path.join(model_path, "model.safetensors.index.json")
-        if os.path.exists(index):
-            with open(index) as f:
-                shards = sorted(set(json.load(f)["weight_map"].values()))
-        else:
-            shards = sorted(os.path.basename(p) for p in glob.glob(os.path.join(model_path, "*.safetensors")))
         sizes: list[int] = []
-        for shard in shards:
+        for path in iter_weight_files(model_path):  # the loader's list: whatever the index is called
             try:
-                with open(os.path.join(model_path, shard), "rb") as fh:
+                with open(path, "rb") as fh:
                     n = struct.unpack("<Q", fh.read(8))[0]
                     hdr = json.loads(fh.read(n))
             except (OSError, ValueError, struct.error):  # unreadable/partial shard -> skip

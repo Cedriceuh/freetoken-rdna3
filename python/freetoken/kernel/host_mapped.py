@@ -4,7 +4,7 @@ A pinned+mapped host allocation (``alloc_pinned_tensor``) is device-visible at i
 CPU tensor, so kernels and allocator-aware ops refuse it. ``host_mapped_empty`` hands the same memory to torch as a
 GPU tensor through DLPack: every kernel then reads and writes it in place across PCIe, and no VRAM is used.
 
-On ROCm the memory is allocated non-coherent (``hipHostMallocNonCoherent``): the GPU's L2 may then keep the lines it
+On ROCm the memory is non-coherent (registered coarse-grained, or ``hipHostMallocNonCoherent``): the GPU's L2 may then keep the lines it
 reads, so the verify rows of one request, which select mostly the same tokens, cross PCIe once instead of once each
 (QSA decode attention, 4 rows of 2051 tokens: 129 us instead of 313, 122 from VRAM; the coherent default of a mapped
 allocation is not cached). Copies and host reads made after the kernels see what they wrote
@@ -16,10 +16,12 @@ from __future__ import annotations
 import ctypes
 import functools
 import math
+import mmap
 import time
 
 import torch
 
+from freetoken.kernel import host_pages
 from freetoken.kernel.pinned import alloc_pinned_tensor, device_ptr
 from freetoken.utils import init_logger
 
@@ -46,6 +48,7 @@ _get_pointer.restype = ctypes.c_void_p
 _get_pointer.argtypes = [ctypes.py_object, ctypes.c_char_p]
 
 
+_OWN_PAGES = 64 << 20
 _HIP_HOST_MALLOC_FLAGS = 0x1 | 0x2 | 0x80000000  # Portable | Mapped | NonCoherent
 
 
@@ -57,23 +60,35 @@ def _hip() -> ctypes.CDLL:
         path = next(line.split()[-1] for line in maps if "libamdhip64" in line)
     lib = ctypes.CDLL(path)
     lib.hipHostMalloc.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t, ctypes.c_uint]
-    lib.hipHostFree.argtypes = [ctypes.c_void_p]
+    lib.hipHostFree.argtypes = lib.hipHostUnregister.argtypes = [ctypes.c_void_p]
     return lib
 
 
 class _HostBlock:
-    """One hipHostMalloc block, freed when the last tensor over it goes."""
+    """One block of host memory the GPU keeps in its L2, freed when the last tensor over it goes: our own huge pages
+    registered coarse-grained from ``_OWN_PAGES`` on (kernel/host_pages.py), else hipHostMalloc's."""
 
     def __init__(self, nbytes: int) -> None:
-        self.ptr = ctypes.c_void_p()
-        self._free = _hip().hipHostFree  # bound now: module globals may be gone when the last tensor dies at exit
-        t0 = time.perf_counter()
-        err = _hip().hipHostMalloc(ctypes.byref(self.ptr), nbytes, _HIP_HOST_MALLOC_FLAGS)
-        if err:
-            raise RuntimeError(f"hipHostMalloc({nbytes} B, non-coherent) failed with HIP error {err}")
-        from freetoken.moe.host_banks import lock_for_gpu
+        from freetoken.moe.host_banks import _hip_register_coarse, lock_for_gpu
 
-        lock_for_gpu(self.ptr.value, nbytes)
+        self.ptr = ctypes.c_void_p()
+        self._map = None
+        t0 = time.perf_counter()
+        if nbytes >= _OWN_PAGES and host_pages.enabled():
+            self._free = _hip().hipHostUnregister  # bound now: module globals may be gone when the last tensor dies at exit
+            self._map = host_pages.anonymous(-(-nbytes // mmap.PAGESIZE) * mmap.PAGESIZE)
+            addr, size = ctypes.addressof(ctypes.c_char.from_buffer(self._map)), len(self._map)
+            host_pages.populate(addr, size)
+            host_pages.settle(addr, size)
+            lock_for_gpu(addr, size)
+            _hip_register_coarse(addr, size)
+            self.ptr.value = addr
+        else:
+            self._free = _hip().hipHostFree
+            err = _hip().hipHostMalloc(ctypes.byref(self.ptr), nbytes, _HIP_HOST_MALLOC_FLAGS)
+            if err:
+                raise RuntimeError(f"hipHostMalloc({nbytes} B, non-coherent) failed with HIP error {err}")
+            lock_for_gpu(self.ptr.value, nbytes)
         dt = time.perf_counter() - t0
         if nbytes >= 1 << 30:
             logger.info(f"host-mapped memory: {nbytes / 2**30:.1f} GiB allocated in {dt:.1f} s")

@@ -106,15 +106,34 @@ def dense_weight(op: Any) -> torch.Tensor | None:
 
 
 def quantize_rows(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Symmetric per-output-row int8: ``w ~= q * scale``."""
+    """Symmetric per-output-row int8: ``w ~= q * scale``. The same bits on the host and on the GPU."""
     wf = w.float()
-    scale = wf.abs().amax(dim=1).clamp_min(1e-12) / 127.0
+    # by a tensor of w's device: PyTorch turns a GPU division by a number into a product with its rounded reciprocal
+    scale = wf.abs().amax(dim=1).clamp_min(1e-12) / torch.full((1,), 127.0, device=w.device)
     q = torch.round(wf / scale[:, None]).clamp_(-127, 127).to(torch.int8)
     return q, scale
 
 
-def convert_model(root: Any) -> tuple[int, int]:
-    """Convert every eligible bf16 linear under ``root``; returns (layers converted, bytes freed)."""
+_GPU_ROWS = 4096  # rows quantized at once on the GPU: a vocabulary's head would take 3 GiB of fp32 temporaries
+
+
+def _quantize_on_gpu(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    q = torch.empty(w.shape, dtype=torch.int8, device=w.device)
+    scale = torch.empty(w.shape[0], dtype=torch.float32, device=w.device)
+    for lo in range(0, w.shape[0], _GPU_ROWS):
+        q[lo:lo + _GPU_ROWS], scale[lo:lo + _GPU_ROWS] = quantize_rows(w[lo:lo + _GPU_ROWS])
+    return q, scale
+
+
+def compacts() -> bool:
+    """Whether the engine re-allocates the converted model's tensors (``compact_device_tensors``) before it reads the
+    free memory."""
+    return os.environ.get("FREETOKEN_INT8_COMPACT", "1") == "1"
+
+
+def convert_model(root: Any, compacted: bool = False) -> tuple[int, int]:
+    """Convert every eligible bf16 linear under ``root``; returns (layers converted, bytes freed). ``compacted``: the
+    caller re-allocates the tensors afterwards, so the holes this leaves in the allocator's segments do not matter."""
     from freetoken.layers.base import BaseOP
     from freetoken.layers.quantization.linear.unquantized import UnquantizedLinearMethod
 
@@ -138,14 +157,19 @@ def convert_model(root: Any) -> tuple[int, int]:
         if eligible(op, path):
             names.append(path)
             device = op.weight.device
-            # quantize on the host: fp32 temporaries on the GPU would grow the caching allocator and the small int8
-            # tensors would then pin those segments, so the post-weights free-memory reading (which sizes the MoE and
-            # KV pools) would not see the saving at all
-            w_host = op.weight.to("cpu")
-            freed += w_host.numel() * w_host.element_size()
-            op.weight = None
-            q, scale = quantize_rows(w_host)
-            del w_host
+            freed += op.weight.numel() * op.weight.element_size()
+            if compacted and device.type == "cuda":
+                w, op.weight = op.weight, None
+                q, scale = _quantize_on_gpu(w)
+                del w
+            else:
+                # on the host: fp32 temporaries on the GPU would grow the caching allocator and the small int8 tensors
+                # would then pin those segments, so the post-weights free-memory reading (which sizes the MoE and KV
+                # pools) would not see the saving at all
+                w_host = op.weight.to("cpu")
+                op.weight = None
+                q, scale = quantize_rows(w_host)
+                del w_host
             freed -= q.numel() + scale.numel() * 4
             op.weight = q.to(device)
             op.weight_scale = scale.to(device)
@@ -245,27 +269,41 @@ def compact_device_tensors(root: Any) -> None:
 
     Freeing the bf16 weights leaves holes in allocator segments that still hold neighbouring weights; the pools
     sized next are large single allocations that cannot use those holes, and the free-memory reading does not
-    count them. A host round trip of the model state (``load_state_dict`` assigns, it does not copy) rebuilds
-    the segments densely. Tensors shared between keys stay shared (moved once by identity). The int8 projections a
+    count them. A round trip of the model state (``load_state_dict`` assigns, it does not copy) through one block of
+    the free VRAM, or through the host when the card has no room for a second copy, rebuilds the segments densely. Tensors shared between keys stay shared (moved once by identity). The int8 projections a
     module reads together (FREETOKEN_INT8_JOIN) are placed one after the other.
     """
     if not torch.cuda.is_available():
         return
+    before = torch.cuda.mem_get_info()[0]
+    moved = _rebuild(root)
+    if not moved:
+        return
+    # not before _rebuild's last local is gone: a view left in one keeps the whole block of copies, and the next small
+    # tensor settles in it for good
+    release_cached_vram()
+    logger.info_rank0(f"INT8 weight-only: compacted {moved} device tensors, free memory "
+                      f"{before / 2**30:.2f} -> {torch.cuda.mem_get_info()[0] / 2**30:.2f} GiB")
+
+
+def _rebuild(root: Any) -> int:
+    """``compact_device_tensors`` without its last release; returns the tensors moved."""
     state = root.state_dict()
     device_keys = {k for k, v in state.items() if v.is_cuda}
     if not device_keys:
-        return
+        return 0
     device = state[next(iter(device_keys))].device
-    before = torch.cuda.mem_get_info()[0]
+    aside = _SpareBlock([v for v in state.values() if v.is_cuda])
     host_by_id: dict[int, torch.Tensor] = {}
     host = {}
     for k, v in state.items():
         if v.is_cuda and id(v) not in host_by_id:  # copy each shared tensor once (setdefault would copy every key)
-            host_by_id[id(v)] = v.to("cpu")
+            host_by_id[id(v)] = aside.copy(v)
         host[k] = host_by_id[id(v)] if v.is_cuda else v
     after = _joined_keys(root, state)
-    del state
-    root.load_state_dict(dict(host))
+    del state, v
+    # the copies on the GPU stay out of the model meanwhile: one that prepares its weights at load would do it on them
+    root.load_state_dict({k: torch.empty_like(t, device="meta") if t.is_cuda else t for k, t in host.items()})
     release_cached_vram()
     dev_by_id: dict[int, torch.Tensor] = {}
     order = sorted(host, key=lambda k: -(host[k].numel() * host[k].element_size()))
@@ -280,13 +318,48 @@ def compact_device_tensors(root: Any) -> None:
             both = torch.cat([v, second]).to(device)
             dev_by_id[id(v)], dev_by_id[id(second)] = both[: v.shape[0]], both[v.shape[0]:]
         if k in device_keys and id(v) not in dev_by_id:  # one device allocation per shared tensor, no throwaway copy
-            dev_by_id[id(v)] = v.to(device)
+            dev_by_id[id(v)] = v.clone() if v.is_cuda else v.to(device)
         placed[k] = dev_by_id[id(v)] if k in device_keys else v
     root.load_state_dict(dict(placed))  # load_state_dict empties the dict it is given
     release_cached_vram()
     _verify_copies(placed, host, device_keys)
-    logger.info_rank0(f"INT8 weight-only: compacted {len(device_keys)} device tensors, free memory "
-                      f"{before / 2**30:.2f} -> {torch.cuda.mem_get_info()[0] / 2**30:.2f} GiB")
+    return len(device_keys)
+
+
+class _SpareBlock:
+    """Room for a second copy of ``tensors`` in the free VRAM, as one allocation larger than any hole they leave, so that
+    nothing of it ends up in their segments; without the room the copies go to the host."""
+
+    _MARGIN = 2 << 30  # what the driver counts and HIP does not (a desktop's buffers), and the first new segments
+    # the allocator takes 2 MiB at a time (20 for a small block) and hands out the rest: a weight placed in that rest would
+    # keep the whole block reserved
+    _GRAIN = 32 << 20
+
+    def __init__(self, tensors: list[torch.Tensor]) -> None:
+        self._block, self._used = None, 0
+        size = sum(self._room(t) for t in {id(t): t for t in tensors}.values())
+        size = -(-size // self._GRAIN) * self._GRAIN
+        release_cached_vram()
+        if tensors and torch.cuda.mem_get_info()[0] >= size + self._MARGIN:
+            try:
+                self._block = torch.empty(size, dtype=torch.uint8, device=tensors[0].device)
+            except torch.OutOfMemoryError:
+                release_cached_vram()
+
+    @staticmethod
+    def _room(t: torch.Tensor) -> int:
+        return (t.numel() * t.element_size() + 511) // 512 * 512
+
+    def copy(self, t: torch.Tensor) -> torch.Tensor:
+        if self._block is None or not t.is_contiguous() or not t.numel():
+            return t.to("cpu")  # keeps the strides of a transposed weight
+        size = t.numel() * t.element_size()
+        out = self._block[self._used:self._used + size].view(t.dtype).view(t.shape)
+        self._used += self._room(t)
+        out.copy_(t)
+        if not torch.equal(out.view(torch.uint8), t.contiguous().view(torch.uint8)):
+            return t.to("cpu")  # see _verify_copies: a machine that loses writes into VRAM just released
+        return out
 
 
 def _verify_copies(placed: dict[str, torch.Tensor], host: dict[str, torch.Tensor], keys: Any, settle: float = 1.0,
@@ -299,7 +372,7 @@ def _verify_copies(placed: dict[str, torch.Tensor], host: dict[str, torch.Tensor
     copied again and must then read back right twice, ``settle`` seconds apart, before the load goes on.
     """
     def differing() -> list[str]:
-        return [k for k in host if k in keys and not torch.equal(placed[k].to("cpu"), host[k])]
+        return [k for k in host if k in keys and not torch.equal(placed[k] if host[k].is_cuda else placed[k].to("cpu"), host[k])]
 
     def names(bad: list[str]) -> str:
         return f"{', '.join(bad[:4])}{', ...' if len(bad) > 4 else ''}"

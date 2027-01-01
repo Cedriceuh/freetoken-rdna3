@@ -244,3 +244,21 @@ def test_v15_fills_missing_special_tokens_with_fillers(tmp_path):
     assert tok.get_special_token_id("<SPECIAL_12>") == 12
     assert tok.get_special_token_id("<SPECIAL_19>") == 19
     assert tok.all_special_ids == list(range(20))
+
+
+def test_splits_are_kept_between_loads(tmp_path, monkeypatch):
+    from freetoken.tokenizer import tekken
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    _write_tekken(tmp_path / "tekken.json")
+    first = load_tekken_tokenizer(tmp_path / "tekken.json").encode("hello world")
+    kept, = (tmp_path / "cache" / "freetoken" / "tekken").iterdir()
+    derive = tekken._canonical_split
+    monkeypatch.setattr(tekken, "_canonical_split", lambda *a: pytest.fail("derived again"))
+    assert load_tekken_tokenizer(tmp_path / "tekken.json").encode("hello world") == first
+    # a damaged file is derived again, a cache that cannot be written is done without
+    monkeypatch.setattr(tekken, "_canonical_split", derive)
+    kept.write_bytes(b"\x00\x00")
+    assert load_tekken_tokenizer(tmp_path / "tekken.json").encode("hello world") == first
+    monkeypatch.setenv("XDG_CACHE_HOME", "/proc/none")
+    assert load_tekken_tokenizer(tmp_path / "tekken.json").encode("hello world") == first

@@ -17,6 +17,7 @@ The mmaps are held for the process lifetime (the banks live as long as the offlo
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import ctypes
 import math
@@ -31,6 +32,7 @@ from enum import Enum
 
 import torch
 
+from freetoken.kernel import host_pages
 from freetoken.utils import init_logger
 
 logger = init_logger(__name__)
@@ -131,7 +133,6 @@ def lock_for_gpu(addr: int, nbytes: int) -> None:
     ctypes.CDLL(None, use_errno=True).mlock(ctypes.c_void_p(addr), ctypes.c_size_t(nbytes))
 
 
-_MADV_POPULATE_WRITE = 23  # Linux 5.14
 
 
 class Prefault:
@@ -171,8 +172,6 @@ class Prefault:
                     self._work.extend((g, b.addr + off, min(self._STEP, nbytes - off)) for off in range(0, nbytes, self._STEP))
         if not threads or not self._work or not sys.platform.startswith("linux"):
             return
-        self._libc = ctypes.CDLL(None, use_errno=True)
-        self._libc.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
         for i in range(threads):
             t = threading.Thread(target=self._run, name=f"bank-prefault-{i}", daemon=True)
             t.start()
@@ -194,7 +193,7 @@ class Prefault:
                     return
                 _, addr, nbytes = self._work[self._next]
                 self._next += 1
-            if self._libc.madvise(addr, nbytes, _MADV_POPULATE_WRITE):
+            if not host_pages.fault_in(addr, nbytes):
                 # no such advice on this kernel, or no memory: the fill faults the rest in, or fails where it did before
                 self._stop.set()
                 with self._cond:
@@ -229,7 +228,7 @@ class HostBank:
 
     The buffer is rounded up to the O_DIRECT block; ``tensor`` views exactly ``nbytes``. ``backing=None`` follows ``FREETOKEN_BANK_CUDA_ALLOC``."""
 
-    __slots__ = ("tensor", "addr", "nbytes", "_buf", "_pinned", "_locked")
+    __slots__ = ("tensor", "addr", "nbytes", "_buf", "_pinned", "_locked", "_held")
 
     def __init__(self, shape: tuple[int, ...], dtype: torch.dtype,
                  *, backing: str | None = None):
@@ -255,12 +254,12 @@ class HostBank:
             assert self.addr % _BLK == 0
             self._pinned = True  # born pinned+mapped; pin() is a no-op
         else:
-            self._buf = mmap.mmap(-1, asize)  # lazy: address space only, no resident pages yet
+            self._buf = host_pages.anonymous(asize)  # lazy: address space only, no resident pages yet
             _LIVE_BUFFERS.append(self._buf)
             self.addr = ctypes.addressof(ctypes.c_char.from_buffer(self._buf))
             self._pinned = False
         self.tensor = torch.frombuffer(self._buf, dtype=dtype, count=self.nbytes // elsize).view(*shape)
-        self._locked = False
+        self._locked = self._held = False
 
     @property
     def residency(self) -> HostResidency:
@@ -273,6 +272,13 @@ class HostBank:
     def memoryview(self) -> memoryview:
         return memoryview(self._buf)
 
+    def hold(self) -> None:
+        """What ``pin()`` does before the driver: the filled pages locked in RAM."""
+        if isinstance(self._buf, mmap.mmap) and not self._held and not self._pinned:
+            host_pages.settle(self.addr, len(self._buf))
+            lock_for_gpu(self.addr, len(self._buf))
+            self._held = True
+
     def pin(self) -> None:
         """cudaHostRegister the (now-filled) buffer -- pin-after-fill.
 
@@ -284,8 +290,7 @@ class HostBank:
         from freetoken.kernel.pinned import host_register
 
         charge_pin(len(self._buf))
-        if isinstance(self._buf, mmap.mmap):
-            lock_for_gpu(self.addr, len(self._buf))
+        self.hold()
         try:
             if _BANK_COARSE and torch.version.hip is not None:
                 _hip_register_coarse(self.addr, len(self._buf))
@@ -500,9 +505,14 @@ class PinPipeline:
     cudaHostRegister is driver-serialized, so one background thread drains a queue and submitters never block: load time ~= max(read, settle).
     LOCKED banks mlock on the same thread (the quota bookkeeping in ``_os_lock`` is not thread-safe).
     A clean context-manager exit drains the queue and re-raises the first settle failure.
+    Inside an early load (moe/early_load.py) the banks are locked in RAM at once and registered when its turn on the GPU comes.
     """
 
     def __init__(self) -> None:
+        from freetoken.moe.early_load import current_gate
+
+        self._gate = current_gate()
+        self._given_up = False
         self._q: queue.SimpleQueue = queue.SimpleQueue()
         self._exc: BaseException | None = None
         # the current device is thread-local: a fresh thread sits on device 0 and cudaHostRegister would build its context there -- carry the creator's (bound) device into the worker
@@ -515,28 +525,53 @@ class PinPipeline:
     def _run(self) -> None:
         if self._device is not None:
             torch.cuda.set_device(self._device)
+        held: collections.deque = collections.deque()  # locked, and waiting for the gate
+        ended = False
         while True:
-            item = self._q.get()
-            if item is None:
-                return
-            if self._exc is not None:
-                continue  # drain without settling after a failure
-            bank, residency, plan, layer_id = item
-            if residency == HostResidency.DEFERRED.value:
-                plan.deferred.setdefault(layer_id, []).append(bank)
+            if self._gate is not None and not self._gate.is_set() and not self._given_up:
+                if ended:
+                    self._gate.wait(0.05)
+                    continue
+                try:
+                    item = self._q.get(timeout=0.05)
+                except queue.Empty:
+                    continue
+                if item is None:
+                    ended = True
+                    continue
+                if item[1] == HostResidency.PINNED.value:
+                    t0 = time.perf_counter()
+                    item[0].hold()
+                    self._seconds += time.perf_counter() - t0
+                held.append(item)
                 continue
-            try:
-                t0 = time.perf_counter()
-                _settle(bank, residency)
-                dt = time.perf_counter() - t0
-                self._seconds += dt
-                self._slowest = max(self._slowest, dt)
-                self._nbytes += bank.nbytes
-                self._count += 1
-                if plan is not None and residency == HostResidency.LOCKED.value:
-                    plan.record(layer_id, bank.residency.value)
-            except BaseException as exc:  # surfaced by wait()/__exit__
-                self._exc = exc
+            if held:
+                item = held.popleft()
+            elif ended:
+                return
+            else:
+                item = self._q.get()
+                if item is None:
+                    return
+            if self._exc is None and not self._given_up:  # else drain without settling after a failure
+                self._settle_one(*item)
+
+    def _settle_one(self, bank: HostBank, residency: str, plan, layer_id: int | None) -> None:
+        if residency == HostResidency.DEFERRED.value:
+            plan.deferred.setdefault(layer_id, []).append(bank)
+            return
+        try:
+            t0 = time.perf_counter()
+            _settle(bank, residency)
+            dt = time.perf_counter() - t0
+            self._seconds += dt
+            self._slowest = max(self._slowest, dt)
+            self._nbytes += bank.nbytes
+            self._count += 1
+            if plan is not None and residency == HostResidency.LOCKED.value:
+                plan.record(layer_id, bank.residency.value)
+        except BaseException as exc:  # surfaced by wait()/__exit__
+            self._exc = exc
 
     def submit(self, bank: HostBank, residency: str = HostResidency.PINNED.value,
                plan=None, layer_id: int | None = None) -> None:
@@ -572,6 +607,7 @@ class PinPipeline:
 
     def __exit__(self, exc_type, exc, tb) -> None:
         if exc_type is not None:
+            self._given_up = True
             self._join()  # no thread leak; the in-flight exception wins
             return
         self.wait()

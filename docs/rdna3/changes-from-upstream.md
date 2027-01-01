@@ -653,6 +653,22 @@ Line counts against this repository's `0a37e0e`.
 | `python/freetoken/models/mistral5_nano/ops.py`, `models/mistral5_nano/model.py`, `tests/models/test_mistral5_nano_prompt.py` (new) | `FREETOKEN_MISTRAL_PROMPT_EARLY`: a prompt's experts routed and copied before the block's mixer, the next block's after them |
 | `python/freetoken/tokenizer/prefix_cache.py`, `tests/tokenizer/test_mistral_prefix_cache.py` (new) | the prompt prefix cache cuts after the ends of Mistral's turns |
 
+
+## A start in half the time (the same bytes in the banks, the same answers)
+
+Line counts here are on top of the lines listed in the sections above.
+
+| File | Lines | Change |
+|---|---:|---|
+| `python/freetoken/models/expert_reader.py`, `models/shared_read.py`, `models/weight.py`, `moe/expert_banks.py`, `tests/models/test_shared_read.py` | new, new, 55/11, 35/2, new | `FREETOKEN_SHARED_EXPERT_READ`: the experts read once for all ranks by a process without PyTorch, in parts of 512 MiB at most; pieces of a few experts packed by one thread |
+| `python/freetoken/moe/early_load.py`, `engine/engine.py`, `moe/host_banks.py`, `tests/moe/test_early_load.py` | new, 80/26, 65/29 (with the row below), new | `FREETOKEN_EARLY_EXPERTS`: the banks filled while the dense weights load, locked as they fill and registered when the engine asks for them; the encoder's first pass during the wait |
+| `python/freetoken/kernel/host_pages.py`, `kernel/host_mapped.py`, `moe/host_banks.py`, `tests/kernels/test_host_pages.py`, `tests/moe/test_bank_prefault.py` | new, 25/10, (with the row above), new, 3/2 | `FREETOKEN_HUGE_PAGES`: the banks are private maps in 2 MiB pages, a large device-mapped block the same instead of `hipHostMalloc`'s |
+| `python/freetoken/page_cache.py`, `models/dense_read.py`, `models/loader.py`, `cli.py`, `tests/test_page_cache.py`, `tests/models/test_dense_read.py` | new, new, 2/2, 3/0, new, new | `FREETOKEN_WARM_DENSE`: the weights other than the experts read during the imports; `FREETOKEN_DENSE_READ`: from the file to the GPU through a pinned buffer |
+| `python/freetoken/layers/quantization/int8_weight_only.py`, `models/qwen4_exp/mtp_head.py`, `models/qwen4_exp/weight.py`, `models/mistral5_nano/model.py`, `tests/kernels/test_int8_convert_gpu.py`, `test_int8_join.py` | 96/23, 11/9, 37/18, 1/1, new, 3/0 | the int8 conversion on the GPU with the CPU's bits, the compaction through free VRAM, the MTP head's experts quantized eight at a time |
+| `python/freetoken/tokenizer/tekken.py`, `tests/tokenizer/test_tekken.py` | 31/2, 18/0 | the merges derived from a Tekken vocabulary kept in the cache directory |
+| `python/freetoken/kernel/utils.py`, `Dockerfile.rdna3`, `rdna3/serve.sh`, `tests/rdna3/test_serve_sh.py` | 20/2, 10/2, 4/1, 15/1 | a digest of the kernel sources in the compiler's flags, so that the images built on one ROCm base can share their kernel-cache volume (the image's `freetoken.kernel-cache` label); MIOpen's caches in it; Python's bytecode in the image |
+| `rdna3/profiles/mistral5-nano-two-cards.env`, `mistral5-nano-one-card.env` | 1/1, 1/1 | `--expert-load parallel`, which no longer holds whole shards in RAM |
+
 ## Tooling and documentation
 
 | File | Change |

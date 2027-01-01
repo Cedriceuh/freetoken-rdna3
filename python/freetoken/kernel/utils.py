@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import importlib
 import os
 import pathlib
@@ -293,6 +294,23 @@ def make_cpp_args(*args: CPP_TEMPLATE_TYPE) -> CppArgList:
     return CppArgList(_convert(arg) for arg in args)
 
 
+@cache
+def _sources_flag() -> str:
+    """A define with the digest of every kernel source and header: tvm-ffi names a cached module after its flags and the
+    text handed to the compiler, which is an ``#include`` of a path, so without it a cache kept from one version of the
+    sources to the next would serve the modules of the old one."""
+    from importlib import metadata
+
+    import torch
+
+    digest = hashlib.sha256(f"{torch.__version__} {metadata.version('apache-tvm-ffi')}".encode())
+    for folder in ("include", "jit", "src"):
+        for path in sorted(p for p in (KERNEL_PATH / folder).rglob("*") if p.is_file() and p.suffix not in (".pyc", ".so", ".o")):
+            digest.update(str(path.relative_to(KERNEL_PATH)).encode() + b"\0")
+            digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return f"-DFREETOKEN_KERNEL_SOURCES=0x{digest.hexdigest()[:16]}"
+
+
 def load_aot(
     *args: str,
     cpp_files: List[str] | None = None,
@@ -345,7 +363,7 @@ def load_aot(
             name,
             cpp_files=cpp_files,
             cuda_files=cuda_files,
-            extra_cflags=DEFAULT_CFLAGS + extra_cflags,
+            extra_cflags=DEFAULT_CFLAGS + [_sources_flag()] + extra_cflags,
             extra_cuda_cflags=cuda_cflags,
             extra_ldflags=DEFAULT_LDFLAGS + runtime_ldflags + extra_ldflags,
             extra_include_paths=DEFAULT_INCLUDE + extra_include_paths,
@@ -416,7 +434,7 @@ def load_jit(
             name,
             cpp_sources=cpp_sources,
             cuda_sources=cuda_sources,
-            extra_cflags=DEFAULT_CFLAGS + extra_cflags,
+            extra_cflags=DEFAULT_CFLAGS + [_sources_flag()] + extra_cflags,
             extra_cuda_cflags=cuda_cflags,
             extra_ldflags=DEFAULT_LDFLAGS + runtime_ldflags + extra_ldflags,
             extra_include_paths=DEFAULT_INCLUDE + extra_include_paths,

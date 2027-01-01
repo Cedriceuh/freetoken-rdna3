@@ -29,6 +29,7 @@ from freetoken.models.qwen3_vl.weight import rename_vl_prefix
 from freetoken.models.qwen4_exp.hc import inject_apart
 
 from freetoken.models.config import VISION_KEY_PREFIXES
+from freetoken.models.dense_read import open_shard
 from freetoken.models.loader import drop_page_cache, iter_weight_files, shard_tensor
 from freetoken.models.nvfp4_banks import (
     Nvfp4ExpertSourceSpec,
@@ -556,7 +557,7 @@ def iter_weights(
         desc="Loading weights",
         disable=not get_tp_info().is_primary(),
     ):
-        with safetensors.safe_open(file, framework="pt", device=str(device)) as f:
+        with open_shard(file, device) as f:
             for raw_name in f.keys():
                 name = _rename(raw_name)
                 if name is None:
@@ -594,7 +595,7 @@ def iter_mtp_weights(model_path: str, device: torch.device) -> Iterator[tuple[st
     reader = _DenseReader(get_quant_config(), get_model_spec(hf_config.architectures[0]).packed_modules_mapping)
     seen = False
     for file in iter_weight_files(model_path):
-        with safetensors.safe_open(file, framework="pt", device=str(device)) as f:
+        with open_shard(file, device) as f:
             for raw_name in f.keys():
                 if not raw_name.startswith("mtp.") or raw_name.endswith((".k_scale", ".v_scale", ".q_scale", ".prob_scale")):
                     continue
@@ -633,7 +634,7 @@ def iter_vision_weights(model_path: str, device: torch.device) -> Iterator[tuple
     if _is_exl3():
         raise NotImplementedError("the encoder-only reader does not decode EXL3 tensors; load the whole checkpoint")
     for file in _checkpoint_files(model_path):
-        with safetensors.safe_open(file, framework="pt", device=str(device)) as f:
+        with open_shard(file, device) as f:
             for raw_name in f.keys():
                 name = _rename(raw_name)
                 if name is not None and name.startswith(VISION_KEY_PREFIXES):
@@ -869,7 +870,8 @@ def iter_expert_pieces(model_path: str, config, kind, *, layers=None, parallel: 
     main = iter_nvfp4_expert_pieces(model_path, _CheckpointMoELayers(config),
                                     nvfp4_expert_spec(model_path, config),
                                     parallel=parallel, workers=workers, chunk=chunk)
-    return itertools.chain(main, _mtp_expert_pieces(model_path, bank_layer=config.num_moe_layers - 1))
+    return itertools.chain(main, _mtp_expert_pieces(model_path, bank_layer=config.num_moe_layers - 1,
+                                                    parallel=parallel, workers=workers, chunk=chunk))
 
 
 _EXL3_EXPERT_RE = re.compile(
@@ -903,10 +905,17 @@ def _exl3_expert_pieces(model_path: str, config, *, parallel: bool, workers: int
                                    desc="Qwen3.8-Flash-Next EXL3 experts")
 
 
-def _mtp_expert_pieces(model_path: str, *, bank_layer: int):
-    """One piece per MTP expert in the checkpoint experts' form (``gate`` / ``up`` / ``down`` e2m1 codes, their e4m3
-    ``_scale`` and fp32 ``_global``), quantized from the stacked bf16 ``mtp.layers.0.mlp.experts.*`` (on the GPU)."""
+_MTP_BATCH = 8  # experts quantized at once: ~0.6 GiB of temporaries on the GPU, given back at the end
+
+
+def _mtp_expert_pieces(model_path: str, *, bank_layer: int, parallel: bool = False, workers: int = 8, chunk: int = 8 << 20):
+    """The MTP experts in the checkpoint experts' form (``gate`` / ``up`` / ``down`` e2m1 codes, their e4m3
+    ``_scale`` and fp32 ``_global``), a few a piece, quantized from the stacked bf16 ``mtp.layers.0.mlp.experts.*``
+    (on the GPU). ``parallel`` reads those with the other experts' reader, not through the page cache."""
     from freetoken.models.loader import safetensors_weight_map
+    from freetoken.models.weight import iter_expert_tensors_parallel
+    from freetoken.moe import early_load
+    from freetoken.utils.torch_utils import release_cached_vram
 
     from .mtp_head import quantize_nvfp4
 
@@ -914,26 +923,36 @@ def _mtp_expert_pieces(model_path: str, *, bank_layer: int):
     weight_map = safetensors_weight_map(folder)
     names = {leaf: f"mtp.layers.0.mlp.experts.{leaf}" for leaf in ("gate_up_proj", "down_proj")}
     device = torch.device("cuda", torch.cuda.current_device())
-    stacked = {}
-    for leaf, name in names.items():
+    for name in names.values():
         if name not in weight_map:
             raise ValueError(f"FREETOKEN_MTP=1: no {name} in this checkpoint (the head's experts are read as stacked "
                              f"bf16, as RadixArk/Qwen3.8-Flash-Next-NVFP4 ships them)")
-        with safetensors.safe_open(os.path.join(folder, weight_map[name]), framework="pt", device="cpu") as f:
-            stacked[leaf] = f.get_tensor(name)
+    stacked = {}
+    if parallel:
+        leaves = {name: leaf for leaf, name in names.items()}
+        for name, tensor in iter_expert_tensors_parallel(folder, leaves.__contains__, workers=workers, chunk=chunk):
+            stacked[leaves[name]] = tensor
+    for leaf, name in names.items():
+        if leaf not in stacked:
+            with safetensors.safe_open(os.path.join(folder, weight_map[name]), framework="pt", device="cpu") as f:
+                stacked[leaf] = f.get_tensor(name)
         if stacked[leaf].dtype is not torch.bfloat16:
             raise ValueError(f"FREETOKEN_MTP=1: {name} is {stacked[leaf].dtype}, the head's experts are read as bf16")
     gate_up, down = stacked["gate_up_proj"], stacked["down_proj"]
     inter = gate_up.shape[1] // 2
-    for e in range(gate_up.shape[0]):
+    early_load.gpu_turn()
+    for e0 in range(0, gate_up.shape[0], _MTP_BATCH):
+        e1 = min(e0 + _MTP_BATCH, gate_up.shape[0])
         piece = {}
-        gu = gate_up[e].to(device)
-        for role, w in (("gate", gu[:inter]), ("up", gu[inter:]), ("down", down[e].to(device))):
+        gu = gate_up[e0:e1].to(device)
+        for role, w in (("gate", gu[:, :inter]), ("up", gu[:, inter:]), ("down", down[e0:e1].to(device))):
             codes, scale, glob = quantize_nvfp4(w)
-            piece[role] = codes.cpu().unsqueeze(0)
-            piece[role + "_scale"] = scale.cpu().unsqueeze(0)
-            piece[role + "_global"] = glob.to(torch.float32).cpu().reshape(1, 1)
-        yield bank_layer, e, e + 1, piece
+            piece[role] = codes.cpu()
+            piece[role + "_scale"] = scale.cpu()
+            piece[role + "_global"] = glob.to(torch.float32).cpu()
+        yield bank_layer, e0, e1, piece
+    del gate_up, down, stacked, gu, w, codes, scale, glob
+    release_cached_vram()
 
 
 __all__ = [

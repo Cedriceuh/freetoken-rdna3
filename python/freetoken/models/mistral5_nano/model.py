@@ -405,7 +405,7 @@ class MistralLarge5ForCausalLM(BaseLLMModel):
                 from freetoken.layers.quantization import int8_weight_only
 
                 if int8_weight_only.enabled():  # before the merges: the engine's own pass then finds nothing left
-                    int8_weight_only.convert_model(self)
+                    int8_weight_only.convert_model(self, compacted=int8_weight_only.compacts())
                 self.model.prepare_fused()
             return
         # Widen the head once, before the engine sizes its VRAM pools: the default fp32-logits

@@ -7,6 +7,7 @@ import gc
 import itertools
 import math
 import os
+import threading
 import time
 from datetime import timedelta
 from typing import Any, Callable, Dict, Iterable, Iterator, NamedTuple, Tuple
@@ -34,13 +35,14 @@ from freetoken.distributed import (
 from freetoken.distributed.split import tp_shares
 from freetoken.gpu_select import gpu_identity
 from freetoken.checkpoint.ftw import ftw_tensor_names, is_ftw_checkpoint
+from freetoken.page_cache import drop_dense, finish_dense
 from freetoken.layers import OffloadMoELayer, ParallelLMHead, VocabParallelEmbedding, iter_moe_layers, iter_ops, set_rope_device
 from freetoken.layers.quantization import LayerKind, QuantBackend, QuantKind, finalize_quant, set_quant_backend
 from freetoken.layers.quantization.names import name_set
 from freetoken.moe.offload_cache import iter_offload_moe_layers
 from freetoken.mm.config import ENCODER_SECTIONS
 from freetoken.models.config import VISION_KEY_PREFIXES
-from freetoken.models import create_model, load_weight
+from freetoken.models import create_model, load_weight, shared_read
 from freetoken.models.weight import ftw_lacks_vision
 from freetoken.moe import is_offload_moe_strategy, prefill_hooks
 from freetoken.moe.expert_banks import attach_resident_banks, load_expert_banks, pin_probe_enabled
@@ -681,6 +683,8 @@ class Engine:
         set_global_ctx(self.ctx)
 
         self.tp_cpu_group = self._init_communication(config)
+        # the ranks read each expert shard once between them (FREETOKEN_SHARED_EXPERT_READ), None: each for itself
+        self._shared_read = shared_read.connect(config.tp_info.rank, config.tp_info.size, self.tp_cpu_group)
         free_min, free_max = self._sync_get_memory()
         init_free_memory = free_max  # startup KV sizing: cross-rank MAX (the MIN under FREETOKEN_TP_ALLOW_IMBALANCE when the ranks differ by > 2 GiB)
         self._baseline_free = free_min  # rebuild baseline: cross-rank MIN, deterministic across ranks
@@ -702,6 +706,7 @@ class Engine:
         if MTP_ENABLED and getattr(self.model, "mtp", None) is None:
             raise ValueError("FREETOKEN_MTP=1, but this model has no MTP head (only Qwen3.8-Flash-Next has one here): "
                              "unset it, or start with rdna3/serve.sh --no-mtp")
+        self._early_experts = self._start_expert_load(config)
         self._load_weights(config)
         if config.active_encoders:
             from freetoken.models.blocks import SupportsMultimodal
@@ -716,6 +721,9 @@ class Engine:
         # draft weights load before any pool is sized, so every free-memory read below counts them
         self.spec: SpecRuntime | None = _spec_runner()(config, self) if config.speculative_algorithm is not None else None
         post_weights_free = self._sync_get_memory()[0]
+        if config.tp_info.is_primary() and not config.use_dummy_weight:
+            # every rank has read them: the RAM goes to the experts and the host K/V (1.5 s for 10 GiB, beside the rest)
+            threading.Thread(target=drop_dense, args=(config.model_path,), name="drop-dense", daemon=True).start()
         self._weights_bytes = self._baseline_free - post_weights_free
         self._local_weights_bytes = self._local_baseline_free - self._local_free
         # Pool-budget baseline for the desktop cache sliders: free VRAM after the weights are
@@ -740,31 +748,18 @@ class Engine:
         if hasattr(self.model, "load_host_tables"):
             with _weight_load_context():
                 self._host_tables_bytes += int(self.model.load_host_tables(config) or 0)
+        self.encoder_cache = None
+        self.mm_processor = None
+        if self._early_experts is not None and config.active_encoders:
+            # the experts are still being read: the encoder's first pass (seconds of kernel builds) fits in the wait
+            self._init_encoders(config)
+            torch.cuda.empty_cache()
         if is_offload_moe_strategy(config.moe_strategy):
             self._init_offload_moe_cache(config)
         if hasattr(self.model, "prepare_for_runtime"):
             self.model.prepare_for_runtime()
-        self.encoder_cache = None
-        self.mm_processor = None
-        if config.active_encoders:
-            from freetoken.mm.encoder_cache import EncoderCache
-            from freetoken.mm.processor import get_mm_processor
-
-            self.mm_processor = get_mm_processor(config.model_path, config.mm)
-            self.encoder_cache = EncoderCache(storage=config.mm.embed_cache_device, keep_bytes=config.mm.embed_keep_bytes)
-            logger.info_rank0(
-                f"Multimodal enabled: {type(self.mm_processor).__name__}, encoders "
-                f"{[e.kind for e in config.active_encoders]} on {config.mm.encoder_weights}, serving {sorted(config.served_modalities)}"
-            )
-            self._warmup_encoders()
-        elif any(getattr(config.hf_config, key, None) is not None for key in ENCODER_SECTIONS):
-            logger.info_rank0(
-                "Multimodal disabled: --text-model-only"
-                if config.mm.text_model_only
-                else "Multimodal disabled: --mm-disable"
-                if config.mm.disabled_encoders
-                else "Multimodal disabled: no encoder registered for this architecture"
-            )
+        if self.encoder_cache is None:
+            self._init_encoders(config)
 
         # ======================= KV cache initialization ========================
         new_free = self._sync_get_memory()[1]
@@ -962,8 +957,8 @@ class Engine:
 
         if int8_weight_only.enabled():
             # before the post-weights memory snapshot, so the freed VRAM is budgeted to the MoE / KV pools
-            int8_weight_only.convert_model(self.model)
-            if os.environ.get("FREETOKEN_INT8_COMPACT", "1") == "1":
+            int8_weight_only.convert_model(self.model, compacted=int8_weight_only.compacts())
+            if int8_weight_only.compacts():
                 int8_weight_only.compact_device_tensors(self.model)
         from freetoken.layers.embedding import place_embeddings_on_host
 
@@ -1009,7 +1004,7 @@ class Engine:
         )
 
     def _load_resident_experts(self, config: EngineConfig, layers) -> None:
-        with _weight_load_context():
+        with _weight_load_context(), shared_read.sharing(self._shared_read):
             banks = load_expert_banks(
                 config.model_path,
                 config.model_config,
@@ -1021,6 +1016,27 @@ class Engine:
                 layer_methods=[layer.quant_method for layer in sorted(layers, key=lambda layer: layer.layer_id)],
             )
         attach_resident_banks(layers, banks)
+
+    def _init_encoders(self, config: EngineConfig) -> None:
+        if config.active_encoders:
+            from freetoken.mm.encoder_cache import EncoderCache
+            from freetoken.mm.processor import get_mm_processor
+
+            self.mm_processor = get_mm_processor(config.model_path, config.mm)
+            self.encoder_cache = EncoderCache(storage=config.mm.embed_cache_device, keep_bytes=config.mm.embed_keep_bytes)
+            logger.info_rank0(
+                f"Multimodal enabled: {type(self.mm_processor).__name__}, encoders "
+                f"{[e.kind for e in config.active_encoders]} on {config.mm.encoder_weights}, serving {sorted(config.served_modalities)}"
+            )
+            self._warmup_encoders()
+        elif any(getattr(config.hf_config, key, None) is not None for key in ENCODER_SECTIONS):
+            logger.info_rank0(
+                "Multimodal disabled: --text-model-only"
+                if config.mm.text_model_only
+                else "Multimodal disabled: --mm-disable"
+                if config.mm.disabled_encoders
+                else "Multimodal disabled: no encoder registered for this architecture"
+            )
 
     @torch.inference_mode()
     def _warmup_encoders(self) -> None:
@@ -1166,6 +1182,41 @@ class Engine:
             size, pages, overlap = int(plan[0]), int(plan[1]), bool(plan[2])
         return size, pages, overlap
 
+    def _start_expert_load(self, config: EngineConfig):
+        """The expert banks filled in a thread from now on (moe/early_load.py), for the loads whose every choice is
+        already made: experts of one format read from the checkpoint into banks that are all registered. Else None, and
+        ``_init_offload_moe_cache`` loads them."""
+        from freetoken.layers.quantization import QuantKind
+        from freetoken.moe import early_load
+        from freetoken.moe.expert_banks import method_groups
+        from freetoken.moe.host_banks import born_pinned_default, pin_capped
+
+        if (not early_load.enabled() or self._shared_read is None or self.split_experts or config.use_dummy_weight
+                or config.moe_strategy != "offload" or config.moe_cpu_layers or config.expert_load == "serial"
+                or pin_capped() or _pin_budget_bytes() is not None or born_pinned_default()
+                or is_ftw_checkpoint(config.model_path)):
+            return None
+        methods = offload_layer_methods(self.model)
+        groups = method_groups(methods) if methods else []
+        if len(groups) != 1:
+            return None
+        method = groups[0][0]
+        if method.kind not in (QuantKind.NVFP4, QuantKind.MXFP4, QuantKind.EXL3) or any(s.resident for s in method.layout().values()):
+            return None
+        # a bad cache profile fails in seconds, as it does without the thread
+        resolve_profile(config.moe_cache_split, config.model_path, config.model_config.num_moe_layers, config.model_config.num_experts)
+
+        def load():
+            if config.tp_info.is_primary():  # the read starts once every rank has asked for it
+                finish_dense(config.model_path)
+            with shared_read.sharing(self._shared_read):
+                return load_expert_banks(
+                    config.model_path, config.model_config, method=method, device=self.device,
+                    parallel={"parallel": True}.get(config.expert_load, None),
+                )
+
+        return early_load.EarlyLoad(load)
+
     def _init_offload_moe_cache(self, config: EngineConfig) -> OffloadMoeCache:
         from freetoken.moe.expert_banks import is_mixed
 
@@ -1228,9 +1279,12 @@ class Engine:
         if self.split_experts and (layer_methods is not None or requested_residency is not None):
             raise ValueError("routed experts split across GPUs are served from pinned banks of one format; no mixed formats or OS-locked layers")
         try:
-            with _weight_load_context():
+            with _weight_load_context(), shared_read.sharing(self._shared_read):
                 if self.split_experts:
                     banks = self.split_experts.load_banks(config, method, self.device)
+                elif self._early_experts is not None:
+                    assert requested_residency is None and layer_methods is None
+                    banks, self._early_experts = self._early_experts.result(), None
                 else:
                     banks = load_expert_banks(
                         config.model_path,

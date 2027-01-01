@@ -921,7 +921,10 @@ video_gid="$(getent group video | cut -d: -f3 || true)" render_gid="$(getent gro
   { echo "the 'video' and 'render' groups are missing: they own /dev/kfd and /dev/dri (amdgpu driver)" >&2; exit 2; }
 gpu_flags=(--device=/dev/kfd --device=/dev/dri --group-add "$video_gid" --group-add "$render_gid"
            --security-opt seccomp=unconfined)
-mounts+=(-v "freetoken-rdna3-kcache-$short:/root/.cache/freetoken-rdna3")
+# compiled kernels: one volume for the images built on the same ROCm base (Dockerfile.rdna3's label), else one per image
+kernels="$("$DOCKER" image inspect "$image" --format '{{index .Config.Labels "freetoken.kernel-cache"}}' 2>/dev/null || true)"
+[[ "$kernels" =~ ^[a-z0-9][a-z0-9._-]{1,60}$ ]] || kernels="$short"
+mounts+=(-v "freetoken-rdna3-kcache-$kernels:/root/.cache/freetoken-rdna3")
 # the JIT modules in that volume too (older images build them under ~/.cache/tvm-ffi, lost at each start)
 envs+=(-e TVM_FFI_CACHE_DIR=/root/.cache/freetoken-rdna3/tvm-ffi)
 

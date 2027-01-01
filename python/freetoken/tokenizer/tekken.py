@@ -18,7 +18,10 @@ which is what the reference ``Tekkenizer.encode`` does on raw text.
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
+import os
+from array import array
 from pathlib import Path
 from typing import Any
 
@@ -70,6 +73,32 @@ def _canonical_split(token: bytes, ranks: dict[bytes, int]) -> tuple[bytes, byte
     if last is None:
         raise ValueError("cannot derive a merge for a single-byte token")
     return last
+
+
+def _split_positions(token_bytes: list[bytes], ranks: dict[bytes, int]) -> list[int]:
+    """Where ``_canonical_split`` cuts each token from rank 256 on. Five seconds for a vocabulary of 261,000 tokens, in
+    every process that loads the tokenizer: kept in the cache directory, under the digest of the vocabulary."""
+    digest = hashlib.sha256()
+    for token in token_bytes:
+        digest.update(len(token).to_bytes(4, "little") + token)
+    folder = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "freetoken" / "tekken"
+    path = folder / f"{digest.hexdigest()[:32]}.splits"
+    wanted = len(token_bytes) - 256
+    try:
+        kept = array("H", path.read_bytes())
+        if len(kept) == wanted and all(0 < at < len(token) for at, token in zip(kept, token_bytes[256:])):
+            return list(kept)
+    except (OSError, ValueError):
+        pass
+    splits = [len(_canonical_split(token, ranks)[0]) for token in token_bytes[256:]]
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        part = path.with_suffix(f".{os.getpid()}")
+        part.write_bytes(array("H", splits).tobytes())
+        os.replace(part, path)
+    except (OSError, OverflowError):  # a read-only home, a token past 65,535 bytes: derived again next time
+        pass
+    return splits
 
 
 def _sanitize_surrogates(text: str) -> str:
@@ -280,8 +309,8 @@ def load_tekken_tokenizer(path: str | Path) -> TekkenTokenizer:
             raise ValueError(f"{path}: regular token rank {rank} collides with a special token string")
         vocab[spelled] = n_special + rank
     merges = [
-        (spell(a), spell(b))
-        for a, b in (_canonical_split(token_bytes[rank], ranks) for rank in range(256, inner))
+        (spell(token[:at]), spell(token[at:]))
+        for token, at in zip(token_bytes[256:], _split_positions(token_bytes, ranks))
     ]
     backend = Tokenizer(models.BPE(vocab=vocab, merges=merges, unk_token=None))
     backend.pre_tokenizer = pre_tokenizers.Sequence(

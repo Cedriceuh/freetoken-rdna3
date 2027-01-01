@@ -6,18 +6,21 @@ below, and prints the fix for each.
 
 ## The server takes minutes to start
 
-Normal: ~1.5 minutes on the reference machine to read ~68 GB of experts into RAM and build the plan. The first start
-of a new image also compiles and autotunes GPU kernels (a few more minutes); results are cached in the
-`freetoken-rdna3-kcache-<image id>` Docker volume, so it happens once per image. `/health` answers `"loading"` until
-the weights are in.
+Normal for the largest model: about a minute on the reference machine for Qwen3.8-Flash-Next NVFP4, which reads 78 GiB
+from the disk; 35 to 40 s for Mistral 5 Nano and Qwen4-35B-A3B. The very first start also compiles and autotunes GPU
+kernels (a few more minutes). They are cached in a Docker volume, `freetoken-rdna3-kcache-<ROCm base>`, which the images
+built on the same base share: a rebuilt image compiles only the kernels whose sources changed. `/health` answers
+`"loading"` until the weights are in.
 
 A start that takes twice as long with nothing new to compile: look for `host-mapped memory: N MiB took S s to allocate`
 in the log and at the driver's `evicted_ms` ([below](#long-pauses-in-the-middle-of-a-run)). The host was short of free
 memory, the kernel compacted during the load and the driver stopped the GPU queues meanwhile; the two host settings
 below and `FREETOKEN_MLOCK_EARLY` (on by default) keep it to seconds. The expert files are read from the disk at each
-start, by each rank (Qwen3.8-Flash-Next NVFP4: 2 x 63 GiB, 46-55 s on the reference machine's PCIe 3 drive, whose
-ceiling measured with `dd` is 3.0-3.3 GB/s); the log line `expert banks: ... page-locked for the GPU in` gives the
-time the driver took to map them.
+start, once for both cards (Qwen3.8-Flash-Next NVFP4: 63 GiB in ~21 s on the reference machine's PCIe 3 drive, which
+gives 3.3 to 3.6 GB/s): on a slower drive this is the longest part of the start. The log line `expert banks: ...
+page-locked for the GPU in` gives the time the driver took to map them. A server that fills most of the RAM, or one
+started while the memory is in small pieces, takes the slower path of 4 KiB pages for what is left
+(`FREETOKEN_HUGE_PAGES`, [options.md](options.md)).
 
 ## Slow decode right after starting a new image
 
@@ -155,7 +158,7 @@ when it stops.
 
 Seen once with Qwen3.8-Flash-Next NVFP4 on one card with `--no-mtp`. `sudo dmesg` then shows `sq_intr: error` lines from `amdgpu` and
 no page fault. Stop the server and start it again; the same command then ran normally. The cause is not known
-([journey.md](journey.md#77-still-open)).
+([journey.md](journey.md#78-still-open)).
 
 ## The server stops answering and one card's VRAM empties
 

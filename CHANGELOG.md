@@ -138,6 +138,15 @@ What each change measured, and how it was found: [docs/rdna3/journey.md](docs/rd
 
 ### Faster, the same bits
 
+- Servers start in about half the time: Qwen3.8-Flash-Next NVFP4 in 62-70 s instead of 110-121, Mistral 5 Nano in 36-38 s instead of 110-113,
+  Qwen4-35B-A3B in 31-38 s instead of 62-68, EXL3 3.05 bpw in 79 s instead of 127 (60 instead of 99 on one card). The experts are read once for both cards
+  (`FREETOKEN_SHARED_EXPERT_READ`), while the dense weights load (`FREETOKEN_EARLY_EXPERTS`), which are themselves read during the
+  imports (`FREETOKEN_WARM_DENSE`, `FREETOKEN_DENSE_READ`); the memory the cards read uses 2 MiB pages (`FREETOKEN_HUGE_PAGES`)
+  ([journey.md](docs/rdna3/journey.md#77-a-start-in-half-the-time-2027-01-01)).
+  Known defect: on most starts, Qwen4-35B-A3B on two cards then answers a short agent turn in 0.45 s instead of 0.15-0.2
+  ([journey.md](docs/rdna3/journey.md#78-still-open)).
+- A rebuilt image no longer compiles every GPU kernel again: the images on one ROCm base share their kernel cache.
+
 - A Triton launch costs 9.5 us of host time instead of 14.5; the small all-reduces between two cards go through host
   memory in parts, the second card reading the first while the last is still written.
 

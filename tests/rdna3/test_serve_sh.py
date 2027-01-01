@@ -28,6 +28,7 @@ case "$1" in
     exit 0 ;;
   image)
     [ -n "${STUB_IMAGE_ID:-}" ] || exit 1
+    [[ "$*" == *kernel-cache* ]] && { echo "${STUB_KERNELS:-<no value>}"; exit 0; }
     echo "$STUB_IMAGE_ID"; exit 0 ;;
   run)
     [ -n "${STUB_IMAGE_ID:-}" ] || exit 125   # the real one would try to pull the tag
@@ -255,7 +256,7 @@ def test_mistral_consolidated_checkpoint_is_recognized(machine, tmp_path):
     out = machine([*m, "--dry-run"], image_id=IMG)
     assert "--served-model-name mistral5-nano " in out and "--cuda-graph-max-bs 4 " in out, out
     assert "FREETOKEN_TP_SPLIT=0.55" in out and "FREETOKEN_HOST_ALLREDUCE=1" in out, out
-    assert "FREETOKEN_HOST_KV=0" in out and "--expert-load serial" in out, out
+    assert "FREETOKEN_HOST_KV=0" in out and "--expert-load parallel" in out, out
     assert "--speculative-algorithm mtp --speculative-num-steps 2 " in out, out
     out = machine([*m, "--no-mtp", "--dry-run"], image_id=IMG)
     assert "--speculative" not in out and "--memory-ratio 0.81" in out, out
@@ -574,3 +575,16 @@ def test_the_context_goes_to_ram_past_what_the_cards_keep(machine, tmp_path):
     out = machine([*m, "--agents", "2", "--ctx", "500000", "--dry-run"], image_id=IMG)
     assert "past the 262144 positions this checkpoint declares" in out and "-e FREETOKEN_ROPE_MAX_POSITION=1048576" in out, out
     assert "FREETOKEN_ROPE_MAX_POSITION" not in machine([*m, "--agents", "2", "--dry-run"], image_id=IMG)
+
+
+def test_images_on_the_same_base_share_their_compiled_kernels(machine):
+    def volume(**stub):
+        out = machine(["xtx-xt", "--model", "MODEL", "--dry-run"], image_id=IMG, **stub)
+        return re.search(r"freetoken-rdna3-kcache-(\S+?):/root/.cache/freetoken-rdna3", out)[1]
+
+    assert volume(kernels="rocm10.2-fe66c7b7b2d7") == "rocm10.2-fe66c7b7b2d7"
+    assert volume() == IMG.removeprefix("sha256:")[:12]  # an image without the label
+    # the label names the base image: kernels compiled by one ROCm are not handed to another
+    dockerfile = (ROOT / "Dockerfile.rdna3").read_text()
+    base = re.search(r"^FROM \S+@sha256:([0-9a-f]{12})", dockerfile, re.M)[1]
+    assert re.search(r'^LABEL freetoken.kernel-cache="(\S+)"$', dockerfile, re.M)[1].endswith("-" + base)

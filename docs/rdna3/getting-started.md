@@ -123,9 +123,9 @@ The script takes the two largest cards, or the only one, and prints them (the la
 before anything starts, launches it with `serve.sh`, then follows the server: the loaded model, its requests, the cards.
 It listens on this machine alone (`127.0.0.1:7900`) and needs only Python.
 
-Loading takes about 1.5 minutes on the reference machine (it reads ~68 GB of experts into RAM). The very first start of
-a new image also compiles and autotunes GPU kernels for a few more minutes; the results are kept in a Docker volume
-(`freetoken-rdna3-kcache-<image id>`), so later starts are fast. The server is ready when the log prints
+Loading takes from 35 s (Qwen4-35B-A3B, Mistral 5 Nano) to about a minute (Qwen3.8-Flash-Next NVFP4, 78 GiB to read) on
+the reference machine. The very first start also compiles and autotunes GPU kernels for a few more minutes; the results
+are kept in a Docker volume (`freetoken-rdna3-kcache-<ROCm base>`), so later starts are fast. The server is ready when the log prints
 `API server is ready to serve on 127.0.0.1:1919`, or:
 
 ```bash
@@ -285,12 +285,15 @@ docker tag freetoken-rdna3:latest freetoken-rdna3:prev     # keep the current im
 docker build -f Dockerfile.rdna3 -t freetoken-rdna3:latest .
 ```
 
-Then restart the server. The first start of the new image compiles its kernels again (a few minutes, once).
+Then restart the server. The new image takes the kernels the previous one compiled and compiles only those whose sources
+changed; all of them, for a few minutes, when the ROCm base changed.
 `rdna3/serve.sh --check` says when the image was built from another commit than the checkout. To go back:
 `docker tag freetoken-rdna3:prev freetoken-rdna3:latest`, or `--image freetoken-rdna3:prev` for one run.
 
-Each image keeps its compiled kernels in its own volume; `docker volume ls --filter name=freetoken-rdna3-kcache` lists
-them, and the volume of an image you deleted can go (`docker volume rm <name>`).
+The images built on the same ROCm base keep their compiled kernels in one volume (an image without the
+`freetoken.kernel-cache` label in a volume of its own, named after its id);
+`docker volume ls --filter name=freetoken-rdna3-kcache` lists them, and the volume of images you deleted can go
+(`docker volume rm <name>`).
 
 ## Next
 
