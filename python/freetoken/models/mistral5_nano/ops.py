@@ -490,14 +490,15 @@ class SideReduce:
     stream of their own, under work that does not need them. Both ranks start them in the same order."""
 
     MIN_ROWS = 2048
+    MIN_ROWS_CACHED = 4096  # with the experts in the slot cache: a shorter chunk waits for their copies, not for the sums
     _one: "SideReduce | None" = None
 
     def __init__(self) -> None:
         self.comm, self.stream = DistributedCommunicator(), side_stream(priority=-1)
 
     @classmethod
-    def get(cls, rows: int) -> "SideReduce | None":
-        if not _AR_OVERLAP or rows < cls.MIN_ROWS or get_tp_info().size != 2:
+    def get(cls, rows: int, cached: bool = False) -> "SideReduce | None":
+        if not _AR_OVERLAP or rows < (cls.MIN_ROWS_CACHED if cached else cls.MIN_ROWS) or get_tp_info().size != 2:
             return None
         cls._one = cls._one or cls()
         return cls._one
@@ -629,17 +630,26 @@ class Mistral5MoE(Mistral5Router):
     def forward_prompt(self, ffn_input: torch.Tensor, admitted) -> tuple[torch.Tensor, torch.Tensor]:
         """After the mixer: (routed output, shared output) of ``admit_prompt``'s chunk."""
         weights, ids, latent, slot_map = admitted
+        self.experts.offload_cache.start_engine_copies()
         shared = self.shared_experts.forward(ffn_input)
         combined = self.experts.prefill_finish(latent, weights, ids, slot_map).to(torch.bfloat16)
         return linear_bf16(self.routed_expert_norm.forward(combined), weight_of(self.routed_expert_up_proj)), shared
 
-    def forward_overlapped(self, routed_normed: torch.Tensor, side: SideReduce, between) -> torch.Tensor:
-        """A prompt chunk's routed branch; ``between()`` queues other work once the experts' first projection is queued."""
-        _, weights, ids, latent = self.route_latent(routed_normed)
+    def forward_overlapped(self, routed_normed: torch.Tensor, side: SideReduce, between, admitted=None) -> torch.Tensor:
+        """A prompt chunk's routed branch; ``between()`` queues other work once the experts' first projection is queued.
+        ``admitted``: ``admit_prompt``'s, for a chunk read from the slot cache."""
+        if admitted is None:
+            _, weights, ids, latent = self.route_latent(routed_normed)
+        else:
+            self.experts.offload_cache.start_engine_copies()
         prefill_hooks.BETWEEN[0], self.experts.defer_all_reduce = between, True
         try:
-            combined = self.experts.routed_forward(
-                latent.to(torch.bfloat16), weights.contiguous(), ids.to(torch.int32).contiguous()).to(torch.bfloat16)
+            if admitted is not None:
+                weights, ids, latent, slot_map = admitted
+                combined = self.experts.prefill_finish(latent, weights, ids, slot_map).to(torch.bfloat16)
+            else:
+                combined = self.experts.routed_forward(
+                    latent.to(torch.bfloat16), weights.contiguous(), ids.to(torch.int32).contiguous()).to(torch.bfloat16)
         finally:
             self.experts.defer_all_reduce = False
         if prefill_hooks.BETWEEN[0] is not None:

@@ -10,6 +10,9 @@ from __future__ import annotations
 
 import math
 import os
+import threading
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 import torch
@@ -88,15 +91,90 @@ class _PackThreads:
         self._before = torch.get_num_threads()
         self._alone = False
 
-    def fit(self, out: dict[str, torch.Tensor]) -> None:
-        alone = sum(t.nbytes for t in out.values()) < self._WHOLE
+    def fit(self, nbytes: int) -> bool:
+        """For a piece that fills ``nbytes`` of the banks; whether it is packed by one thread."""
+        alone = nbytes < self._WHOLE
         if alone != self._alone:
             torch.set_num_threads(1 if alone else self._before)
             self._alone = alone
+        return alone
 
     def close(self) -> None:
         if self._alone:
             torch.set_num_threads(self._before)
+
+
+class _Copiers:
+    """The copies of small packs, made by other threads (FREETOKEN_PACK_THREADS, default 4; 0: where they are listed).
+
+    With the experts read ahead of the ranks, the one thread that packs them was what a start waited for. All of its
+    Python stays in it: packs run whole in several threads were slower than in one, each of their dozen calls waiting for
+    the interpreter lock. So the copies of some experts are handed over at once, as one call that holds no lock."""
+
+    _BYTES = 16 << 20  # a turn: a few ms of copies
+
+    def __init__(self, done: Callable[[int, int], None], threads: int) -> None:
+        self._done = done  # (layer, experts) once they are in their bank
+        self._pool = ThreadPoolExecutor(threads, thread_name_prefix="expert-copy")
+        self._room = threading.Semaphore(2 * threads)  # what is in hand keeps the reader's buffers from serving again
+        self._exc: BaseException | None = None
+        self._empty()
+
+    def _empty(self) -> None:
+        self._to: list[torch.Tensor] = []
+        self._from: list[torch.Tensor] = []
+        self._filled: list[tuple[int, int]] = []
+        self._nbytes = 0
+
+    def put(self, layer: int, count: int, copies: list[tuple[torch.Tensor, torch.Tensor]], nbytes: int) -> None:
+        for dst, src in copies:
+            self._to.append(dst)
+            self._from.append(src)
+        self._filled.append((layer, count))
+        self._nbytes += nbytes
+        if self._nbytes >= self._BYTES:
+            self._hand_over()
+
+    def _hand_over(self) -> None:
+        self._room.acquire()
+        if self._exc is not None:
+            raise self._exc
+        turn = [self._to, self._from, self._filled]
+        self._empty()
+        self._pool.submit(self._run, turn)
+
+    def _run(self, turn: list[list]) -> None:
+        try:
+            torch.set_num_threads(1)  # of this thread's copies: see _PackThreads
+            with torch.inference_mode():
+                torch._foreach_copy_(turn[0], turn[1])
+            filled = turn[2]
+            turn.clear()  # the reader's buffers, before the next turn is let in
+            for layer, count in filled:
+                self._done(layer, count)
+        except BaseException as exc:  # noqa: BLE001 -- raised in the thread that lists the copies
+            self._exc = exc
+        finally:
+            self._room.release()
+
+    def finish(self) -> None:
+        """Returns once everything is in the banks."""
+        if self._to:
+            self._hand_over()
+        self._pool.shutdown()
+        if self._exc is not None:
+            raise self._exc
+
+    def close(self) -> None:
+        self._empty()
+        self._pool.shutdown(cancel_futures=True)
+
+
+def _pack_threads() -> int:
+    try:
+        return int(os.environ.get("FREETOKEN_PACK_THREADS", "4"))
+    except ValueError:
+        return 4
 
 
 def build_expert_banks(
@@ -129,7 +207,7 @@ def build_expert_banks(
     from freetoken.moe.legacy_format import legacy_format_for
 
     kernel = method.kernel
-    pack, layout, stored = method.pack, method.layout(), None
+    pack, copies, layout, stored = method.pack, method.copies, method.layout(), None
     if shard is not None:
         # packed at the stored width, not the method's own (a GPU shard's) width
         slicing = method.expert_slicing()
@@ -140,10 +218,14 @@ def build_expert_banks(
 
         def pack(piece, out):
             return kernel.pack(slicing.slice_pieces(piece, shard), cfg, out)
+
+        def copies(piece, out):
+            return kernel.copies(slicing.slice_pieces(piece, shard), cfg, out)
     E = method.cfg.num_experts
     ids = list(range(num_layers)) if layers is None else sorted(layers)
     filled = set(ids)
     specs = {role: ((E, *spec.shape), spec.dtype) for role, spec in layout.items() if not spec.resident}
+    expert_bytes = sum(math.prod(shape[1:]) * dtype.itemsize for shape, dtype in specs.values())
     if resident:
         assert layer_sink is None
         hb = None
@@ -181,25 +263,41 @@ def build_expert_banks(
         tracker = LayerCompletionTracker(E, hb, sink) if sink is not None else None
         # a reader that skips a layer or mislabels a piece must fail here, not serve uninitialized rows
         written = torch.zeros(num_layers, E, dtype=torch.int32)
-        for layer_id, e0, e1, piece in pieces:
-            if not (0 <= layer_id < num_layers and 0 <= e0 < e1 <= E):
-                raise ValueError(f"expert piece out of range: layer {layer_id}, experts {e0}:{e1} of {num_layers} x {E}")
-            if layer_id not in filled:
-                continue
-            # refuse before writing: a duplicate row would also complete the layer early and hand the sink a half-filled bank
-            if written[layer_id, e0:e1].any():
-                raise ValueError(f"expert rows written more than once: layer {layer_id}, experts {e0}:{e1}")
-            written[layer_id, e0:e1] = 1
-            if prefault is not None:
-                prefault.reach(position.get(layer_id, 0))
-            out = {role: banks[role][layer_id][e0:e1] for role in specs}
-            threads.fit(out)
-            got = pack(piece, out)
-            for role, values in got.items():
-                alphas[role][layer_id * E + e0 : layer_id * E + e1] = values.to(alphas[role].dtype)
+
+        def note(layer_id: int, count: int) -> None:
             if tracker is not None:
-                for _ in range(e1 - e0):
+                for _ in range(count):
                     tracker.note(layer_id)
+
+        # not for the converter: its sink writes a layer out where the last of its experts is packed
+        copiers = _Copiers(note, _pack_threads()) if hb is not None and layer_sink is None and _pack_threads() > 0 else None
+        try:
+            for layer_id, e0, e1, piece in pieces:
+                if not (0 <= layer_id < num_layers and 0 <= e0 < e1 <= E):
+                    raise ValueError(f"expert piece out of range: layer {layer_id}, experts {e0}:{e1} of {num_layers} x {E}")
+                if layer_id not in filled:
+                    continue
+                # refuse before writing: a duplicate row would also complete the layer early and hand the sink a half-filled bank
+                if written[layer_id, e0:e1].any():
+                    raise ValueError(f"expert rows written more than once: layer {layer_id}, experts {e0}:{e1}")
+                written[layer_id, e0:e1] = 1
+                if prefault is not None:
+                    prefault.reach(position.get(layer_id, 0))
+                out = {role: banks[role][layer_id][e0:e1] for role in specs}
+                nbytes = (e1 - e0) * expert_bytes
+                listed = copies(piece, out) if threads.fit(nbytes) and copiers is not None else None
+                if listed is not None:
+                    copiers.put(layer_id, e1 - e0, listed, nbytes)
+                    continue
+                got = pack(piece, out)
+                for role, values in got.items():
+                    alphas[role][layer_id * E + e0 : layer_id * E + e1] = values.to(alphas[role].dtype)
+                note(layer_id, e1 - e0)
+            if copiers is not None:
+                copiers.finish()
+        finally:
+            if copiers is not None:
+                copiers.close()
         missing = (written[ids] == 0).nonzero().tolist()
         if missing:
             missing = [[ids[l], e] for l, e in missing]
@@ -212,9 +310,10 @@ def build_expert_banks(
             threads.close()
     else:
         # every bank gets filled: its pages are faulted in a few layers ahead of the fill
-        prefault = Prefault([[hb[role][l] for role in specs] for l in ids]) if hb is not None else None
+        pinned = torch.cuda.is_available() and not resident
+        prefault = Prefault([[hb[role][l] for role in specs] for l in ids], lock=pinned) if hb is not None else None
         try:
-            if torch.cuda.is_available() and not resident:
+            if pinned:
                 with PinPipeline() as pins:
                     _fill(pins)
             else:
@@ -463,7 +562,7 @@ def load_expert_banks(
         # it OOMs where the serial path (reclaimable file mmap) survives. Drop to serial when
         # free RAM can't cover the banks + one shard's transient. (--expert-load serial/parallel
         # bypass this by forcing ``parallel`` explicitly.)
-        if parallel and not _host_ram_fits_parallel(model_path):
+        if parallel and not (peers is not None and peers.under_way) and not _host_ram_fits_parallel(model_path):
             logger.warning_rank0(
                 "expert banks: low free RAM -> serial build (avoids parallel-reader OOM; "
                 "override with --expert-load parallel)"

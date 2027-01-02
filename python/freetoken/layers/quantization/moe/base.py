@@ -122,21 +122,26 @@ def fused_piece(pieces: dict[str, torch.Tensor], role: str) -> torch.Tensor:
     return torch.cat([pieces["gate" + suffix], pieces["up" + suffix]], dim=1)
 
 
-def copy_fused(dst: torch.Tensor, pieces: dict[str, torch.Tensor], role: str) -> None:
+Copies = list[tuple[torch.Tensor, torch.Tensor]]  # (rows of a bank, what goes there)
+
+
+def fused_copies(dst: torch.Tensor, pieces: dict[str, torch.Tensor], role: str) -> Copies:
     """``dst.copy_(fused_piece(pieces, role))`` without the concatenated copy in between: separate gate and up
     pieces go straight to their rows of the bank (a load packs one expert at a time, and the temporary was a fresh
     1.5 MB allocation for each: 5.4 s of a 23 s expert load of Qwen4-35B-A3B NVFP4)."""
     if role in pieces:
-        dst.copy_(pieces[role])
-        return
+        return [(dst, pieces[role])]
     suffix = role[len("gate_up"):]
     gate, up = pieces["gate" + suffix], pieces["up" + suffix]
     half = gate.shape[1]
     if dst.shape[1] != half + up.shape[1] or dst.shape[2:] != gate.shape[2:] or gate.shape[2:] != up.shape[2:]:
-        dst.copy_(fused_piece(pieces, role))  # shapes that only broadcast: as before
-        return
-    dst[:, :half].copy_(gate)
-    dst[:, half:].copy_(up)
+        return [(dst, fused_piece(pieces, role))]  # shapes that only broadcast
+    return [(dst[:, :half], gate), (dst[:, half:], up)]
+
+
+def run_copies(copies: Copies) -> None:
+    for dst, src in copies:
+        dst.copy_(src)
 
 
 def global_rows(piece: torch.Tensor, rows: int) -> torch.Tensor:
@@ -248,6 +253,11 @@ class MoEKernel(ABC):
     def pack(self, pieces: dict[str, torch.Tensor], cfg: MoEConfig, out: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         """Write one batch of expert pieces into ``out`` rows; returns the GPU-resident per-expert values, if any."""
 
+    def copies(self, pieces: dict[str, torch.Tensor], cfg: MoEConfig, out: dict[str, torch.Tensor]) -> Copies | None:
+        """``pack`` as the copies it comes down to, none of them made yet: a load hands those of several experts to another
+        thread at once (moe/expert_banks.py). None where a pack is more than copies."""
+        return None
+
     @abstractmethod
     def apply(self, layer: Any, x: torch.Tensor, topk_weights: torch.Tensor, topk_ids: torch.Tensor, view: ExpertView, *, is_prefill: bool) -> torch.Tensor: ...
 
@@ -269,6 +279,9 @@ class MoEMethod(QuantMethod):
 
     def pack(self, pieces: dict[str, torch.Tensor], out: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         return self.kernel.pack(pieces, self.cfg, out)
+
+    def copies(self, pieces: dict[str, torch.Tensor], out: dict[str, torch.Tensor]) -> Copies | None:
+        return self.kernel.copies(pieces, self.cfg, out)
 
     def slot_limit(self) -> int | None:
         return self.kernel.slot_limit(self.cfg)

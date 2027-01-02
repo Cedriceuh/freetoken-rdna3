@@ -5,8 +5,10 @@ import json
 import os
 import re
 import struct
+import threading
 from dataclasses import dataclass
-from typing import Iterable, Iterator
+from types import MappingProxyType
+from typing import Iterable, Iterator, Mapping
 
 import torch
 from freetoken.utils import div_ceil, download_hf_weight
@@ -58,25 +60,45 @@ def _weight_index_path(model_folder: str) -> str | None:
     return None
 
 
+_indexes: dict[str, tuple[tuple[int, int], Mapping[str, str]]] = {}  # path -> (size, mtime), its map
+_indexes_lock = threading.Lock()
+
+
+def _index_map(path: str) -> Mapping[str, str]:
+    """The tensor -> shard map of an index file, parsed once a load: Qwen3.8-Flash-Next's is 34 MB, and its parse keeps the
+    interpreter lock from the thread that packs the experts."""
+    with _indexes_lock:
+        with open(path, encoding="utf-8") as f:
+            st = os.fstat(f.fileno())
+            state = (st.st_size, st.st_mtime_ns)
+            if path not in _indexes or _indexes[path][0] != state:
+                _indexes[path] = state, MappingProxyType(json.load(f)["weight_map"])
+        return _indexes[path][1]
+
+
+def forget_indexes() -> None:
+    """Frees the parsed indexes, once a model is loaded."""
+    with _indexes_lock:
+        _indexes.clear()
+
+
 def iter_weight_files(model_path: str) -> list[str]:
     model_folder = download_hf_weight(model_path)
     # The index is authoritative: download_hf_weight only fetches the shards it names, and it
     # covers subdirectory layouts (nvidia's FP4-Local releases ship tensors/model-*.safetensors).
     index = _weight_index_path(model_folder)
     if index is not None:
-        with open(index, encoding="utf-8") as f:
-            shards = sorted(set(json.load(f)["weight_map"].values()))
-        return [os.path.join(model_folder, shard) for shard in shards]
+        return [os.path.join(model_folder, shard) for shard in sorted(set(_index_map(index).values()))]
     files = glob.glob(f"{model_folder}/*.safetensors")
     return [f for f in files if not f.endswith("consolidated.safetensors")] or files
 
 
-def safetensors_weight_map(folder: str) -> dict[str, str]:
-    """Tensor name -> shard basename, from the index or from each shard's header when the checkpoint ships none."""
+def safetensors_weight_map(folder: str) -> Mapping[str, str]:
+    """Tensor name -> shard basename, from the index or from each shard's header when the checkpoint ships none. Read-only:
+    the loads of a process share it."""
     index = _weight_index_path(folder)
     if index is not None:
-        with open(index, encoding="utf-8") as f:
-            return json.load(f)["weight_map"]
+        return _index_map(index)
     weight_map: dict[str, str] = {}
     for path in sorted(iter_weight_files(folder)):
         with open(path, "rb") as fh:

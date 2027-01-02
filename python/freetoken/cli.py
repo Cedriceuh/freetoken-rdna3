@@ -25,12 +25,19 @@ Use "ft --version" to print the FreeToken version.""",
 
 
 def _run_serve(argv: list[str]) -> int:
-    from freetoken.page_cache import warm_dense
+    from freetoken import early_read, early_workers, page_cache
 
-    warm_dense(argv)  # before the imports below, which take seconds
-    from freetoken.server import launch_server
+    # before the imports below, which take seconds: the weights on their way, and the workers at the same imports
+    if early_read.start(argv) is None:
+        page_cache.warm_dense(argv)
+    workers = early_workers.start(argv)
+    try:
+        from freetoken.server import launch_server
 
-    launch_server(argv=argv, prog="ft serve")
+        launch_server(argv=argv, prog="ft serve", workers=workers)
+    finally:
+        if workers is not None:
+            workers.drop()
     return 0
 
 

@@ -11,19 +11,29 @@ from .utils import load_jit
 
 @lru_cache(maxsize=None)
 def _module():
-    return load_jit("ordered_copy", "v11", cuda_files=["ordered_copy.cuh"],
+    return load_jit("ordered_copy", "v15", cuda_files=["ordered_copy.cuh"],
                     cuda_wrappers=[(f, f"&OrderedCopy::{f}")
-                                   for f in ("create", "copy", "swap", "announce", "wait", "busy", "destroy")])
+                                   for f in ("create", "copy", "batch", "has_batch", "swap", "announce", "wait", "busy", "destroy")])
 
 
 class OrderedCopier:
     """``flag``: host address of the uint64 the ended copies are reported to. ``engine``: mask bit (1 or 2) of the copy
     engine the next copies take."""
 
-    def __init__(self, flag: int) -> None:
+    def __init__(self, flag: int, batches: bool = False) -> None:
         self._m, self._anchor = _module(), torch.zeros(1, device=torch.cuda.current_device())
         self.engine = 1
-        self.handle = self._m.create(flag)
+        self.handle = self._m.create(flag, int(batches))
+
+    def claim_engines(self, host: int) -> None:
+        """A copy of a few bytes to host memory at ``host`` on each of the two engines, at the start: the runtime opens an engine's
+        queue at its first copy, and the driver gives queues the engines in turn. Opened later, with another queue of the
+        card in between, both can be on one engine, where the two ways of a message wait for each other (5 ms each)."""
+        before = self.engine
+        for self.engine in (1, 2):
+            self.copy(torch.tensor([host]), torch.tensor([self._anchor.data_ptr()]), torch.tensor([self._anchor.nbytes]),
+                      to_host=True, first=0, each=False)
+        self.engine = before
 
     def copy(self, dst: torch.Tensor, src: torch.Tensor, sizes: torch.Tensor, *, to_host: bool, first: int, each: bool,
              after: tuple[int, int] = (0, 0), beside: int = 0) -> None:
@@ -73,16 +83,18 @@ class OrderedCopier:
 class CopyBatches:
     """Batches of host-to-VRAM copies on copy engine ``engine``, one queued right behind the other instead of each behind
     the completion of the last (HIP's stream copies). ``flag`` / ``flag_dev``: host and device address of a uint64.
-    ``beside``: a copier whose announced messages go first: the batches pause while one is under way."""
+    ``other``: the copier of the messages between the ranks, which takes the other engine from a batch on; ``yields``: the
+    batches pause while a message it announced is under way."""
 
-    def __init__(self, flag: int, flag_dev: int, engine: int, beside: OrderedCopier | None = None) -> None:
-        self._copier, self._flag_dev, self._count = OrderedCopier(flag), flag_dev, 0
-        self._beside = beside.handle if beside is not None else 0
+    def __init__(self, flag: int, flag_dev: int, engine: int, other: OrderedCopier, yields: bool = True, batches: bool = False) -> None:
+        self._copier, self._flag_dev, self._count = OrderedCopier(flag, batches), flag_dev, 0
+        self._other, self._beside = other, other.handle if yields else 0
         self._copier.engine = engine
 
     def copy(self, dst: torch.Tensor, src: torch.Tensor, sizes: torch.Tensor) -> int:
         """Queue a batch (int64 tables) behind the current stream's work; the ticket ``wait`` takes."""
         self._count += 1
+        self._other.engine = 3 - self._copier.engine
         self._copier.copy(dst, src, sizes, to_host=False, first=self._count, each=False, beside=self._beside)
         return self._count
 
@@ -92,3 +104,18 @@ class CopyBatches:
 
     def close(self) -> None:
         self._copier.close()
+
+
+class ManyCopies(CopyBatches):
+    """CopyBatches for hundreds of copies of a few hundred KiB, in the runtime's batch call: 26 GB/s where a call per copy
+    gives 15. That call always takes engine 1. ``ok``: the runtime has it."""
+
+    def __init__(self, flag: int, flag_dev: int, other: OrderedCopier, yields: bool = True) -> None:
+        super().__init__(flag, flag_dev, 1, other, yields, batches=True)
+        self.ok = bool(self._copier._m.has_batch(self._copier.handle))
+
+    def copy(self, dst: torch.Tensor, src: torch.Tensor, sizes: torch.Tensor) -> int:
+        self._count += 1
+        self._other.engine = 2
+        self._copier._m.batch(self._copier.handle, self._copier._anchor, dst, src, sizes, self._count, self._beside)
+        return self._count

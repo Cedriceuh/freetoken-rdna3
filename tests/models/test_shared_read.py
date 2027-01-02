@@ -78,6 +78,12 @@ def _rank(rank: int, folder: str, port: int, case: str, out) -> None:
         assert shared is not None
         shared_read.SEGMENT = 200_000
         shared_read.segments_of.__defaults__ = (200_000, 4096)
+        if case == "remember":
+            with shared_read.sharing(shared):
+                _read(folder)
+            shared.finish(folder)
+            out.put((rank, "kept", None))
+            return
         seen = {"buffers": 0}
         real = shared_read.Round.close
 
@@ -94,6 +100,11 @@ def _rank(rank: int, folder: str, port: int, case: str, out) -> None:
                 first_buffers = seen["buffers"]
                 again = _read(folder, pause=0.0 if rank else 0.02)
                 out.put((rank, (first, again), first_buffers))
+            elif case == "early":
+                assert shared.under_way
+                got = _read(folder, pause=0.02 if rank else 0.0)
+                shared.finish(folder)
+                out.put((rank, got, None))
             elif case == "different":
                 out.put((rank, _read(folder, wanted=lambda n: ".experts." in n and (rank == 0 or n.endswith("up"))), None))
             elif case in ("pack0", "pack1"):
@@ -146,6 +157,23 @@ def test_both_ranks_get_every_tensor_from_one_read(tmp_path):
         (first, again), _ = got[rank]
         assert first == crcs and again == crcs
         assert 2 <= got[rank][1] <= 12  # buffers serve again: some fifty parts
+
+
+def test_both_ranks_take_over_the_read_of_the_last_start(tmp_path, monkeypatch):
+    from freetoken import early_read, page_cache
+
+    for name in (early_read._PLAN_ENV, early_read._PAGES_ENV, page_cache._RANGES_ENV):
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    crcs, argv = _checkpoint(tmp_path), ["--model", str(tmp_path)]
+    assert early_read.start(argv) is None
+    _run(tmp_path, "remember")
+    reader = early_read.start(argv)
+    assert reader is not None
+    got = _run(tmp_path, "early")
+    assert got[0][0] == crcs and got[1][0] == crcs
+    assert reader.wait(20) == 0
 
 
 def test_ranks_that_want_different_tensors_read_for_themselves(tmp_path):

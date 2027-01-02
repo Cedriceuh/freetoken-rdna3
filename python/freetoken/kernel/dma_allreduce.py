@@ -22,6 +22,7 @@ Env:
   FREETOKEN_DMA_ALLREDUCE_SWAP=0       with "out": a message sent while its caller computes (prefill_hooks.SIDE_AR) keeps the
                                        kernel that reads host memory instead of the copy engine both ways
   FREETOKEN_PREFILL_EXPERT_BATCHES=0   with "out": the expert copies stay on HIP's stream copies
+  FREETOKEN_PREFILL_ENGINE_ROWS=n      with "out": the slot-cache prompts that use them, from n tokens on (moe/offload_cache.py)
   FREETOKEN_PREFILL_EXPERTS_YIELD=0    with "out": they no longer pause while the caller waits for a message
   FREETOKEN_DMA_ALLREDUCE_MIN_KB       smallest message taken (default 20480: a 4096-token block); smaller ones stay on
                                        RCCL / the host path (a short prefill streams its experts over PCIe meanwhile)
@@ -41,7 +42,7 @@ import secrets
 import torch
 
 from .host_allreduce import _HIP_REGISTER_UNCACHED, _hip_library_path, _module
-from .ordered_copy import CopyBatches, OrderedCopier
+from .ordered_copy import CopyBatches, ManyCopies, OrderedCopier
 from freetoken.moe import prefill_hooks
 
 ENABLE_ENV = "FREETOKEN_DMA_ALLREDUCE"
@@ -159,9 +160,13 @@ class DmaAllReduce:
             self._experts = None
             if os.environ.get("FREETOKEN_PREFILL_EXPERT_BATCHES", "1") == "1":
                 # FREETOKEN_PREFILL_EXPERTS_YIELD
-                first = self._sender if os.environ.get("FREETOKEN_PREFILL_EXPERTS_YIELD", "1") == "1" else None
-                self._experts = CopyBatches(self._host + 512 + self.rank * 64, int(dev.value) + 512 + self.rank * 64, 2, first)
+                yields = os.environ.get("FREETOKEN_PREFILL_EXPERTS_YIELD", "1") == "1"
+                at = 512 + self.rank * 64
+                self._experts = CopyBatches(self._host + at, int(dev.value) + at, 2, self._sender, yields)
                 prefill_hooks.EXPERT_BATCHES[0] = self._experts
+                # FREETOKEN_PREFILL_ENGINE_ROWS
+                self._many = ManyCopies(self._host + 256 + at, int(dev.value) + 256 + at, self._sender, yields)
+                prefill_hooks.EXPERT_MANY[0] = self._many if self._many.ok else None
             else:
                 prefill_hooks.EXPERTS_QUEUED[0] = self._sender.avoid_busy_engine
             self._add, self._fetch = _module().mid, _module().mid_bytes
@@ -174,6 +179,8 @@ class DmaAllReduce:
             self._sender, self._experts = OrderedCopier(self._host + self.rank * 64), None
             self._small_slot = [int(dev.value) + _HDR + r * self.slot_bytes for r in range(2)]  # the copy engines' addresses
             self._stage = torch.empty(self.min_bytes, dtype=torch.uint8, device=device)
+        if self._sender is not None:
+            self._sender.claim_engines(self._small_slot[self.rank] if self.small_bytes else self._mine_dev)
         self._pieces = 0  # pieces each rank has sent so far: the same count on both ranks
         # trade_async: its pieces' size, the count after the last trade, the count after the last message of another kind
         self.trade_piece = int(os.environ.get("FREETOKEN_DMA_TRADE_KB", "2048")) << 10
@@ -187,7 +194,8 @@ class DmaAllReduce:
         if self._sender is not None:
             if self._experts is not None:  # first: it looks at the sender's messages
                 self._experts.close()
-                prefill_hooks.EXPERT_BATCHES[0] = self._experts = None
+                self._many.close()
+                prefill_hooks.EXPERT_BATCHES[0] = prefill_hooks.EXPERT_MANY[0] = self._experts = self._many = None
             self._sender.close()
             self._sender = None
         _hip().hipHostUnregister(ctypes.c_void_p(self._host))

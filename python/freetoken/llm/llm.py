@@ -37,6 +37,7 @@ class LLM(Scheduler):
             **kwargs,
         )
         super().__init__(config)
+        self.engine.load_table_in_ram()
         self.pending_requests: List[Tuple[List[int] | str, SamplingParams, List[bytes] | None, object | None]] = []
         self.status_map: Dict[int, RequestStatus] = {}
         self.counter = 0

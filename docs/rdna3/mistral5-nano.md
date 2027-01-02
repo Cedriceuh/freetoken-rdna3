@@ -37,16 +37,16 @@ new part of the prompt, "agent turn" the wait before the first token when ~1k to
 
 | Context | Writing | Reading | Agent turn |
 |---:|---:|---:|---:|
-| 8k | 142 tok/s | 7,300 tok/s | 0.49 s |
-| 16k | 144 tok/s | 7,110 tok/s | 0.50 s |
-| 25k | 144 tok/s | 7,380 tok/s | 0.51 s |
-| 42k | 144 tok/s | 7,010 tok/s | 0.47 s |
-| 58k | 144 tok/s | 6,820 tok/s | 0.50 s |
-| 85k | 144 tok/s | 7,200 tok/s | 0.50 s |
-| 122k | 141 tok/s | 7,040 tok/s | 0.51 s |
-| 163k | 139 tok/s | 6,690 tok/s | 0.52 s |
-| 209k | 137 tok/s | 6,640 tok/s | 0.57 s |
-| 250k | 137 tok/s | 6,050 tok/s | 0.52 s |
+| 9k | 148 tok/s | 7,570 tok/s | 0.43 s |
+| 16k | 145 tok/s | 6,840 tok/s | 0.43 s |
+| 24k | 135 tok/s | 7,040 tok/s | 0.45 s |
+| 39k | 148 tok/s | 7,270 tok/s | 0.45 s |
+| 60k | 144 tok/s | 7,360 tok/s | 0.45 s |
+| 84k | 138 tok/s | 7,290 tok/s | 0.45 s |
+| 122k | 135 tok/s | 6,990 tok/s | 0.46 s |
+| 164k | 135 tok/s | 6,680 tok/s | 0.45 s |
+| 207k | 138 tok/s | 6,470 tok/s | 0.48 s |
+| 259k | 133 tok/s | 6,250 tok/s | 0.47 s |
 
 **One RX 7900 XTX**
 

@@ -31,6 +31,26 @@ def test_shard_tensor_splits_vocab_with_ceil_partition():
     assert rank1.tolist() == value[3:5].tolist()
 
 
+def test_an_index_is_parsed_once_a_load(tmp_path, monkeypatch):
+    import json
+
+    from freetoken.models import loader
+
+    index, parses, load = tmp_path / "model.safetensors.index.json", [], json.load
+    monkeypatch.setattr(loader.json, "load", lambda f: parses.append(1) or load(f))
+    index.write_text(json.dumps({"weight_map": {"a": "1.safetensors", "b": "2.safetensors"}}))
+    first = loader.safetensors_weight_map(str(tmp_path))
+    assert loader.safetensors_weight_map(str(tmp_path)) is first and len(parses) == 1
+    assert [f.rsplit("/", 1)[1] for f in loader.iter_weight_files(str(tmp_path))] == ["1.safetensors", "2.safetensors"]
+    assert len(parses) == 1
+    with pytest.raises(TypeError):
+        first["c"] = "3.safetensors"  # shared by every load of the process
+    index.write_text(json.dumps({"weight_map": {"a": "another.safetensors"}}))
+    assert dict(loader.safetensors_weight_map(str(tmp_path))) == {"a": "another.safetensors"} and len(parses) == 2
+    loader.forget_indexes()
+    assert not loader._indexes
+
+
 def test_iter_weight_files_reads_shards_from_an_indexed_subdirectory(tmp_path):
     """FP4-Local releases keep shards in tensors/; the root glob alone finds nothing."""
     import json

@@ -64,6 +64,29 @@ def test_huge_pages_are_left_when_they_cost_too_much(monkeypatch):
     assert "hg" not in _flags(addr + 4 * MIB) and buf[6 * MIB] == 0
 
 
+def test_huge_pages_are_asked_for_while_the_kernel_has_the_blocks(monkeypatch):
+    monkeypatch.setattr(host_pages, "_late", 0.0)
+    asked = []
+    monkeypatch.setattr(host_pages, "_in_blocks", lambda: asked.append(1) or host_pages._SPARE + 4 * MIB - 1)
+    buf = host_pages.anonymous(8 * MIB)
+    addr = _addr(buf)
+    assert host_pages.fault_in(addr, 4 * MIB) and asked
+    assert "hg" not in _flags(addr) and buf[MIB] == 0
+    monkeypatch.setattr(host_pages, "_in_blocks", lambda: float("inf"))
+    assert host_pages.fault_in(addr + 4 * MIB, 4 * MIB) and "hg" in _flags(addr + 4 * MIB)
+
+
+def test_free_blocks_are_read_from_the_kernel(monkeypatch, tmp_path):
+    table = tmp_path / "buddyinfo"
+    table.write_text("Node 0, zone      DMA      0      0      0      0      0      0      0      0      1      2      2\n"
+                     "Node 0, zone   Normal      9      9      9      9      9      9      9      9      9      3      1\n")
+    real = open
+    monkeypatch.setattr("builtins.open", lambda path, *a, **k: real(table if path == "/proc/buddyinfo" else path, *a, **k))
+    assert host_pages._in_blocks() == 3 * 2 * MIB + 1 * 4 * MIB
+    table.write_text("nothing known")
+    assert host_pages._in_blocks() == float("inf")
+
+
 def test_time_won_is_no_credit_and_a_new_block_starts_afresh(monkeypatch):
     monkeypatch.setattr(host_pages, "_late", 1.0)
     monkeypatch.setattr(host_pages, "_BREAK_EVEN", 1.0)  # any real step is far ahead

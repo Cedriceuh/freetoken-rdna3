@@ -43,7 +43,7 @@ running together share the cards, and each one is slower.
 | Model | RAM locked | Writing | Reading | Agent turn |
 |---|---:|---:|---:|---:|
 | Qwen4-35B-A3B, NVFP4 | 32 GiB | 276-334 tok/s | 10080-12280 tok/s | 0.12-0.18 s |
-| Mistral 5 Nano, MXFP4 experts | 52 GiB | 137-144 tok/s | 6050-7380 tok/s | 0.47-0.57 s |
+| Mistral 5 Nano, MXFP4 experts | 52 GiB | 133-148 tok/s | 6250-7570 tok/s | 0.43-0.48 s |
 | Qwen3.8-Flash-Next, EXL3 3.05 bpw | 63 GiB | 114-133 tok/s | 3510-3830 tok/s | 0.53-0.62 s |
 | Qwen3.8-Flash-Next, NVFP4 | 85 GiB | 109-121 tok/s | 3320-4150 tok/s | 0.80-0.92 s |
 

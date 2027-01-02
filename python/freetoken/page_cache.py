@@ -58,10 +58,19 @@ def _available() -> int:
         return next(int(line.split()[1]) for line in f if line.startswith("MemAvailable:")) * 1024
 
 
-def _warm(folder: str) -> int:
+def known_ranges(folder: str) -> list:
+    """The byte ranges of the dense weights of ``folder``, if this start has looked for them."""
     kept = json.loads(os.environ.get(_RANGES_ENV, "null"))
-    ranges = kept["ranges"] if kept and kept["folder"] == folder else _ranges(folder)
+    return kept["ranges"] if kept and kept["folder"] == folder else []
+
+
+def keep_ranges(folder: str, ranges: list) -> None:
     os.environ[_RANGES_ENV] = json.dumps({"folder": folder, "ranges": ranges})
+
+
+def _warm(folder: str) -> int:
+    ranges = known_ranges(folder) or _ranges(folder)
+    keep_ranges(folder, ranges)
     total = sum(end - begin for _, begin, end in ranges)
     if not total or total > min(_LIMIT, _available() // 4):
         return 0
@@ -95,8 +104,8 @@ def _wanted(folder: str | None) -> bool:
     return bool(folder) and os.environ.get("FREETOKEN_WARM_DENSE", "1") != "0" and os.path.isdir(folder)
 
 
-def warm_dense(argv: Sequence[str]) -> threading.Thread | None:
-    """Starts the reads for the model named in the server's arguments, in a daemon thread. Nothing depends on them."""
+def model_folder(argv: Sequence[str]) -> str | None:
+    """The folder of the model named in the server's arguments, None when its weights are not to be read from one."""
     folder = None
     for i, arg in enumerate(argv):
         name, _, value = arg.partition("=")
@@ -104,7 +113,13 @@ def warm_dense(argv: Sequence[str]) -> threading.Thread | None:
             return None
         if name in ("--model", "--model-path"):
             folder = os.path.expanduser(value or next(iter(argv[i + 1 : i + 2]), ""))
-    if not _wanted(folder):
+    return folder if _wanted(folder) else None
+
+
+def warm_dense(argv: Sequence[str]) -> threading.Thread | None:
+    """Starts the reads for the model named in the server's arguments, in a daemon thread. Nothing depends on them."""
+    folder = model_folder(argv)
+    if folder is None:
         return None
     thread = threading.Thread(target=_quietly, args=(folder,), name="warm-dense", daemon=True)
     thread.start()
@@ -120,10 +135,9 @@ def finish_dense(model_path: str) -> None:
 
 def drop_dense(model_path: str) -> None:
     """Gives back the pages ``warm_dense`` brought in, once the GPUs hold them: a server that fills the RAM has none to spare."""
-    kept = json.loads(os.environ.get(_RANGES_ENV, "null"))
-    if not _wanted(model_path) or not kept or kept["folder"] != model_path:
+    if not _wanted(model_path):
         return
-    for path, begin, end in kept["ranges"]:
+    for path, begin, end in known_ranges(model_path):
         try:
             fd = os.open(path, os.O_RDONLY)
         except OSError:
@@ -132,4 +146,4 @@ def drop_dense(model_path: str) -> None:
         os.close(fd)
 
 
-__all__ = ["drop_dense", "finish_dense", "warm_dense"]
+__all__ = ["drop_dense", "finish_dense", "keep_ranges", "known_ranges", "model_folder", "warm_dense"]

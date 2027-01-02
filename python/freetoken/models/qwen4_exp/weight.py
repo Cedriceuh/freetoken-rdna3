@@ -30,7 +30,7 @@ from freetoken.models.qwen4_exp.hc import inject_apart
 
 from freetoken.models.config import VISION_KEY_PREFIXES
 from freetoken.models.dense_read import open_shard
-from freetoken.models.loader import drop_page_cache, iter_weight_files, shard_tensor
+from freetoken.models.loader import drop_page_cache, iter_weight_files, safetensors_weight_map, shard_tensor
 from freetoken.models.nvfp4_banks import (
     Nvfp4ExpertSourceSpec,
 )
@@ -673,9 +673,7 @@ def _ple_table_files(folder: str) -> list[str]:
     index = os.path.join(folder, "model.safetensors.index.json")
     if not os.path.exists(index):
         return sorted(iter_weight_files(folder))
-    with open(index, encoding="utf-8") as fh:
-        weight_map = json.load(fh)["weight_map"]
-    files = {shard for name, shard in weight_map.items() if _PLE_TABLE_INFIX in name}
+    files = {shard for name, shard in safetensors_weight_map(folder).items() if _PLE_TABLE_INFIX in name}
     return sorted(os.path.join(folder, shard) for shard in files)
 
 
@@ -720,8 +718,6 @@ def _ple_row_shard(folder: str, bank_rows: int) -> tuple[int, int]:
     row range. The split point comes from the checkpoint's own ``ngram_heads_offsets`` (the tensor
     ``NGramEmbedding.local_row_base`` rebases lookups against); the last rank absorbs the padding.
     """
-    from freetoken.models.loader import safetensors_weight_map
-
     info = get_tp_info()
     if info.size == 1:
         return 0, bank_rows
@@ -912,7 +908,6 @@ def _mtp_expert_pieces(model_path: str, *, bank_layer: int, parallel: bool = Fal
     """The MTP experts in the checkpoint experts' form (``gate`` / ``up`` / ``down`` e2m1 codes, their e4m3
     ``_scale`` and fp32 ``_global``), a few a piece, quantized from the stacked bf16 ``mtp.layers.0.mlp.experts.*``
     (on the GPU). ``parallel`` reads those with the other experts' reader, not through the page cache."""
-    from freetoken.models.loader import safetensors_weight_map
     from freetoken.models.weight import iter_expert_tensors_parallel
     from freetoken.moe import early_load
     from freetoken.utils.torch_utils import release_cached_vram

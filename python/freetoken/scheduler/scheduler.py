@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import threading
 import time
 
 from typing import TYPE_CHECKING, List, NamedTuple, NoReturn, Set, Tuple, TypeAlias
@@ -24,6 +25,7 @@ from freetoken.message import (
     PromptAdmittedMsg,
     UserMsg,
 )
+from freetoken.moe import early_load
 from freetoken.spec_decode import (MTP_ENABLED, SPEC_BS_MAX, SPEC_DYNAMIC, SPEC_GLUE_KERNELS, SPEC_M, DepthStats, rows_of,
                                    draft_depth, rows_for)
 from freetoken.utils import (
@@ -85,12 +87,36 @@ class ForwardInput(NamedTuple):
 ForwardData: TypeAlias = "Tuple[ForwardInput, ForwardOutput]"
 
 
+class _TokenizerLoad:
+    """The tokenizer loaded in a thread while the engine waits for its experts: one to two seconds of a start."""
+
+    def __init__(self, model_path: str) -> None:
+        self._tokenizer = self._exc = None
+        self._thread = threading.Thread(target=self._run, args=(model_path,), name="tokenizer-load", daemon=True)
+        self._thread.start()
+
+    def _run(self, model_path: str) -> None:
+        early_load.idle.wait()
+        try:
+            self._tokenizer = load_tokenizer(model_path)
+        except BaseException as exc:  # noqa: BLE001 -- raised by result(), in the scheduler's thread
+            self._exc = exc
+
+    def result(self):
+        early_load.idle.set()
+        self._thread.join()
+        if self._exc is not None:
+            raise self._exc
+        return self._tokenizer
+
+
 class Scheduler(SchedulerIOMixin):
     def __init__(self, config: SchedulerConfig):
         self._decode_credit = 0
         self._step_inputs = None  # engine/step_inputs.py, made at the first graph decode step
         from freetoken.engine import Engine
 
+        tokenizer = _TokenizerLoad(config.model_path)
         self.engine = Engine(config)
 
         # use another stream to overlap metadata processing with computation
@@ -152,7 +178,7 @@ class Scheduler(SchedulerIOMixin):
         self._pending_rebuild: CacheRebuildBackendMsg | None = None
         # A /v1/cache/flush waiting for the idle safe point, with its time.monotonic() deadline.
         self._pending_flush: Tuple[FlushCacheBackendMsg, float] | None = None
-        self.tokenizer = load_tokenizer(config.model_path)
+        self.tokenizer = tokenizer.result()
         self.eos_token_ids = load_eos_token_ids(config.model_path, self.tokenizer)
         self.toolcall_anchor_id = None
         if config.special_token_ckpt and (

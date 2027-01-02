@@ -16,6 +16,9 @@ EXPERTS_QUEUED: list = [None]
 # the same: a kernel/ordered_copy.py CopyBatches for a chunk's expert copies, on the engine the all-reduces do not use
 EXPERT_BATCHES: list = [None]
 
+# the same: its ManyCopies, for the scattered experts of a slot-cache prompt (FREETOKEN_PREFILL_ENGINE_ROWS)
+EXPERT_MANY: list = [None]
+
 # FREETOKEN_DMA_ALLREDUCE=out: true while the caller queues an all-reduce it computes beside (models/mistral5_nano/ops.py)
 SIDE_AR: list = [False]
 

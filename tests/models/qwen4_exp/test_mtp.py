@@ -38,6 +38,24 @@ def test_exact_values_survive():
     assert torch.allclose(_torch_dequant(packed, scale, g), w, atol=1e-6)
 
 
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=requires_cuda)])
+def test_the_nearest_magnitude_ties_to_the_smaller(device):
+    grid = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], device=device)
+    torch.manual_seed(2)
+    # every step of 1/64 up to 6 (the midpoints with it), its neighbours, and weights like a model's
+    steps = torch.arange(0, 385, device=device) / 64
+    near = torch.cat([steps, torch.nextafter(steps, steps + 1), torch.nextafter(steps, steps - 1).clamp(min=0)])
+    near = torch.cat([near, near.new_zeros(-near.numel() % 15)]).view(-1, 15)
+    rows = torch.cat([near, torch.full((len(near), 1), 6.0, device=device)], 1)  # a 6 in each block: its scale is the largest
+    for w in (rows * torch.where(torch.rand_like(rows) < 0.5, -1.0, 1.0), (torch.randn(64, 256, device=device) * 0.02).bfloat16()):
+        packed, scale, g = quantize_nvfp4(w)
+        blocks = w.float().view(w.shape[0], -1, 16)
+        q = blocks / (scale.float() * g).unsqueeze(-1)
+        mag = (q.abs().unsqueeze(-1) - grid).abs().argmin(-1)
+        codes = (mag | ((q < 0) & (mag > 0)).long() << 3).view(w.shape)
+        assert torch.equal(packed, (codes[:, 0::2] | codes[:, 1::2] << 4).to(torch.uint8))
+
+
 @requires_cuda
 def test_matches_the_dequant_kernel():
     from freetoken.kernel.triton.nvfp4_dequant import dequant_nvfp4

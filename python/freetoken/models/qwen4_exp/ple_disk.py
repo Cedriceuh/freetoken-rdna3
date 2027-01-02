@@ -17,6 +17,7 @@ import numpy as np
 import safetensors
 import torch
 
+from freetoken import early_read
 from freetoken.mm import MM_PAD_SHIFT_VALUE, restore_placeholder
 
 from freetoken.core import Batch
@@ -456,9 +457,12 @@ class DiskRowTable:
         # ranks that read prefill rows
         self._prefetch_store = (store(_ROW_CACHE_ROWS) if _PREFILL_PREFETCH and (self._is_rank0 or not self._rank0_reads)
                                 else None)
-        self._map = None
+        self._map, self._table = None, []  # the table in RAM, and its bytes in the files
         if _TABLE_RAM:
             from freetoken.kernel.row_store import TableMap
+
+            extent = (source.rows_per_extent - 1) * source.row_stride + source.row_bytes
+            self._table = [[os.path.abspath(source.paths[f]), b, b + extent] for f, b in zip(source.extent_file, source.extent_base)]
 
             self._map = TableMap(list(source.paths), list(source.extent_file), list(source.extent_base),
                                  source.rows_per_extent, source.row_bytes, source.row_stride)
@@ -525,6 +529,8 @@ class DiskRowTable:
         fits = torch.tensor([size <= free], dtype=torch.int32)
         if cpu_group is not None:
             torch.distributed.broadcast(fits, src=0, group=cpu_group)
+        if self._is_rank0:
+            early_read.then(self._table if fits.item() else [], int(_TABLE_RAM_KEEP_GIB * 2**30))
         if not fits.item():
             logger.info_rank0(f"PLE table stays on disk: {size / 2**30:.1f} GiB, {max(free, 0) / 2**30:.1f} GiB of RAM free "
                               f"beyond the {_TABLE_RAM_KEEP_GIB:.0f} GiB kept (FREETOKEN_PLE_RAM_KEEP_GIB)")

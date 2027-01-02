@@ -4,6 +4,7 @@ import logging
 import multiprocessing as mp
 import os
 import sys
+from collections.abc import Callable
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -11,6 +12,8 @@ from freetoken.distributed import DistributedInfo
 from freetoken.utils import init_logger, limit_torch_threads, plain_segments, prime_streams
 
 if TYPE_CHECKING:
+    from freetoken.early_workers import EarlyWorkers
+
     from .args import ServerArgs
     from .supervisor import BackendHandle
 
@@ -87,6 +90,7 @@ def _run_scheduler(args: ServerArgs, ack_queue: mp.Queue[str]) -> None:
             plain_segments(False)
             scheduler.map_prompt_memory()
             prime_streams()
+            scheduler.engine.load_table_in_ram()
             scheduler.sync_all_ranks()
             # every rank has its subscriber now: rank 0 waits for their subscriptions, so ready means the fan-out works
             scheduler.wait_for_ranks()
@@ -133,12 +137,39 @@ def _run_scheduler(args: ServerArgs, ack_queue: mp.Queue[str]) -> None:
             scheduler.shutdown()
 
 
+def _worker_jobs(server_args: ServerArgs) -> list[tuple[str, Callable, dict]]:
+    """``(process name, what it runs, its arguments but the ack queue)``: a scheduler a rank, the detokenizer, the tokenizers."""
+    world_size = server_args.tp_info.size
+    jobs = [(f"freetoken-TP{i}-scheduler", _run_scheduler, {"args": replace(server_args, tp_info=DistributedInfo(i, world_size))})
+            for i in range(world_size)]
+
+    def tokenizer(name: str, addr: str, tokenizer_id: int) -> tuple[str, Callable, dict]:
+        return name, _run_tokenize_worker, {
+            "detach": server_args.shell_mode,  # see _detach_process_group
+            "tokenizer_path": server_args.model_path,
+            "tokenizer_mode": server_args.tokenizer_mode,
+            "addr": addr,
+            "backend_addr": server_args.zmq_backend_addr,
+            "frontend_addr": server_args.zmq_frontend_addr,
+            "local_bs": 1,
+            "mm": server_args.mm,
+            "create": server_args.tokenizer_create_addr,
+            "tokenizer_id": tokenizer_id,
+        }
+
+    jobs.append(tokenizer("freetoken-detokenizer-0", server_args.zmq_detokenizer_addr, server_args.num_tokenizer))
+    jobs.extend(tokenizer(f"freetoken-tokenizer-{i}", server_args.zmq_tokenizer_addr, i) for i in range(server_args.num_tokenizer))
+    return jobs
+
+
 def launch_server(
     run_shell: bool = False,
     argv: list[str] | None = None,
     prog: str | None = None,
+    workers: EarlyWorkers | None = None,
 ) -> None:
-    from .api_server import run_api_server
+    """``workers``: processes already started for these arguments (early_workers.py); without them, or when they do not fit,
+    the workers are started here."""
     from .args import parse_args
 
     server_args, run_shell = parse_args(
@@ -161,78 +192,31 @@ def launch_server(
             f"{', '.join(server_args.gpu_assigned) if server_args.gpu_assigned else 'resolved at CUDA init (no NVML)'}"
         )
 
-    def start_subprocess() -> "BackendHandle":
-        import multiprocessing as mp
+    mp.set_start_method("spawn", force=True)
+    jobs = _worker_jobs(server_args)
+    # at work before this process goes on with its own imports
+    started = workers.take(jobs) if workers is not None else None
 
+    def start_subprocess() -> "BackendHandle":
         from .supervisor import BackendHandle
 
-        mp.set_start_method("spawn", force=True)
-        detach = server_args.shell_mode  # see _detach_process_group
-
-        world_size = server_args.tp_info.size
-        ack_queue: mp.Queue = mp.Queue()
-        processes: list[mp.Process] = []
-
-        for i in range(world_size):
-            new_args = replace(server_args, tp_info=DistributedInfo(i, world_size))
-            p = mp.Process(
-                target=_run_scheduler,
-                args=(new_args, ack_queue),
-                daemon=False,
-                name=f"freetoken-TP{i}-scheduler",
-            )
-            p.start()
-            processes.append(p)
-
-        num_tokenizers = server_args.num_tokenizer
-        p = mp.Process(
-            target=_run_tokenize_worker,
-            kwargs={
-                "detach": detach,
-                "tokenizer_path": server_args.model_path,
-                "tokenizer_mode": server_args.tokenizer_mode,
-                "addr": server_args.zmq_detokenizer_addr,
-                "backend_addr": server_args.zmq_backend_addr,
-                "frontend_addr": server_args.zmq_frontend_addr,
-                "local_bs": 1,
-                "mm": server_args.mm,
-                "create": server_args.tokenizer_create_addr,
-                "tokenizer_id": num_tokenizers,
-                "ack_queue": ack_queue,
-            },
-            daemon=False,
-            name="freetoken-detokenizer-0",
-        )
-        p.start()
-        processes.append(p)
-        for i in range(num_tokenizers):
-            p = mp.Process(
-                target=_run_tokenize_worker,
-                kwargs={
-                    "detach": detach,
-                    "tokenizer_path": server_args.model_path,
-                    "tokenizer_mode": server_args.tokenizer_mode,
-                    "addr": server_args.zmq_tokenizer_addr,
-                    "backend_addr": server_args.zmq_backend_addr,
-                    "frontend_addr": server_args.zmq_frontend_addr,
-                    "local_bs": 1,
-                    "mm": server_args.mm,
-                    "create": server_args.tokenizer_create_addr,
-                    "tokenizer_id": i,
-                    "ack_queue": ack_queue,
-                },
-                daemon=False,
-                name=f"freetoken-tokenizer-{i}",
-            )
-            p.start()
-            processes.append(p)
+        if started is not None:
+            ack_queue, processes = workers.ack_queue, started
+        else:
+            ack_queue, processes = mp.Queue(), []
+            for name, run, kwargs in jobs:
+                p = mp.Process(target=run, kwargs={**kwargs, "ack_queue": ack_queue}, daemon=False, name=name)
+                p.start()
+                processes.append(p)
 
         # Expected ready acks: 1 primary scheduler + num_tokenizers + 1 detokenizer.
         return BackendHandle(
             ack_queue=ack_queue,
             processes=processes,
-            expected_acks=num_tokenizers + 2,
+            expected_acks=server_args.num_tokenizer + 2,
         )
+
+    from .api_server import run_api_server
 
     run_api_server(server_args, start_subprocess, run_shell=run_shell)
 

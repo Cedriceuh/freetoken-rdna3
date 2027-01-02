@@ -39,7 +39,7 @@ build).
   (four 262k conversations in ~47 GiB of RAM, six in 58, six of 500k or three of 1M in 88; 26 GiB on one card).
 
 - [Mistral 5 Nano](docs/rdna3/mistral5-nano.md): the 95B MoE from its MXFP4 checkpoint, text and images, on the two cards or on
-  one: 137-144 tok/s decode and 6,050-7,380 tok/s of prompt up to 250k tokens of context on the XTX + XT, 52 GiB of RAM;
+  one: 133-148 tok/s decode and 6,250-7,570 tok/s of prompt up to 259k tokens of context on the XTX + XT, 52 GiB of RAM;
   four conversations of 262k in 61 GiB, or 1M tokens as trained; its precision and limits.
 
 - [README](README.md): what it is, which model, what you need, quick start, what you can do, contexts and concurrent requests, what the options cost, speed

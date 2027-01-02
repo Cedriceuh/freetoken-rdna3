@@ -116,8 +116,9 @@ gives the commands):
   echo 5 | sudo tee /sys/class/drm/card*/device/pp_power_profile_mode   # 5 = COMPUTE in that file's list
   ```
 
-The first request after a start takes 1.3-1.9 s: the JIT modules come from the kernel-cache volume
-(`TVM_FFI_CACHE_DIR`). On the first start of a new image it took 28.1-28.4 s, while the kernels compiled once. Undervolting,
+The first request after a start takes ~0.4 s more than the next ones: the JIT modules come from the kernel-cache volume
+(`TVM_FFI_CACHE_DIR`). The first start of a model on a new machine compiles its kernels one after the other (two
+minutes or more, then half a minute at the first prompt); after an update only those whose sources changed are built, together (`FREETOKEN_BUILD_AHEAD`). Undervolting,
 GFXOFF and the display's memory power saving were ruled out as causes of pauses.
 
 ## A GPU fault or a hung collective with a full card
@@ -158,7 +159,7 @@ when it stops.
 
 Seen once with Qwen3.8-Flash-Next NVFP4 on one card with `--no-mtp`. `sudo dmesg` then shows `sq_intr: error` lines from `amdgpu` and
 no page fault. Stop the server and start it again; the same command then ran normally. The cause is not known
-([journey.md](journey.md#78-still-open)).
+([journey.md](journey.md#80-still-open)).
 
 ## The server stops answering and one card's VRAM empties
 

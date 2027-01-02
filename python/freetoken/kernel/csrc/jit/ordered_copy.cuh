@@ -34,6 +34,20 @@
 // copy could land behind one that waits for it. A host thread only reports: it raises a flag, in order, as copies end.
 namespace {
 
+// hsa_amd_memory_copy_op_t, version 1 (ROCm 10's hsa_ext_amd.h; older headers lack it), in its many-copies form
+struct CopyOp {
+    uint16_t version, type, num_entries, traffic_class;
+    hsa_signal_t completion_signal;
+    void** src_list;
+    hsa_agent_t src_agent;
+    hsa_agent_t* dst_agent_list;
+    void** dst_list;
+    size_t* size_list;
+    size_t reserved0;
+    uint64_t wait[4], signal[3], reserved1;
+};
+static_assert(sizeof(CopyOp) == 128);
+
 struct CopyApi {
     decltype(&hsa_init) init;
     decltype(&hsa_iterate_agents) iterate_agents;
@@ -44,6 +58,7 @@ struct CopyApi {
     decltype(&hsa_signal_load_scacquire) signal_load;
     decltype(&hsa_amd_memory_async_copy_on_engine) copy_on;
     decltype(&hsa_amd_memory_copy_engine_status) engine_status;
+    hsa_status_t (*batch)(const CopyOp*, uint32_t, uint32_t, const hsa_signal_t*);  // null: not in this runtime
 
     CopyApi() {
         void* lib = dlopen("libhsa-runtime64.so.1", RTLD_NOW | RTLD_NOLOAD);  // the one HIP runs on
@@ -61,6 +76,7 @@ struct CopyApi {
         get(signal_load, "hsa_signal_load_scacquire");
         get(copy_on, "hsa_amd_memory_async_copy_on_engine");
         get(engine_status, "hsa_amd_memory_copy_engine_status");
+        batch = reinterpret_cast<decltype(batch)>(dlsym(lib, "hsa_amd_memory_async_batch_copy"));
         if (init() != HSA_STATUS_SUCCESS) throw std::runtime_error("ordered copy: hsa_init failed");
     }
 };
@@ -242,7 +258,8 @@ struct CopyQueue {
 
 struct OrderedCopy {
     // flag: host address of the uint64 the reports go to
-    static int64_t create(int64_t flag) {
+    // batches: the queue serves batch(), whose signals the runtime watches on its own thread: with an interrupt, or it would spin
+    static int64_t create(int64_t flag, int64_t batches) {
         auto* q = new CopyQueue;
         q->flag = reinterpret_cast<uint64_t*>(flag);
         int device = 0, bus = 0, dev = 0;
@@ -255,7 +272,7 @@ struct OrderedCopy {
         for (auto* ring : {&q->go, &q->done}) {
             ring->resize(CopyQueue::kSignals);
             for (auto& s : *ring)
-                if (q->hsa.signal_create(0, 0, nullptr, HSA_AMD_SIGNAL_AMD_GPU_ONLY, &s) != HSA_STATUS_SUCCESS)
+                if (q->hsa.signal_create(0, 0, nullptr, batches && ring == &q->done ? 0 : HSA_AMD_SIGNAL_AMD_GPU_ONLY, &s) != HSA_STATUS_SUCCESS)
                     throw std::runtime_error("ordered copy: hsa_amd_signal_create failed");
         }
         q->thread = std::thread([q] { q->loop(); });
@@ -320,6 +337,97 @@ struct OrderedCopy {
         {
             std::lock_guard<std::mutex> lock(q->groups_mutex);
             for (const auto& g : groups) q->groups.push_back(g);
+        }
+        q->groups_wake.notify_one();
+    }
+
+    static int64_t has_batch(int64_t handle) { return reinterpret_cast<CopyQueue*>(handle)->hsa.batch != nullptr; }
+
+    // copy() to VRAM for many small copies: a call per copy costs the engine 8 us (cache flushes, a signal), 15 GB/s with
+    // copies of 256 KiB. The runtime's batch call sends copies of 16 to 64 KiB back to back, 26 GB/s, always on the first
+    // engine (mask 1). One call a group, each with a signal of its own: the runtime counts in it, shared it would never end.
+    // A shorter copy keeps a call of its own
+    static void batch(int64_t handle, tvm::ffi::TensorView anchor, tvm::ffi::TensorView dst, tvm::ffi::TensorView src,
+                      tvm::ffi::TensorView sizes, int64_t first, int64_t beside) {
+        using namespace host;
+        constexpr int64_t kMin = 16 << 10, kMax = 64 << 10, kGroupBytes = 8 << 20;
+        auto* q = reinterpret_cast<CopyQueue*>(handle);
+        const int64_t copies = sizes.shape()[0];
+        RuntimeCheck(copies > 0 && dst.shape()[0] == copies && src.shape()[0] == copies, "ordered copy: tables of one length");
+        const auto *d = static_cast<const int64_t*>(dst.data_ptr()), *s = static_cast<const int64_t*>(src.data_ptr()),
+                   *b = static_cast<const int64_t*>(sizes.data_ptr());
+        std::vector<void*> to, from;
+        std::vector<size_t> bytes;
+        std::vector<int64_t> starts{0}, small;  // the groups' first entries
+        int64_t filled = 0;
+        for (int64_t i = 0; i < copies; ++i) {
+            RuntimeCheck(b[i] > 0, "ordered copy: an empty copy");
+            if (b[i] < kMin) {
+                small.push_back(i);
+                continue;
+            }
+            // equal pieces: the last one must not fall under kMin
+            const int64_t pieces = (b[i] + kMax - 1) / kMax, step = ((b[i] + pieces - 1) / pieces + 15) / 16 * 16;
+            for (int64_t off = 0; off < b[i]; off += step) {
+                if (filled >= kGroupBytes) {
+                    starts.push_back(static_cast<int64_t>(to.size()));
+                    filled = 0;
+                }
+                const int64_t size = b[i] - off < step ? b[i] - off : step;
+                to.push_back(reinterpret_cast<void*>(d[i] + off));
+                from.push_back(reinterpret_cast<void*>(s[i] + off));
+                bytes.push_back(static_cast<size_t>(size));
+                filled += size;
+            }
+        }
+        const int64_t groups = to.empty() ? 0 : static_cast<int64_t>(starts.size());
+        starts.push_back(static_cast<int64_t>(to.size()));
+        RuntimeCheck(groups < CopyQueue::kSignals / 2, "ordered copy: too many copies in one call");
+        hsa_signal_t go = q->last_go = q->take(q->go, q->next_go, 1);
+        auto launch = LaunchKernel(1, 1, anchor.device());
+        launch(copy_go_kernel, const_cast<int64_t*>(reinterpret_cast<const volatile int64_t*>(
+                                   &reinterpret_cast<amd_signal_t*>(go.handle)->value)),
+               static_cast<const uint64_t*>(nullptr), uint64_t{0});
+        std::vector<hsa_signal_t> ends;
+        if (!small.empty()) ends.push_back(q->take_done(static_cast<int64_t>(small.size())));
+        for (int64_t i : small) {
+            const auto err = q->hsa.copy_on(reinterpret_cast<void*>(d[i]), q->gpu, reinterpret_cast<const void*>(s[i]), q->cpu,
+                                            static_cast<size_t>(b[i]), 1, &go, ends[0], HSA_AMD_SDMA_ENGINE_0, false);
+            RuntimeCheck(err == HSA_STATUS_SUCCESS, "ordered copy: hsa_amd_memory_async_copy_on_engine failed");
+        }
+        std::vector<hsa_agent_t> agents(to.size(), q->gpu);
+        std::vector<CopyQueue::Group> gates;
+        for (int64_t g = 0; g < groups; ++g) {
+            hsa_signal_t deps[2] = {go, go};
+            if (beside != 0) {
+                deps[1] = q->take(q->go, q->next_go, 1);
+                // once the last but one has ended: the group before is still under way
+                gates.push_back({deps[1], g > 1 ? ends[ends.size() - 2] : go, g > 1 ? 0 : 1, reinterpret_cast<CopyQueue*>(beside)});
+            }
+            ends.push_back(q->take_done(1));
+            const int64_t at = starts[g];
+            CopyOp op{};
+            op.version = 1;
+            op.num_entries = static_cast<uint16_t>(starts[g + 1] - at);
+            op.completion_signal = ends.back();
+            op.src_list = from.data() + at;
+            op.src_agent = q->cpu;
+            op.dst_agent_list = agents.data() + at;
+            op.dst_list = to.data() + at;
+            op.size_list = bytes.data() + at;
+            const auto err = q->hsa.batch(&op, 1, beside != 0 ? 2 : 1, deps);
+            RuntimeCheck(err == HSA_STATUS_SUCCESS, "ordered copy: hsa_amd_memory_async_batch_copy failed");
+        }
+        {
+            std::lock_guard<std::mutex> lock(q->mutex);
+            // the flag moves with the last of them: `first` - 1 is the call before
+            for (const auto& s : ends) q->reports.push_back({s, static_cast<uint64_t>(&s == &ends.back() ? first : first - 1), q->flag});
+        }
+        q->wake.notify_one();
+        if (gates.empty()) return;
+        {
+            std::lock_guard<std::mutex> lock(q->groups_mutex);
+            for (const auto& g : gates) q->groups.push_back(g);
         }
         q->groups_wake.notify_one();
     }

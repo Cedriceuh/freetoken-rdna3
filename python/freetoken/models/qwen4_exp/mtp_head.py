@@ -35,6 +35,7 @@ if TYPE_CHECKING:
 
 # E2M1 magnitudes indexed by the low 3 bits of a code; bit 3 is the sign (kernel/triton/nvfp4_dequant.py)
 _E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+_E2M1_BETWEEN = tuple((a + b) / 2 for a, b in zip(_E2M1, _E2M1[1:]))
 _E4M3_MAX = 448.0
 _E2M1_MAX = 6.0
 
@@ -55,8 +56,7 @@ def quantize_nvfp4(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.T
     scale = (block_amax / _E2M1_MAX / g).clamp(max=_E4M3_MAX).to(torch.float8_e4m3fn)
     denom = scale.float() * g
     q = torch.where(denom > 0, blocks / denom.clamp(min=1e-30), torch.zeros_like(blocks))
-    grid = torch.tensor(_E2M1, device=w.device)
-    mag = (q.abs().unsqueeze(-1) - grid).abs().argmin(-1)  # nearest magnitude (ties -> the smaller)
+    mag = torch.bucketize(q.abs(), torch.tensor(_E2M1_BETWEEN, device=w.device), out_int32=True)  # nearest (ties -> the smaller)
     codes = (mag | ((q < 0) & (mag > 0)).to(mag.dtype) << 3).to(torch.uint8).view(*lead, out_dim, in_dim)
     packed = codes[..., 0::2] | (codes[..., 1::2] << 4)
     return packed.contiguous(), scale.view(*lead, out_dim, in_dim // 16).contiguous(), glob.reshape(*lead, 1)

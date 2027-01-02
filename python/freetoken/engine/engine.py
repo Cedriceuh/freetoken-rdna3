@@ -36,6 +36,7 @@ from freetoken.distributed.split import tp_shares
 from freetoken.gpu_select import gpu_identity
 from freetoken.checkpoint.ftw import ftw_tensor_names, is_ftw_checkpoint
 from freetoken.page_cache import drop_dense, finish_dense
+from freetoken.kernel import build_ahead, first_use
 from freetoken.layers import OffloadMoELayer, ParallelLMHead, VocabParallelEmbedding, iter_moe_layers, iter_ops, set_rope_device
 from freetoken.layers.quantization import LayerKind, QuantBackend, QuantKind, finalize_quant, set_quant_backend
 from freetoken.layers.quantization.names import name_set
@@ -43,6 +44,7 @@ from freetoken.moe.offload_cache import iter_offload_moe_layers
 from freetoken.mm.config import ENCODER_SECTIONS
 from freetoken.models.config import VISION_KEY_PREFIXES
 from freetoken.models import create_model, load_weight, shared_read
+from freetoken.models.loader import forget_indexes
 from freetoken.models.weight import ftw_lacks_vision
 from freetoken.moe import is_offload_moe_strategy, prefill_hooks
 from freetoken.moe.expert_banks import attach_resident_banks, load_expert_banks, pin_probe_enabled
@@ -667,6 +669,8 @@ class Engine:
         from freetoken.gpu_select import bind_assigned_gpu
 
         self.device = bind_assigned_gpu(config.tp_info.rank)
+        if config.tp_info.is_primary():
+            build_ahead.begin(config.model_config.model_type)
         _adjust_config(config)
         torch.manual_seed(42)
         self.stream = side_stream()
@@ -707,6 +711,7 @@ class Engine:
             raise ValueError("FREETOKEN_MTP=1, but this model has no MTP head (only Qwen3.8-Flash-Next has one here): "
                              "unset it, or start with rdna3/serve.sh --no-mtp")
         self._early_experts = self._start_expert_load(config)
+        self._first_use = first_use.start() if self._early_experts is not None else None
         self._load_weights(config)
         if config.active_encoders:
             from freetoken.models.blocks import SupportsMultimodal
@@ -723,6 +728,8 @@ class Engine:
         post_weights_free = self._sync_get_memory()[0]
         if config.tp_info.is_primary() and not config.use_dummy_weight:
             # every rank has read them: the RAM goes to the experts and the host K/V (1.5 s for 10 GiB, beside the rest)
+            if self._shared_read is not None:
+                self._shared_read.dense_loaded()
             threading.Thread(target=drop_dense, args=(config.model_path,), name="drop-dense", daemon=True).start()
         self._weights_bytes = self._baseline_free - post_weights_free
         self._local_weights_bytes = self._local_baseline_free - self._local_free
@@ -751,11 +758,16 @@ class Engine:
         self.encoder_cache = None
         self.mm_processor = None
         if self._early_experts is not None and config.active_encoders:
-            # the experts are still being read: the encoder's first pass (seconds of kernel builds) fits in the wait
+            # the experts are still being read: the encoder's first pass (seconds of kernel builds) fits in the wait, and so
+            # does the registration of those already in their banks
+            self._early_experts.open()
             self._init_encoders(config)
             torch.cuda.empty_cache()
         if is_offload_moe_strategy(config.moe_strategy):
             self._init_offload_moe_cache(config)
+        if self._shared_read is not None:
+            self._shared_read.finish(None)
+        forget_indexes()
         if hasattr(self.model, "prepare_for_runtime"):
             self.model.prepare_for_runtime()
         if self.encoder_cache is None:
@@ -845,10 +857,14 @@ class Engine:
             self._warmup_prefill()
         self._warm_sparse_sampling(config)
         _lock_memory()
-        load_in_ram = getattr(getattr(self.model, "_ple_table", None), "load_in_ram", None)
-        if load_in_ram is not None:
-            load_in_ram(self.tp_cpu_group if config.tp_info.size > 1 else None)
         self.vram_cap = _cap_torch_vram(self.device)
+
+    def load_table_in_ram(self) -> None:
+        """Every rank, once the server has nothing left to map: a table that goes to RAM is locked there on a thread, and the
+        process's other mappings wait for it (the prompts' memory took 0.35 s instead of 0.05 beside it)."""
+        load = getattr(getattr(self.model, "_ple_table", None), "load_in_ram", None)
+        if load is not None:
+            load(self.tp_cpu_group if self.config.tp_info.size > 1 else None)
 
     def _place_experts(self, config: EngineConfig):
         """Place split routed experts (``moe/split_experts.py``) and record this rank's interval on ``ParallelState``."""
@@ -1207,7 +1223,7 @@ class Engine:
         resolve_profile(config.moe_cache_split, config.model_path, config.model_config.num_moe_layers, config.model_config.num_experts)
 
         def load():
-            if config.tp_info.is_primary():  # the read starts once every rank has asked for it
+            if config.tp_info.is_primary() and not self._shared_read.under_way:  # the read starts once every rank has asked for it
                 finish_dense(config.model_path)
             with shared_read.sharing(self._shared_read):
                 return load_expert_banks(
@@ -1285,6 +1301,9 @@ class Engine:
                 elif self._early_experts is not None:
                     assert requested_residency is None and layer_methods is None
                     banks, self._early_experts = self._early_experts.result(), None
+                    if self._first_use is not None:  # done since long: it only ran beside the end of the read
+                        self._first_use.join()
+                    self._shared_read.finish(config.model_path)
                 else:
                     banks = load_expert_banks(
                         config.model_path,

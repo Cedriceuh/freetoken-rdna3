@@ -158,10 +158,10 @@ class Mistral5DecoderLayer(BaseOP):
         normed = ports.pop(0)
         is_prefill = bool(getattr(batch, "is_prefill", getattr(batch, "phase", None) == "prefill"))
         admitted = self.mlp.admit_prompt(ports[0], streams) if self._is_moe and is_prefill else None
-        side = (ops.SideReduce.get(normed.shape[0]) if self._is_moe and is_prefill and self.mlp.experts is not None
-                and admitted is None else None)
+        side = (ops.SideReduce.get(normed.shape[0], admitted is not None) if self._is_moe and is_prefill
+                and self.mlp.experts is not None else None)
         if side is not None:
-            return self._prefill_overlapped(streams, normed, ports[0], batch, side)
+            return self._prefill_overlapped(streams, normed, ports[0], batch, side, admitted)
         early = self.mlp.route_early(ports[0]) if self._is_moe and not is_prefill else None
         copy = early[1] if early is not None else None
         update = (self._gdp(normed, batch, copy=copy) if self._is_gdp
@@ -182,7 +182,7 @@ class Mistral5DecoderLayer(BaseOP):
         res = self.mlp.forward(ports.pop(0), ffn_input, is_prefill=is_prefill, sum_update=False, early=early)
         return streams, dict(write=ffn_write, update=res["routed_output"], update2=res["shared_output"])
 
-    def _prefill_overlapped(self, streams: torch.Tensor, normed: torch.Tensor, routed_in: torch.Tensor, batch, side):
+    def _prefill_overlapped(self, streams: torch.Tensor, normed: torch.Tensor, routed_in: torch.Tensor, batch, side, admitted=None):
         """A prompt chunk's MoE block: the routed experts only read the block's input, so the mixer's all-reduce runs under
         their first projection, and the shared expert's (queued between the two) under the second."""
         from freetoken.kernel.triton.mistral5_fused import streams_step
@@ -210,7 +210,7 @@ class Mistral5DecoderLayer(BaseOP):
             out["shared"] = self.mlp.shared_experts.forward(ffn_input, defer_all_reduce=True)
             out["done"] = side.start(out["shared"])
 
-        routed = self.mlp.forward_overlapped(routed_in, side, between)
+        routed = self.mlp.forward_overlapped(routed_in, side, between, admitted)
         side.wait(out["done"])
         return out["streams"], dict(write=self.ffn_wide_residual._write_c, update=routed, update2=out["shared"])
 

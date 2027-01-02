@@ -53,7 +53,7 @@ running together share the cards, and each one is slower.
 | Model | RAM locked | Writing | Reading | Agent turn |
 |---|---:|---:|---:|---:|
 | Qwen4-35B-A3B, NVFP4 | 32 GiB | 276-334 tok/s | 10080-12280 tok/s | 0.12-0.18 s |
-| Mistral 5 Nano, MXFP4 experts | 52 GiB | 137-144 tok/s | 6050-7380 tok/s | 0.47-0.57 s |
+| Mistral 5 Nano, MXFP4 experts | 52 GiB | 133-148 tok/s | 6250-7570 tok/s | 0.43-0.48 s |
 | Qwen3.8-Flash-Next, EXL3 3.05 bpw | 63 GiB | 114-133 tok/s | 3510-3830 tok/s | 0.53-0.62 s |
 | Qwen3.8-Flash-Next, NVFP4 | 85 GiB | 109-121 tok/s | 3320-4150 tok/s | 0.80-0.92 s |
 
@@ -1091,7 +1091,8 @@ The settings below are the ones its profiles set or that are off by default.
 | `FREETOKEN_SDSA_STAGE_SELECTED` | unset | `1` in `mistral5-nano-xtx-xt-1m` and `-4x262k`, with `FREETOKEN_SDSA_KV_HOST=1`: a prompt's attention first copies the K/V rows it selected, once each, into a staging buffer in VRAM, then reads them there instead of across PCIe. Copies only: **bit-exact** (`tests/kernels/test_sdsa.py`). Before the fused kernels a cold 64k-token read took 57.9 s with it, 126.4 without. The buffer is priced into the expert cache. |
 | `FREETOKEN_SDSA_PREFILL_TRITON` | unset | Leave it unset with `FREETOKEN_MISTRAL_FUSED=1`: set, it turns off that mode's faster selection and prompt attention. `1`: without the fused kernels, a prompt's indexer scores in a Triton kernel that reads the paged rows directly, 2.0 ms instead of 22.6 for 64 rows over 475,000 tokens; logits differ at about 1e-8. |
 | `--kv-cache-dtype fp8_ds_mla` | `auto` (BF16); set by the Mistral profiles | The attention's K/V in the reference's own 528-byte fp8 rows (E4M3 codes, two 128-group power-of-two scales for K and for V), quantized bit for bit like `write_fp8_ds_mla_rows` and read as such by the attention kernel: 2.64 -> 1.29 GiB a card at 262,208 tokens, 7,251 -> 8,024 expert slots with the fused kernels. With `FREETOKEN_SDSA_KV_HOST=1` it halves the RAM, the PCIe traffic and the staging buffer: on `-4x262k`, four conversations of 15,600 tokens 47.9 -> 54.5 tok/s each. **Lossy**: on real weights the continuation's NLL is 1.038 with it and 1.050 in BF16, the first choice the same at every position. |
-| `FREETOKEN_PREFILL_CACHED_MAX` | unset (shared default); `3584` in the two-card Mistral profiles, `6144` in the one-card ones | A prefill chunk of at most this many tokens reads its experts through the expert cache, where only the missing ones are copied, instead of streaming every layer's. The same bits (`tests/kernels/test_mistral_prefill_slots.py`). A longer chunk streams faster than it reads the cache: the two take the same time at about 4,000 tokens on two cards, 6,600 on one. |
+| `FREETOKEN_PREFILL_CACHED_MAX` | unset (shared default); `6656` in the two-card Mistral profiles, `6144` in the one-card ones | A prefill chunk of at most this many tokens reads its experts through the expert cache, where only the missing ones are copied, instead of streaming every layer's. The same bits (`tests/kernels/test_mistral_prefill_slots.py`). A longer chunk streams faster than it reads the cache: the two take the same time at about 6,900 tokens on two cards, 6,600 on one. |
+| `FREETOKEN_PREFILL_ENGINE_ROWS` | `640` | With `FREETOKEN_DMA_ALLREDUCE=out`, for the chunks above: from this many tokens on, the missing experts come through a copy engine, in the runtime's batch call (ROCm 10), instead of a kernel that slows the mixer beside it. `0`: never. Copies only: **bit-exact** (`tests/kernels/test_many_copies.py`, `tests/moe/test_prefill_cached.py`; the same 13 greedy answers). First token on the XTX + XT: 956 tokens 485 -> 452 ms, 2,558 682 -> 547, 4,654 911 -> 687 (with the limit above, 3,584 before) ([journey.md](journey.md#79-mistral-5-nanos-prompts-at-the-speed-of-the-bus-2027-01-02)). |
 | `FREETOKEN_MISTRAL_PROMPT_EARLY` | `1` | With `FREETOKEN_MISTRAL_FUSED=1`, for the chunks above: a block's experts are routed before its mixer (they only read the block's input), the missing ones cross PCIe while the mixer and the shared expert run, and those the next block's router names on this block's input come after them. Copies only: **bit-exact** (`tests/models/test_mistral5_nano_prompt.py`; 36 greedy answers of 36 the same). With the two limits above, time to the first token of a new prompt: 11 to 22 % shorter up to 2,800 tokens on two cards, 10 to 22 % up to 5,500 on one RX 7900 XTX, 7 to 21 % on one XT. `0`: copied after the mixer, with nothing beside them. |
 | `FREETOKEN_MISTRAL_FUSED` | unset; `1` in the Mistral profiles | `1`: Mistral 5 Nano in fused kernels, decode and prefill (`kernel/triton/mistral5_fused.py`, `mistral5_prefill.py`, `kernel/sdsa_score.py`): the residual streams' write and next reads in one launch, one GEMV for a block's projections, the GDP step with its norm, the experts' projections in one launch, the router run before the mixer so that the missing experts are copied during it, the drafts' head read from an MXFP4 copy then rescored on the real weight, the indexer's scores in HIP; for a prompt, the experts (`kernel/mistral5_experts.py`), the GDP recurrence (`kernel/gdp_blocks.py`) and the sparse attention over fp8 K/V (`kernel/sdsa_attend.py`) in HIP, and the exchanges between the cards under the experts' projections. On `mistral5-nano-xtx-xt`: `quick_bench` decode **18.6 -> 66.5 tok/s** for the decode kernels alone; with the rows below and the MTP head see [mistral5-nano.md](mistral5-nano.md#speeds). **Not bit-exact** (the order of the fp32 sums). Replaces `FREETOKEN_MISTRAL_FAST_DENSE` where both are set. |
 | `FREETOKEN_INT8_DENSE` (this model) | unset; `1` in the Mistral profiles | `1`, with `FREETOKEN_MISTRAL_FUSED=1`: the dense layers as int8 rows with one fp32 scale each, read by a HIP GEMV (`kernel/mistral5_int8.py`); the router and the experts' latent down projection stay BF16. Frees 2.06 GiB a card (expert cache 5,129 -> 6,832 slots); a GDP block's projection of 3 rows 99 -> 40 us. Eight unrelated 256-token prompts, temperature 0: 76 -> 102.5 tok/s, with the MTP head 90 -> 113. **Lossy**: rms error of a weight row 0.9 % (1.55 % for the four dense FFNs' output layer). |
@@ -1102,7 +1103,7 @@ The settings below are the ones its profiles set or that are off by default.
 | `FREETOKEN_GDP_BLOCKS` | `1` | With `FREETOKEN_MISTRAL_FUSED=1`: a prompt's GDP recurrence by blocks of four tokens. 8,192 tokens in 2.4-2.6 ms against 4.9 on a 7900 XTX, the same error against fp64 (1.7e-3); cold reads +6 to +8 %. `0`: the Triton kernel, token by token. |
 | `FREETOKEN_MISTRAL_EXPERT_PART_MIB`, `FREETOKEN_GDP_PIECE` | `320`, `4096` | With `FREETOKEN_MISTRAL_FUSED=1`: a prompt chunk's experts go through both their projections 320 MiB of intermediate rows at a time, and its GDP recurrence 4,096 tokens at a time (`0`: the whole chunk). A chunk of 16,384 tokens then takes 1.3 GiB of VRAM on one card (32,768: 2.5 GiB), so `--max-prefill-length` is 16,384 there. The experts keep their bits and gain 7 to 10 % for 8,192 tokens or more (4,096 intermediate columns); the recurrence keeps its bits, its input projection changes in the last ones with the rows it is given. |
 | `FREETOKEN_MISTRAL_HIP_EXPERTS`, `FREETOKEN_SDSA_ATTEND_HIP` | `1` | With `FREETOKEN_MISTRAL_FUSED=1`: a prompt's experts and its attention over `fp8_ds_mla` K/V in HIP (`0`: in Triton). The experts +3.3 % on cold reads, the same result to 4e-5; the attention 16.3 -> 4.35 ms a layer of 8,192 rows on a 7900 XTX with 8 heads a card, as close to exact math. One card runs its 16 heads in two launches. |
-| `FREETOKEN_MISTRAL_AR_OVERLAP` | `1` | With `FREETOKEN_MISTRAL_FUSED=1`, two ranks: a prompt chunk's exchanges run on a stream of their own while the experts compute (they only read the block's input). Cold reads 4,100 -> 4,645 tok/s when it was added. |
+| `FREETOKEN_MISTRAL_AR_OVERLAP` | `1` | With `FREETOKEN_MISTRAL_FUSED=1`, two ranks: a prompt chunk's exchanges run on a stream of their own while the experts compute (they only read the block's input); from 2,048 tokens on, 4,096 when the chunk reads the expert cache. Cold reads 4,100 -> 4,645 tok/s when it was added. |
 | `FREETOKEN_SDSA_SPLIT_SELECT` | `1` | Two ranks with `FREETOKEN_HOST_ALLREDUCE_MID_MB` and `FREETOKEN_MISTRAL_FUSED=1`: each rank selects the attention keys of half of a chunk's rows, then they swap. The same keys. With the HIP top-k, 203k tokens at 3,848 tok/s instead of 2,735. |
 | `FREETOKEN_PREFILL_HITS_IN_PLACE`, `FREETOKEN_PREFILL_HOST_AHEAD`, `FREETOKEN_MOE_WARM_PART` | `1` with `FREETOKEN_MISTRAL_FUSED=1`, else `0`; the last one `1` in the one-card Qwen4-35B-A3B profile too | A long prompt reads the experts already in VRAM where they are; the host no longer waits for the GPU at each layer; the cache starts filled with as many experts of every layer (first reads +8-10 %). The first two are neutral on the speed. |
 | `FREETOKEN_DMA_ALLREDUCE_SWAP`, `FREETOKEN_PREFILL_EXPERT_BATCHES`, `FREETOKEN_PREFILL_EXPERTS_YIELD` | `1` | With `FREETOKEN_DMA_ALLREDUCE=out`: an exchange sent beside a computation comes back through the copy engine (1,471 -> 1,402 ms a chunk); the missing experts are queued as one batch of 4 MB copies; they pause while the GPU waits for an exchange. The last two are neutral on the speed. |
@@ -1192,12 +1193,17 @@ Beyond the GPU pool + the RAM tier, the least recently used conversations are dr
 | `FREETOKEN_TOKENIZE_PREFIX_CHECK` | `0` | `1`: also encode every prompt whole, log a mismatch and keep the whole encoding (validation). |
 | `FREETOKEN_TRITON_FAST_LAUNCH` | `1` | A Triton launch skips Triton's per-launch Python (the binder specializing every argument, the cache key, the launch metadata and two empty launch hooks): the kernel compiled for a launch is kept under a key computed from what that specialization reads (each tensor's dtype, 16-byte alignment and storage under 2 GiB; each integer's 1 / multiple of 16 / width; the constexprs and options), and later launches with the same key call its launcher directly. The same compiled kernel with the same arguments: **bit-exact** by construction (`tests/kernels/test_triton_fast_launch.py`). A launch took ~18 us of host time in isolation (~10 us this way) and ~50 us in the server, and a short agent turn launches ~1,550: EXL3 one-word turns 0.235 -> 0.214 s on `xtx-xt-4x262k`, NVFP4 (PCIe-bound) 0.260 -> 0.255 s. A launch hook (a profiler), a pre-run hook, an argument type the key does not cover, or a Triton other than 3.8.0 takes Triton's path (no `Triton launches: fast path` line in the log then). `check`: also runs Triton's binder at every launch and raises if it would pick another kernel (validation). `0`: Triton's path. |
 | `FREETOKEN_MLOCK` | `1` | Lock the process's memory once the model is loaded (`mlockall`, current and future pages, on fault), so that with `vm.compact_unevictable_allowed=0` the kernel's memory compaction leaves the pages the GPU driver maps alone; each move stopped the GPU queues for seconds ([troubleshooting.md](troubleshooting.md#long-pauses-in-the-middle-of-a-run)). Skipped, with a log line, under a finite `RLIMIT_MEMLOCK`. `0`: off. |
-| `FREETOKEN_MLOCK_EARLY` | `1` (with `FREETOKEN_MLOCK`, on ROCm) | During the load, each expert bank is locked (`mlock`) when it is filled, before the driver maps it, and each block of device-mapped host memory (the K/V in RAM, the GatedDeltaNet snapshots, the input embedding) as soon as it is allocated, instead of waiting for the lock of the whole process at the end. On a host short of free memory (a full page cache), the kernel compacts while the banks are read and moved pages of the banks already mapped, the driver stopping the GPU queues each time: starts of Qwen3.8-Flash-Next NVFP4 took 214-298 s with the queues stopped 97-207 s (`evicted_ms`), three of five; with the early lock, in the same conditions, 116-129 s with the queues stopped 1-16 s (what is left is inside one 6.7 GiB allocation of the runtime). Changes no computation. `0`: the lock at the end only. |
-| `FREETOKEN_SHARED_EXPERT_READ` | `1` | The expert files are read once, by a process of its own, into buffers every rank packs its share from, instead of whole by each rank: half the reads on two cards, and the drive is never kept waiting by the packing. At most four parts of 512 MiB are ahead of the slowest rank. The same bytes. When the ranks do not want the same tensors, each reads for itself. `0`: each rank reads for itself. |
+| `FREETOKEN_MLOCK_EARLY` | `1` (with `FREETOKEN_MLOCK`, on ROCm) | During the load, each expert bank is locked as its pages come (`mlock2`; `mlock` once it is filled where the kernel refuses), before the driver maps it, and each block of device-mapped host memory (the K/V in RAM, the GatedDeltaNet snapshots, the input embedding) as soon as it is allocated, instead of waiting for the lock of the whole process at the end. On a host short of free memory (a full page cache), the kernel compacts while the banks are read and moved pages of the banks already mapped, the driver stopping the GPU queues each time: starts of Qwen3.8-Flash-Next NVFP4 took 214-298 s with the queues stopped 97-207 s (`evicted_ms`), three of five; with the early lock, in the same conditions, 116-129 s with the queues stopped 1-16 s (what is left is inside one 6.7 GiB allocation of the runtime). Changes no computation. `0`: the lock at the end only. |
+| `FREETOKEN_SHARED_EXPERT_READ` | `1` | The expert files are read once, by a process of its own, into buffers every rank packs its share from, instead of whole by each rank: half the reads on two cards, and the drive is never kept waiting by the packing. At most four parts of 512 MiB are ahead of the slowest rank (more with the switch below). The same bytes. When the ranks do not want the same tensors, each reads for itself. `0`: each rank reads for itself. |
+| `FREETOKEN_EARLY_READ` | `1` | That read begins with `ft serve` itself, before the imports: what the ranks read is written down at the end of a load (`read-plans/` in the kernel-cache volume, byte ranges only), and the next start with the same arguments and settings on the same files begins with it, the dense weights first, then the experts up to a third of the free RAM ahead of the ranks, and no further while less than a sixth of the RAM is available. The dense weights stay locked in the page cache until every rank has them on its card. The ranks take the read over when it is what they ask for, byte range by byte range; otherwise, and at the first start of a command, they read as without it. The same bytes. Needs `FREETOKEN_SHARED_EXPERT_READ`, `FREETOKEN_EARLY_EXPERTS` and `FREETOKEN_WARM_DENSE`. `0`: off. |
+| `FREETOKEN_EARLY_WORKERS` | `1` | `ft serve` starts its ranks and tokenizer processes before its own imports, so that all import at once; each waits for its work before it touches a GPU, and ends with the server or when its arguments ask for other processes. `0`: they start once the server has read its arguments. |
+| `FREETOKEN_PACK_THREADS` | `4` | Threads that copy small packs of experts into the banks, 16 MiB at a time, while one thread lists the copies. The same bytes (`tests/moe/test_pack_threads.py`). Faster where the drive is the limit and the RAM nearly full (Qwen3.8-Flash-Next NVFP4); no difference on Qwen4-35B-A3B and Mistral 5 Nano. `0`: the thread that lists them. |
 | `FREETOKEN_EARLY_EXPERTS` | `1` | The expert banks are read and filled in a thread while the dense weights load, are converted and compacted. The thread leaves the GPU alone until the engine is done with them, so the VRAM plan does not depend on it. For NVFP4, Mistral's FP4 and EXL3 experts of one format, all in registered RAM; the other loads read after the dense weights, as with `0`. |
+| `FREETOKEN_BUILD_AHEAD` | `1` | The GPU kernels hipcc compiles are built together, in up to 12 threads, by the first start that finds their sources changed; the list of those a model calls is kept in the kernel-cache volume (`tvm-ffi/modules/`). `0`: one after the other, where each is first called. Qwen4-35B-A3B with all of them to build: ready in 45 s instead of 149, its first prompt in 1.8 s instead of 30. |
+| `FREETOKEN_FIRST_USE` | `1` | Once the engine only waits for its experts, a thread runs PyTorch's operations of a prompt once on a few values: HIP loads each one's code at its first use, which the first prompt paid for. The start takes the same time, the answers are the same. First prompt of ~6,500 tokens: Mistral 5 Nano 1.9-2.1 -> 1.3 s, Qwen4-35B-A3B 1.05 -> 0.9, Qwen3.8-Flash-Next NVFP4 3.1 -> 2.6. |
 | `FREETOKEN_WARM_DENSE` | `1` | `ft serve` reads the weights other than the experts into the page cache while it imports its modules (up to 24 GiB, and a quarter of the free RAM), and gives those pages back once the cards hold them. `0`: read when they are needed. |
 | `FREETOKEN_DENSE_READ` | `1` | Those weights go from the file to a pinned buffer and to the GPU, instead of through a memory map whose pages the driver locks tensor by tensor. The same tensors (`tests/models/test_dense_read.py`). `0`: safetensors' own reader. |
-| `FREETOKEN_HUGE_PAGES` | `1` | The expert banks and the K/V in RAM use 2 MiB pages where the kernel has them: 6 GiB ready for the GPU in 0.35 s instead of 4.3, read and written by it at the same speed. Once making such pages costs more than it saves (little RAM left, or RAM in small pieces) the rest uses 4 KiB pages. `0`: 4 KiB pages. |
+| `FREETOKEN_HUGE_PAGES` | `1` | The expert banks and the K/V in RAM use 2 MiB pages as long as the kernel has free blocks of that size (`/proc/buddyinfo`): 6 GiB ready for the GPU in 0.35 s instead of 4.3, read and written by it at the same speed. Once making such pages costs more than it saves (little RAM left, or RAM in small pieces) the rest uses 4 KiB pages. `0`: 4 KiB pages. |
 | `FREETOKEN_BANK_PREFAULT` | `4` | Threads that ask the kernel for the pages of the expert banks two layers ahead of the fill (`MADV_POPULATE_WRITE`, Linux 5.14; an older kernel leaves them to the load). A bank is a lazy map: left alone, each page is taken at its first write, by the one thread that fills the banks, which was most of the expert load. The banks hold the same bytes, and the RAM during the load stays what it was. `0`: off. |
 | `FREETOKEN_SHARD_READ_EXTENTS` | `1` | The parallel expert reader reads, of each shard, the byte ranges of the expert tensors only (the header first; a hole under 1 MiB is read through) instead of the whole file. Qwen4-35B-A3B NVFP4: 18.1 GB instead of 24.8 GB a rank, the reader alone 10 s instead of 12 s; with the experts packed straight into the banks, a start in 62-63 s instead of 69-71 s with four contexts. No change where the expert shards hold nothing else (Qwen3.8-Flash-Next). Same tensors, checked by CRC on both. `0`: whole shards. |
 | `FREETOKEN_SHARD_BUF_REUSE` | `1` | The parallel expert reader reads each shard into a buffer it used before, once no tensor reads from that buffer any more, instead of mapping a new one a shard (the reader alone: 3.26 GB/s instead of 1.74 GB/s on a drive that gives 3.3). A buffer serves again only a shard of about its size (up to a quarter smaller); an idle one that fits no shard still to come is freed at once. Same bytes read. `0`: a new buffer a shard. |
@@ -1235,8 +1241,7 @@ segments the allocator's cache filled the free VRAM and every 14-16k-token prefi
 once and retried after emptying it, with or without the MTP head and with a larger margin too), an explicit
 `HIP_VISIBLE_DEVICES` (rank 0 first), `--ulimit memlock=-1` (pinned RAM for the experts and the RAM tier) and
 `--ipc=host` (shared memory between the two ranks). `TVM_FFI_CACHE_DIR` (set by the image and `serve.sh`) keeps the JIT
-modules in the per-image cache volume: without it they are rebuilt at every start (first request ~10 s instead of
-1.3-1.9 s). `FREETOKEN_JIT_CACHE_DIR` (set by the image) does the same for the kernels hipcc compiles at run time, and
+modules in the per-image cache volume: without it they are rebuilt at every start (first request ~10 s). `FREETOKEN_JIT_CACHE_DIR` (set by the image) does the same for the kernels hipcc compiles at run time, and
 `FREETOKEN_HOST_MODULE` (set by the image) names the compiled module that launches them, for a source tree mounted over
 the image. `FREETOKEN_SAMPLING_LAUNCH` stays `single` on ROCm (one program per row); `plain` launches several at once,
 which faulted on gfx1100.
@@ -1365,7 +1370,7 @@ on by default because it is bit-exact or validated; the labels (**bit-exact**, *
 | `FREETOKEN_PLE_PREFILL_RANK0` | `1` | With `--ple-backend disk` at TP>1: only rank 0 reads a prefill's PLE rows from disk and broadcasts their bytes to the other ranks at the lookup (every rank stages every head, so the bytes are the same: **bit-exact**), instead of every rank reading the same rows at once from the same disk. Agent turns 4-7 % shorter on `xtx-xt-4x262k` (EXL3 3.05 bpw 0.466 -> 0.435 s, NVFP4 0.693 -> 0.662 s); decode and four requests unchanged. `0`: each rank reads its own. |
 | `FREETOKEN_ROW_STORE_RINGS` | `4` | The disk row store (`--ple-backend disk`, every profile): a fill of 256 rows or more splits over this many io_uring rings, one thread each. One thread drove 240-290k reads a second whatever its queue depth; the reference machine's NVMe (PCIe 3 x4) takes ~490k a second from four. A row that crosses a 4 KiB page is read as its two pages, apart: on that disk, reads spanning two 4 KiB units, even 2.5 % of a batch, halved the whole batch's rate. The same bytes: **bit-exact** (`tests/kernels/test_row_store.py`). 9,600 random rows (a 600-token turn's) 40-42 -> 21-26 ms; on `xtx-xt-4x262k` EXL3 3.05 bpw agent turns 0.525 -> 0.494 s, NVFP4's (PCIe-bound) ~1-2 % with the tail tiles. `1`: one ring. |
 | `FREETOKEN_PLE_ROW_CACHE_ROWS` | `1048576` | With `--ple-backend disk`: a RAM cache of the PLE rows read before (8-way, least recently used out) in the store that reads the prefills (rank 0's at TP>1; decode steps keep reading the disk): an agent session's n-grams recur across its turns (simulated over this repository's source files read one a turn, ~40 % of a turn's rows had been read by an earlier turn). 176 MiB of RAM with NVFP4's rows, 118 MiB with EXL3's. The bytes the disk gives: **bit-exact** (`tests/kernels/test_row_store.py`). `xtx-xt-4x262k`: ~2,600-token turns on a 45k conversation 4-5 % shorter (NVFP4 1.21 -> 1.16 s, EXL3 3.05 bpw 0.99 -> 0.94 s), ~520-token EXL3 turns ~1 %, NVFP4's unchanged (PCIe-bound); cold reads unchanged. `0`: no cache. |
-| `FREETOKEN_PLE_RAM` | `0`; `1` in the Qwen4-35B-A3B profiles | With `--ple-backend disk`: `1` maps the n-gram table's files and, on a thread started once the model is loaded, reads them into RAM and locks them (one copy for all ranks). The rows then come from there, for prompts and decode steps, instead of the disk; until it is loaded, and on a machine it does not fit, the disk serves them as before. Rank 0 decides for all: the table goes to RAM where that leaves `FREETOKEN_PLE_RAM_KEEP_GIB` available to the machine and fits under the container's limit; the log says which. The same bytes: **bit-exact** (`tests/kernels/test_row_store.py`, `tests/models/qwen4_exp/test_ple_disk.py`). Qwen4-35B-A3B NVFP4 on `xtx-xt-4x262k` (19.1 GiB, loaded in 13 s from the NVMe): new texts of 13-20k tokens 121 -> 107 µs a token, as fast as a text whose rows had been read before; 1,300-4,000 tokens -7 %, 300-600 tokens and decode unchanged. Not set for Qwen3.8-Flash-Next, whose tables (51 GB, 33 in EXL3 3.05 bpw) do not fit beside its experts. |
+| `FREETOKEN_PLE_RAM` | `0`; `1` in the Qwen4-35B-A3B profiles | With `--ple-backend disk`: `1` maps the n-gram table's files and, on a thread started once the server has nothing left to load, reads them into RAM and locks them (one copy for all ranks); with `FREETOKEN_EARLY_READ`, the process that reads the experts goes on with them. The rows then come from there, for prompts and decode steps, instead of the disk; until it is loaded, and on a machine it does not fit, the disk serves them as before. Rank 0 decides for all: the table goes to RAM where that leaves `FREETOKEN_PLE_RAM_KEEP_GIB` available to the machine and fits under the container's limit; the log says which. The same bytes: **bit-exact** (`tests/kernels/test_row_store.py`, `tests/models/qwen4_exp/test_ple_disk.py`). Qwen4-35B-A3B NVFP4 on `xtx-xt-4x262k` (19.1 GiB, in RAM 2 to 3 s after the server is ready, 15 at the first start of a command): new texts of 13-20k tokens 121 -> 107 µs a token, as fast as a text whose rows had been read before; 1,300-4,000 tokens -7 %, 300-600 tokens and decode unchanged. Not set for Qwen3.8-Flash-Next, whose tables (51 GB, 33 in EXL3 3.05 bpw) do not fit beside its experts. |
 | `FREETOKEN_PLE_RAM_KEEP_GIB` | `30` | GiB of the machine's available RAM the table of `FREETOKEN_PLE_RAM` must leave, measured when the model has just been loaded. |
 | `FREETOKEN_HC_BLOCK` | `0`; `2048` in the Qwen4-35B-A3B profiles | A prompt's hyper-connections run by blocks of about this many rows, from the combine to the mixed streams: a block stays in the card's last-level cache from one launch to the next, and a chunk's normed streams are never in VRAM whole (512 MiB at 16k tokens). The products are the same, rounded in another batch size: not the same bits. A 19k-token read 2,102 -> 1,975 ms with the experts read in place (below); `3072` is no faster. `0`: the whole chunk. |
 | `FREETOKEN_HC_PROMPT` | `0`; `1` in the Qwen4-35B-A3B profiles | gfx11: the second half of a prompt's hyper-connections (the activation, the up projection, the mix of the streams) in one launch on the matrix cores; the gates are used where they are made instead of crossing VRAM. 1,024 / 4,096 rows 0.124 / 0.415 -> 0.058 / 0.206 ms on the RX 7900 XTX. **Not bit-exact** (`tests/kernels/test_hc_prompt.py`). |
@@ -1761,7 +1766,7 @@ Mistral 5 Nano's tower, larger, is timed on [its page](mistral5-nano.md#images--
 - **Repeated image and follow-up turn.** The same image twice in one prompt was answered correctly. A follow-up turn
   reused the cached image prefix (2048 cached tokens, 52 new).
 - **Latency.** The first image request after a start took 3.7 s; later ones took 1.8-2.0 s for a 1034-token prompt.
-  The first request of any kind after a start takes 1.3-1.9 s, the JIT modules being kept in the kernel-cache volume.
+  The first request of any kind after a start takes about 0.4 s more, the JIT modules being kept in the kernel-cache volume.
 
 ## Memory while serving (`xtx-xt`)
 
@@ -6522,13 +6527,114 @@ The same greedy answers to five prompts on each (one start each way for EXL3). W
 
 The writing and reading speeds of Qwen3.8-Flash-Next did not change, from 8k to 259k tokens, nor its agent turns. Qwen4-35B-A3B's turns did: section 78.
 
-## 78. Still open
+## 78. A start from its first second, and two cards on one copy engine (2027-01-02)
 
-- Qwen4-35B-A3B NVFP4, two cards, 4 x 262k: since section 77, an agent's turn of ~900 new tokens waits 0.43 to 0.49 s for its first token on most starts, where the
-  release before took 0.14 to 0.22 s on each of its three; a server keeps its pace until it stops. Some reads of 6,000 to 14,000 tokens take 0.3 to 0.5 s more too. The writing speed and the answers
-  are the same. In those turns both ranks wait for their card (stacks every 50 ms: 53 samples of 73 in the wait, against 7 to 10 of 26), not for the processor. Two
-  starts of twelve were fast, one of them the only one with `FREETOKEN_EARLY_EXPERTS=0`. Ruled out: the 2 MiB pages (slow without them too) and the VRAM held by the compaction
-  (slow after its fix). To do: several starts with each switch of section 77 at 0, then a profile of one turn.
+**The slow turns of Qwen4-35B-A3B.** Since section 77 an agent's turn of ~900 tokens waited 0.43 to 0.49 s for its first token on most starts, instead of 0.14 to 0.22. Timed layer by
+layer, the wait was in the small exchanges between the cards, whose two directions held each other up for 5 ms. The thread that fills the expert banks was new, and a new thread
+sits on device 0: on the second rank it opened its queues on the first card. The driver then gave the first rank's two copy engines, asked for by name, the same physical one. The
+thread now takes the card of the one that made it, and the exchange opens both engines' queues when it is set up. Either is enough: three starts of three with each alone, three of three with both.
+Five turns on each of two servers then waited 0.13 to 0.18 s, against 0.43 to 0.46 on two servers of section 77 started between them. Qwen3.8-Flash-Next had it too: one of its two servers of section 77 took 0.78 to 0.95 s a turn instead of 0.61 to 0.77. The XTX gets 270 MiB back.
+
+**A start from its first second.** What was left of section 77's starts began with ten seconds of imports and process groups, the drive idle after the dense weights.
+
+- **The experts read from the first second** (`FREETOKEN_EARLY_READ`). What the ranks read does not change from one start to the next: it is written down, and the next start of the same command
+  on the same files begins with it, up to a third of the free RAM ahead of the ranks and as long as the machine keeps a sixth of its RAM available. They take the read over if it is the one they
+  want, and drop it if not.
+- **The ranks too** (`FREETOKEN_EARLY_WORKERS`). Each spends 4 to 5 s importing PyTorch and the engine, and did it after the server's process had done the same. Without this one, reading early
+  gained nothing on Mistral 5 Nano or Qwen4-35B-A3B.
+- **Half the drive's speed, from the 18th second on** (1.85 GB/s of 3.3). Not heat: 62 C at the most, for a limit of 83. The reader gives back the buffers it no longer needs, and Python's
+  `mmap.madvise` keeps the interpreter lock while the kernel works, 130 ms for 512 MiB: its eight reading threads stopped each time. Called through ctypes, in a thread, it stops nobody.
+  Flash-Next's last expert is read at 31 s instead of 37.
+- **The copies into the banks by four threads** (`FREETOKEN_PACK_THREADS`). Packing whole experts in several threads had been slower than in one, each of their dozen calls waiting for the interpreter lock. One
+  thread now lists the copies and hands them over 16 MiB at a time. Flash-Next, three pairs: 45.1 / 42.4 / 41.1 s against 46.3 / 52.5 / 44.3, and 89 to 90 GiB of RAM at the peak against 95
+  to 97. No difference on the two others.
+- **The draft heads' experts.** Flash-Next's are quantized at each start, by the distance of each weight to the eight levels: counting the midpoints below it gives the same codes (all 512 experts, both
+  cards) in 0.7 s instead of 2.3 to 3.3. Mistral 5 Nano's were copied to the card from a map of their file, which section 77 had stopped doing for the other weights: 1.5 to 6 s beside the
+  threads that fill the banks, and the reason why its starts took anything from 28 to 34 s.
+- **Qwen4-35B-A3B's n-gram table behind the experts.** Its 19 GiB were read once the server was up, and its first prompts read their rows from the disk meanwhile. The process that reads the experts
+  goes on with the table: it is in RAM 2.4 s after the server is ready, instead of 14.5, and the server is ready at the same second. Read any earlier, beside the dense weights, it cost the start 1.8 s.
+- **The first prompt** (`FREETOKEN_FIRST_USE`). Each start's first long prompt took 0.5 to 1 s more than the next ones. HIP loads an operation's code the first time it runs: 350 ms for `topk`, 250 for the first large product, 80 for a
+  `maximum`, about fifteen of them. A thread now runs each once on a few values while the engine waits for its experts. First prompt of ~6,500 tokens: Mistral 5 Nano 1.9 to 2.1 s -> 1.3 (the next ones 0.95),
+  Qwen4-35B-A3B 1.05 -> 0.9 (0.53), Flash-Next 3.1 -> 2.6 (2.25). Five starts of Qwen4-35B-A3B with it and four without, in turn: 25.7 and 25.5 s. What is left is in some thirty kernels of Triton's, 5 to 10 ms each.
+- **The start after an update** (`FREETOKEN_BUILD_AHEAD`). A compiled kernel was filed under a digest of all the kernels' sources: a line changed in one compiled the twenty others again, each where it is first called, ten seconds one
+  after the other. The digest is now of a kernel's own files, what they include and the shared headers. And each model keeps the list of the kernels it calls: the next start builds those that changed together. Qwen4-35B-A3B
+  with every kernel to build: ready in 44.7 s instead of 149.2, first prompt in 1.8 s instead of 29.9.
+- **Small ones.** The checkpoint's index (34 MB for Flash-Next) parsed once a process instead of at each use; the tokenizer loaded while the engine waits for its experts.
+
+**A page cache full of other files**, after a download or a copy for instance. Section 77's measurements began with free RAM; with 110 GB of other models' files in the page cache, Flash-Next took 71 to
+75 s with section 77's code, and 63 with all of the above. Three causes:
+
+- The dense weights, read in the first seconds, were dropped again before the ranks came for them, and read a second time (9.5 s) beside the experts. The process that read them keeps them locked until
+  every rank has them on its card, or until the machine is short of RAM.
+- 2 MiB pages come at 1.4 GiB/s when the kernel has to clear a place for them, from 6 threads or from 32; 4 KiB pages at 6.5 GiB/s from 16. The large ones are now asked for only while the kernel has free
+  blocks of that size (`/proc/buddyinfo`). Judged on the free RAM instead, which can be large and in pieces, the start was slower than without any check (55.7 s, against 50.2 and 53.4; 48.5 with the blocks).
+- Small pages were walked through twice, to be handed out and then to be locked: 1.6 s for the 11 GiB of K/V a rank keeps in RAM. They are now locked as they come (`mlock2`), and that K/V is asked for
+  by eight threads instead of four: 4.5 s instead of 7.
+
+Seconds until `/health` says `ok`, measured as in section 77, the two versions in turn, the kernels compiled:
+
+| | section 77 | now | RAM at the peak |
+|---|---:|---:|---:|
+| Qwen3.8-Flash-Next NVFP4, 2 x 262k | 60.7 / 54.6 | 43.6 / 48.1 | 88-89 -> 89-92 GiB |
+| Mistral 5 Nano, 4 x 262k | 40.5 / 36.3 | 31.3 / 29.2 | 66 -> 66 |
+| Qwen4-35B-A3B NVFP4, 4 x 262k | 31.3 / 30.8 | 25.5 / 25.6 | 50 -> 52 |
+| Qwen3.8-Flash-Next EXL3 3.05 bpw, 4 x 262k | 43.7 | 41.2 / 40.0 | 80 -> 80 |
+| the same on the RX 7900 XTX alone | 35.1 | 30.8 / 31.1 | 55 -> 58 |
+| *page cache full:* Qwen3.8-Flash-Next NVFP4 | 71.1 / 74.9 | 53.6 / 53.7 | 89 -> 91-93 |
+| Mistral 5 Nano | 67.6 | 43.2 / 45.1 | 66 -> 66 |
+| Qwen4-35B-A3B NVFP4 | 36.5 | 33.2 / 33.3 | 50 -> 51 |
+
+The same greedy answers to five prompts on each. Flash-Next's start depends on the state of the RAM: 41 to 45 s when it is free in large blocks, 48 to 51 when other programs have left it in pieces; Mistral 5 Nano's took 30 to 35 s in the hours after this table. Two
+starts took ten seconds more, not explained: Flash-Next 65 s, the drive giving nothing for 8 s in the middle, and Qwen4-35B-A3B 36 s, its dense weights ten seconds late. At its lowest the machine keeps 14 to 17 GiB available during Flash-Next's start, 17 to 19 before.
+
+Once the servers are up, blocks of 6,000 to 17,000 tokens of this repository read 17 to 80 % faster on Qwen4-35B-A3B (5,900 tokens at 11.6k tok/s instead of 6.5k, 16,000 at 12.4k instead of 9.6k; one of
+7,000 the same): the slow exchanges were in every chunk of a prompt. Its writing, and the two other models, unchanged. With four agents at once (20,000 to 44,000 tokens each, then turns of 300 to 6,000 new ones at temperature 0.6, two
+passes each way), a turn under 1,000 tokens starts in 0.13 s instead of 0.43, and each agent gets 144 to 148 tok/s instead of 110 to 117: the others' prompts hold its writing back for less time.
+
+**Tried, not kept.**
+
+- More threads to take RAM that is free: 11 GiB a rank in 0.65 to 0.85 s with 4, 8 or 16.
+- RAM taken back from a full page cache before the ranks need it, by a process that takes what the last start used and gives it back: 85 GiB in 7 to 14 s, and the same start to the second (58.1 and 57.7 s
+  with, 57.7 and 59.0 without).
+- Large blocks kept for the K/V when the RAM is in pieces, the banks going without: 49.9 and 50.8 s with, 49.4 and 50.0 without.
+- The expert cache's contents kept from one start to the next. After five answers Flash-Next reads 14 to 29 % faster than after a start, but filling its empty cache costs the start as much; Mistral 5 Nano fills its own already, evenly,
+  and would gain 40 ms on its first short prompts. Estimated from those figures, not built.
+- What is left of Qwen4-35B-A3B's start is not the drive: its ranks are busy from one end to the other, with the imports, the dense weights and the graphs.
+
+## 79. Mistral 5 Nano's prompts at the speed of the bus (2027-01-02)
+
+On two cards, a new prompt of 1,000 to 3,500 tokens brings 6,400 to 7,300 of the 14,336 experts into VRAM: 12 to 13 GB on the XTX, whatever its length. Section 75 had them copied while the block's mixer runs. Timed block
+by block, the experts were there when they were needed, but the mixer took twice as long as alone (203 ms instead of 96 at 950 tokens, the whole prompt 500): the copies were made by a kernel, which keeps waves and memory busy
+beside it. The copy engines had been tried then and dropped, because a batch on them held back the exchange between the cards.
+
+- **Why an engine was slow.** Asked for by name, an engine takes one call a copy, and each call costs it 8 us of cache flushes and signals: 15 GB/s with pieces of 256 KiB, where HIP's batch call gives 28. HIP's call
+  takes both engines, and the exchange waits behind it, except when every piece is between 16 and 64 KiB: the runtime then sends them back to back on the first engine only.
+- **What is done.** The runtime's batch call, directly, with the experts cut to that size and sent in groups of 8 MiB that pause while an exchange is under way: 25.6 GB/s at every size, on one engine, the exchanges on the
+  other. The host reads the list of copies once the mixer is queued: the GPU has work meanwhile.
+- **What limits it now.** 12 GB at 25.6 GB/s are 470 ms: up to ~1,900 tokens the prompt takes what the bus takes.
+
+Time to the first token of a new prompt (ms, medians of 12, of 6 past 4,000 tokens; two starts of each version in turn, 4 x 262k):
+
+| Tokens | 489 | 737 | 956 | 1,829 | 2,558 | 3,213 | 3,694 | 4,654 | 6,057 | 8,794 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| before | 383 | 466 | 485 | 578 | 682 | 781 | 880 | 911 | 964 | 1,140 |
+| now | 383 | 442 | 452 | 501 | 547 | 596 | 643 | 687 | 841 | 1,133 |
+
+An agent's turn of ~1,000 tokens: 0.50 -> 0.43 s. Writing is unchanged, and so are the greedy answers to 13 prompts of 757 to 8,587 tokens.
+
+- A prompt under 640 tokens keeps the kernel: its copies start with the plan, before the host has read it (489 tokens: 383 ms, 397 with the engine).
+- This path is now the faster one up to ~6,900 tokens (`FREETOKEN_PREFILL_CACHED_MAX`, 6,656 instead of 3,584). From 4,096 on, the exchanges run under the experts, as in longer chunks: 2 to 4 % there, nothing below, where the
+  experts are what the prompt waits for.
+
+**Tried, not kept.**
+
+- The batch call for the longer chunks, which stream whole layers: 4,771 tokens 914 -> 1,029 ms, 8,817 1,170 -> 1,423. Their experts are long runs already, and their exchanges lose the bus.
+- On one card: 23 GB a prompt, the bus is the limit from the first token on. Same times within 2 % with both engines, 3 % longer with one.
+- Another threshold for the experts predicted for the next block (2, 6, 8, 11 or 16 votes instead of 4): 8 looked 4 % better on two starts. Three more starts of each in turn gave the same times: two starts of one version
+  differ by up to 4 % from beginning to end, for a reason not found.
+
+## 80. Still open
+
 - Qwen3.8-Flash-Next EXL3 3.05 bpw, two cards, `--low-ram`: an answer made of `!!!!` alone (2026-12-30), the token a NaN gives. Three runs of
   the same 16 prompts failed within twenty minutes, all at the last one, 1,723 tokens read right after 58,000; with the release's
   code and with section 74's. The text's saved start stayed bad: asked again, `!!!!` again. A fourth run answered right, but one
@@ -7095,8 +7201,9 @@ gives the commands):
   echo 5 | sudo tee /sys/class/drm/card*/device/pp_power_profile_mode   # 5 = COMPUTE in that file's list
   ```
 
-The first request after a start takes 1.3-1.9 s: the JIT modules come from the kernel-cache volume
-(`TVM_FFI_CACHE_DIR`). On the first start of a new image it took 28.1-28.4 s, while the kernels compiled once. Undervolting,
+The first request after a start takes ~0.4 s more than the next ones: the JIT modules come from the kernel-cache volume
+(`TVM_FFI_CACHE_DIR`). The first start of a model on a new machine compiles its kernels one after the other (two
+minutes or more, then half a minute at the first prompt); after an update only those whose sources changed are built, together (`FREETOKEN_BUILD_AHEAD`). Undervolting,
 GFXOFF and the display's memory power saving were ruled out as causes of pauses.
 
 ## A GPU fault or a hung collective with a full card
@@ -7137,7 +7244,7 @@ when it stops.
 
 Seen once with Qwen3.8-Flash-Next NVFP4 on one card with `--no-mtp`. `sudo dmesg` then shows `sq_intr: error` lines from `amdgpu` and
 no page fault. Stop the server and start it again; the same command then ran normally. The cause is not known
-([journey.md](journey.md#78-still-open)).
+([journey.md](journey.md#80-still-open)).
 
 ## The server stops answering and one card's VRAM empties
 
@@ -8173,7 +8280,7 @@ Line counts here are on top of the lines listed in the sections above.
 
 | File | Lines | Change |
 |---|---:|---|
-| `python/freetoken/models/expert_reader.py`, `models/shared_read.py`, `models/weight.py`, `moe/expert_banks.py`, `tests/models/test_shared_read.py` | new, new, 55/11, 35/2, new | `FREETOKEN_SHARED_EXPERT_READ`: the experts read once for all ranks by a process without PyTorch, in parts of 512 MiB at most; pieces of a few experts packed by one thread |
+| `python/freetoken/expert_reader.py`, `models/shared_read.py`, `models/weight.py`, `moe/expert_banks.py`, `tests/models/test_shared_read.py` | new, new, 55/11, 35/2, new | `FREETOKEN_SHARED_EXPERT_READ`: the experts read once for all ranks by a process without PyTorch, in parts of 512 MiB at most; pieces of a few experts packed by one thread |
 | `python/freetoken/moe/early_load.py`, `engine/engine.py`, `moe/host_banks.py`, `tests/moe/test_early_load.py` | new, 80/26, 65/29 (with the row below), new | `FREETOKEN_EARLY_EXPERTS`: the banks filled while the dense weights load, locked as they fill and registered when the engine asks for them; the encoder's first pass during the wait |
 | `python/freetoken/kernel/host_pages.py`, `kernel/host_mapped.py`, `moe/host_banks.py`, `tests/kernels/test_host_pages.py`, `tests/moe/test_bank_prefault.py` | new, 25/10, (with the row above), new, 3/2 | `FREETOKEN_HUGE_PAGES`: the banks are private maps in 2 MiB pages, a large device-mapped block the same instead of `hipHostMalloc`'s |
 | `python/freetoken/page_cache.py`, `models/dense_read.py`, `models/loader.py`, `cli.py`, `tests/test_page_cache.py`, `tests/models/test_dense_read.py` | new, new, 2/2, 3/0, new, new | `FREETOKEN_WARM_DENSE`: the weights other than the experts read during the imports; `FREETOKEN_DENSE_READ`: from the file to the GPU through a pinned buffer |
@@ -8181,6 +8288,16 @@ Line counts here are on top of the lines listed in the sections above.
 | `python/freetoken/tokenizer/tekken.py`, `tests/tokenizer/test_tekken.py` | 31/2, 18/0 | the merges derived from a Tekken vocabulary kept in the cache directory |
 | `python/freetoken/kernel/utils.py`, `Dockerfile.rdna3`, `rdna3/serve.sh`, `tests/rdna3/test_serve_sh.py` | 20/2, 10/2, 4/1, 15/1 | a digest of the kernel sources in the compiler's flags, so that the images built on one ROCm base can share their kernel-cache volume (the image's `freetoken.kernel-cache` label); MIOpen's caches in it; Python's bytecode in the image |
 | `rdna3/profiles/mistral5-nano-two-cards.env`, `mistral5-nano-one-card.env` | 1/1, 1/1 | `--expert-load parallel`, which no longer holds whole shards in RAM |
+| `python/freetoken/early_read.py`, `expert_reader.py`, `models/shared_read.py`, `page_cache.py`, `cli.py`, `engine/engine.py`, `tests/test_early_read.py`, `tests/models/test_shared_read.py` | new, 238/60, 87/44, 23/9, 13/6, 24/5, new, 28/0 | `FREETOKEN_EARLY_READ`: the reads of a load kept, and started with the server at the next one, as long as the machine keeps a sixth of its RAM available; the dense weights locked in the page cache until the ranks have them; buffers given back without stopping the threads that read |
+| `python/freetoken/models/qwen4_exp/ple_disk.py`, `engine/engine.py`, `server/launch.py`, `llm/llm.py`, `tests/models/qwen4_exp/test_ple_disk.py` | 7/1, (with the row above), (with the row below), 1/0, 4/1 | `FREETOKEN_PLE_RAM`: the n-gram table read behind the experts by the process that reads them, locked once the server has nothing left to map |
+| `python/freetoken/kernel/host_pages.py`, `kernel/host_mapped.py`, `moe/host_banks.py`, `tests/kernels/test_host_pages.py`, `tests/moe/test_bank_early_lock.py` | 26/7, 5/3, 33/11, 23/0, 72/0 | 2 MiB pages asked for only while the kernel has free blocks of that size; pages locked as they come instead of walked through again; eight threads for the large blocks |
+| `python/freetoken/early_workers.py`, `server/launch.py`, `tests/test_early_workers.py` | new, 48/64, new | `FREETOKEN_EARLY_WORKERS`: the ranks and the tokenizers start before the server's own imports |
+| `python/freetoken/moe/expert_banks.py`, `layers/quantization/moe/{base,nvfp4,mxfp4,exl3}.py`, `tests/moe/test_pack_threads.py`, `tests/layers/test_copy_fused.py` | 122/23, 61/34, new, 6/6 | `FREETOKEN_PACK_THREADS`: a pack given as the copies it comes down to, made by other threads |
+| `python/freetoken/moe/early_load.py`, `kernel/ordered_copy.py`, `kernel/dma_allreduce.py`, `scheduler/scheduler.py`, `tests/moe/test_early_load.py`, `tests/kernels/test_ordered_copy_engines.py` | 15/4, 10/0, 2/0, 27/1, 53/3, new | the bank thread on its creator's card, the exchange's two copy engines claimed when it is set up; the tokenizer loaded while the engine waits for the experts |
+| `python/freetoken/models/loader.py`, `models/qwen4_exp/mtp_head.py`, `models/qwen4_exp/weight.py`, `models/mistral5_nano/weight.py`, `models/mistral5_nano/mtp.py`, `layers/draft_vocab.py`, `tests/models/test_models_loader.py`, `tests/models/qwen4_exp/test_mtp.py` | 30/8, 2/2, 2/7, 13/33, 1/1, 11/8, 20/0, 18/0 | the checkpoint's index parsed once; the draft heads' experts quantized by thresholds (Flash-Next) and read through the pinned buffer (Mistral 5 Nano); the Latin tokens found in one pass |
+| `python/freetoken/kernel/build_ahead.py`, `kernel/utils.py`, `engine/engine.py`, `tests/kernels/test_build_ahead.py`, `tests/kernels/test_kernel_sources_flag.py` | new, 89/47, (with a row above), new, new | `FREETOKEN_BUILD_AHEAD`: a compiled module named after its own sources instead of every kernel's; those a model calls listed, and the changed ones built together at the next start |
+| `python/freetoken/kernel/first_use.py`, `engine/engine.py`, `tests/kernels/test_first_use.py` | new, (with a row above), new | `FREETOKEN_FIRST_USE`: PyTorch's GPU code for a prompt loaded while the engine waits for its experts |
+| `python/freetoken/kernel/csrc/jit/ordered_copy.cuh`, `kernel/ordered_copy.py`, `kernel/dma_allreduce.py`, `moe/prefill_hooks.py`, `moe/offload_cache.py`, `models/mistral5_nano/{ops,model}.py`, `rdna3/profiles/mistral5-nano-two-cards.env`, `tests/kernels/test_many_copies.py`, `tests/kernels/test_dma_allreduce_two_ranks.py`, `tests/moe/test_prefill_cached.py` | 110/2, 35/8 (with a row above), 12/4 (with a row above), 3/0, 78/7, 22/12, 1/1, new, 5/3, 20/5 | `FREETOKEN_PREFILL_ENGINE_ROWS`: a prompt's missing experts through one copy engine in the runtime's batch call, the exchanges between the cards on the other; up to 6,656 tokens through the expert cache on two cards, the exchanges under the experts from 4,096 |
 
 ## Tooling and documentation
 
@@ -8546,16 +8663,16 @@ new part of the prompt, "agent turn" the wait before the first token when ~1k to
 
 | Context | Writing | Reading | Agent turn |
 |---:|---:|---:|---:|
-| 8k | 142 tok/s | 7,300 tok/s | 0.49 s |
-| 16k | 144 tok/s | 7,110 tok/s | 0.50 s |
-| 25k | 144 tok/s | 7,380 tok/s | 0.51 s |
-| 42k | 144 tok/s | 7,010 tok/s | 0.47 s |
-| 58k | 144 tok/s | 6,820 tok/s | 0.50 s |
-| 85k | 144 tok/s | 7,200 tok/s | 0.50 s |
-| 122k | 141 tok/s | 7,040 tok/s | 0.51 s |
-| 163k | 139 tok/s | 6,690 tok/s | 0.52 s |
-| 209k | 137 tok/s | 6,640 tok/s | 0.57 s |
-| 250k | 137 tok/s | 6,050 tok/s | 0.52 s |
+| 9k | 148 tok/s | 7,570 tok/s | 0.43 s |
+| 16k | 145 tok/s | 6,840 tok/s | 0.43 s |
+| 24k | 135 tok/s | 7,040 tok/s | 0.45 s |
+| 39k | 148 tok/s | 7,270 tok/s | 0.45 s |
+| 60k | 144 tok/s | 7,360 tok/s | 0.45 s |
+| 84k | 138 tok/s | 7,290 tok/s | 0.45 s |
+| 122k | 135 tok/s | 6,990 tok/s | 0.46 s |
+| 164k | 135 tok/s | 6,680 tok/s | 0.45 s |
+| 207k | 138 tok/s | 6,470 tok/s | 0.48 s |
+| 259k | 133 tok/s | 6,250 tok/s | 0.47 s |
 
 **One RX 7900 XTX**
 
@@ -8988,8 +9105,7 @@ this repository's source and documentation, with a value planted in each block a
 - With 90 GiB and more locked, the 126 GiB machine keeps 18-19 GiB available and the XTX 2-3 GiB of VRAM: little room
   for a desktop and other programs.
 - While several conversations are being read, the others barely decode (0.7-10 tok/s) and a turn can wait 19-37 s for
-  its first token; alone, a turn on a cached conversation starts in 0.2-0.3 s at any of these depths
-  (0.45 s on most starts of two cards with 4 x 262k: [journey.md](journey.md#78-still-open)).
+  its first token; alone, a turn on a cached conversation starts in 0.2-0.3 s at any of these depths.
 - Two runs out of about ten ended with a GPU fault on the XTX at the moment every request started decoding together on
   a server just started (once with three 1M conversations, once with six requests); the server had to be started
   again. The same runs passed every other time and the cause is not known.

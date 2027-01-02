@@ -186,13 +186,16 @@ def test_the_table_goes_to_ram_where_it_fits(tmp_path, monkeypatch, keep, held):
 
     store, table, args = _make_store(tmp_path)
     monkeypatch.setattr(ple_disk, "_TABLE_RAM_KEEP_GIB", float(keep))
-    disk = SimpleNamespace(_map=_row_store.TableMap([str(tmp_path / "ple-table.bin")], [0], [0], table.shape[0],
+    told = []
+    monkeypatch.setattr(ple_disk.early_read, "then", lambda ranges, keep: told.append(ranges))
+    disk = SimpleNamespace(_is_rank0=True, _table=[["ple-table.bin", 0, 9]], _map=_row_store.TableMap([str(tmp_path / "ple-table.bin")], [0], [0], table.shape[0],
                                                     args.ngram_head_dim, args.ngram_head_dim))
     thread = ple_disk.DiskRowTable.load_in_ram(disk)
     assert (thread is not None) == held
     if held:
         thread.join()
     assert disk._map.ready == held
+    assert told == [disk._table if held else []]  # what the next start reads behind the experts
 
 
 def test_layouts_readers_and_errors(tmp_path):

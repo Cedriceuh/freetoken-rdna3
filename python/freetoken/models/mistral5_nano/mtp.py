@@ -173,7 +173,7 @@ class Mistral5MTPDraft(BaseOP):
             raise ValueError(f"{model_path}: MTP tensors missing: {missing}")
         draft.load_state_dict(loaded)
         method = mtp_expert_method(draft.config)
-        pieces = iter_mtp_expert_pieces(model_path, draft.config)
+        pieces = iter_mtp_expert_pieces(model_path, draft.config, device)
         banks = build_expert_banks(method, 1, pieces, device=device, resident=True)
         draft.layers.op_list[0].experts_bank = tuple(
             banks.sources[role][0] for role in ("w1", "w1_scale", "w2", "w2_scale")

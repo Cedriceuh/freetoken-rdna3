@@ -13,8 +13,10 @@ start over the CPU group).
 
 from __future__ import annotations
 
+import collections
 import json
 import os
+import re
 
 import torch
 
@@ -75,16 +77,17 @@ def latin_token_ids(model_path: str) -> list[int]:
     else:
         with open(tokenizer_file(model_path, "tokenizer.json"), encoding="utf-8") as f:
             vocab = json.load(f)["model"]["vocab"]
-    dec = _byte_decoder()
+    # a character that stands for no byte becomes one Latin-1 cannot encode
+    dec = collections.defaultdict(lambda: chr(0xFFFF), {ord(ch): chr(b) for ch, b in _byte_decoder().items()})
+    latin = re.compile("[" + "".join(f"{re.escape(chr(a))}-{re.escape(chr(b))}" for a, b in _LATIN_RANGES) + "]*").fullmatch
     out = []
-    for piece, i in vocab.items():
+    for piece, i in vocab.items():  # a quarter of a million: one pass in C over each
         try:
-            text = bytes(dec[ch] for ch in piece).decode("utf-8")
-        except (KeyError, UnicodeDecodeError):  # not byte-level, or part of a character
-            out.append(int(i))
-            continue
-        if all(any(a <= ord(ch) <= b for a, b in _LATIN_RANGES) for ch in text):
-            out.append(int(i))
+            if latin(piece.translate(dec).encode("latin-1").decode("utf-8")) is None:
+                continue
+        except UnicodeError:  # not byte-level, or part of a character
+            pass
+        out.append(int(i))
     return sorted(out)
 
 

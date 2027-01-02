@@ -294,20 +294,37 @@ def make_cpp_args(*args: CPP_TEMPLATE_TYPE) -> CppArgList:
     return CppArgList(_convert(arg) for arg in args)
 
 
+def _with_includes(files: Tuple[str, ...]) -> List[pathlib.Path]:
+    """``files``, what they include with quotes, and so on; every kernel source when one of those is not found there."""
+    found, left = [], [pathlib.Path(f) for f in files]
+    while left:
+        path = left.pop()
+        if path in found:
+            continue
+        if not path.is_file():
+            return sorted(p for folder in ("jit", "src") for p in (KERNEL_PATH / folder).rglob("*")
+                          if p.is_file() and p.suffix not in (".pyc", ".so", ".o"))
+        found.append(path)
+        left += [(path.parent / name).resolve() for name in re.findall(r'^[ \t]*#[ \t]*include[ \t]*"([^"]+)"', path.read_text(), re.M)]
+    return sorted(found)
+
+
 @cache
-def _sources_flag() -> str:
-    """A define with the digest of every kernel source and header: tvm-ffi names a cached module after its flags and the
-    text handed to the compiler, which is an ``#include`` of a path, so without it a cache kept from one version of the
-    sources to the next would serve the modules of the old one."""
+def _sources_flag(files: Tuple[str, ...]) -> str:
+    """A define with the digest of a module's sources, of all they include and of the shared headers: tvm-ffi names a
+    cached module after its flags and the text handed to the compiler, which is an ``#include`` of a path, so without it
+    a cache kept from one version of the sources to the next would serve the modules of the old one. Only a module's own
+    files: a change in one kernel must not compile them all again at the next start. And their place, which that text
+    holds: the same sources elsewhere (a mounted tree, then an image) are other modules (kernel/build_ahead.py)."""
     from importlib import metadata
 
     import torch
 
-    digest = hashlib.sha256(f"{torch.__version__} {metadata.version('apache-tvm-ffi')}".encode())
-    for folder in ("include", "jit", "src"):
-        for path in sorted(p for p in (KERNEL_PATH / folder).rglob("*") if p.is_file() and p.suffix not in (".pyc", ".so", ".o")):
-            digest.update(str(path.relative_to(KERNEL_PATH)).encode() + b"\0")
-            digest.update(hashlib.sha256(path.read_bytes()).digest())
+    digest = hashlib.sha256(f"{torch.__version__} {metadata.version('apache-tvm-ffi')} {KERNEL_PATH.resolve()}".encode())
+    shared = sorted(p for p in (KERNEL_PATH / "include").rglob("*") if p.is_file() and p.suffix not in (".pyc", ".so", ".o"))
+    for path in shared + _with_includes(files):
+        digest.update(str(path.relative_to(KERNEL_PATH)).encode() + b"\0")
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
     return f"-DFREETOKEN_KERNEL_SOURCES=0x{digest.hexdigest()[:16]}"
 
 
@@ -363,7 +380,7 @@ def load_aot(
             name,
             cpp_files=cpp_files,
             cuda_files=cuda_files,
-            extra_cflags=DEFAULT_CFLAGS + [_sources_flag()] + extra_cflags,
+            extra_cflags=DEFAULT_CFLAGS + [_sources_flag(tuple(cpp_files + cuda_files))] + extra_cflags,
             extra_cuda_cflags=cuda_cflags,
             extra_ldflags=DEFAULT_LDFLAGS + runtime_ldflags + extra_ldflags,
             extra_include_paths=DEFAULT_INCLUDE + extra_include_paths,
@@ -388,55 +405,80 @@ def load_jit(
     if prebuilt is not None:
         return prebuilt
 
-    is_rocm = _is_rocm()
-    arch_list: List[str] = []
-    if cuda_files or cuda_wrappers:
-        if is_rocm:
-            arch_list = _rocm_arch_list()
-        else:
-            from freetoken.kernel._toolchain import check_nvcc_matches_torch
-
-            check_nvcc_matches_torch()
-            arch_list = _cuda_arch_list()
-
     from tvm_ffi.cpp import load_inline
 
-    cpp_files = cpp_files or []
-    cuda_files = cuda_files or []
-    cpp_wrappers = cpp_wrappers or []
-    cuda_wrappers = cuda_wrappers or []
-    extra_cflags = extra_cflags or []
-    extra_cuda_cflags = extra_cuda_cflags or []
-    extra_ldflags = extra_ldflags or []
-    extra_include_paths = extra_include_paths or []
+    from freetoken.kernel import build_ahead
+
+    call = {
+        "args": list(args),
+        "cpp_files": list(cpp_files or []),
+        "cuda_files": list(cuda_files or []),
+        "cpp_wrappers": [list(w) for w in cpp_wrappers or []],
+        "cuda_wrappers": [list(w) for w in cuda_wrappers or []],
+        "extra_cflags": list(extra_cflags or []),
+        "extra_cuda_cflags": list(extra_cuda_cflags or []),
+        "extra_ldflags": list(extra_ldflags or []),
+        "extra_include_paths": list(extra_include_paths or []),
+        "build_directory": build_directory,
+    }
+    build_ahead.note(name, call, jit_sources(call))
+    return _with_jit(load_inline, call)
+
+
+def jit_sources(call: dict) -> str:
+    """The digest of the sources of a ``load_jit`` call."""
+    return _sources_flag(tuple(str((KERNEL_PATH / "jit" / f).resolve()) for f in call["cpp_files"] + call["cuda_files"]))
+
+
+def build_jit(call: dict) -> None:
+    """Compiles the module of a ``load_jit`` call where the cache lacks it, without loading it."""
+    from tvm_ffi.cpp import build_inline
+
+    _with_jit(build_inline, call)
+
+
+def _jit_archs(cuda: bool) -> Tuple[List[str], str]:
+    if _is_rocm():
+        return (_rocm_arch_list() if cuda else []), ROCM_ARCH_LIST_ENV
+    if not cuda:
+        return [], CUDA_ARCH_LIST_ENV
+    from freetoken.kernel._toolchain import check_nvcc_matches_torch
+
+    check_nvcc_matches_torch()
+    return _cuda_arch_list(), CUDA_ARCH_LIST_ENV
+
+
+def pin_arch() -> None:
+    """This process's target for good, so that several builds at once do not undo each other's (``_pin_tvm_ffi_arch_ctx``)."""
+    arch_list, env = _jit_archs(True)
+    if arch_list:
+        os.environ[env] = " ".join(arch_list)
+
+
+def _with_jit(build, call: dict):
+    arch_list, arch_list_env = _jit_archs(bool(call["cuda_files"] or call["cuda_wrappers"]))
 
     # include cpp files
-    cpp_paths = [(KERNEL_PATH / "jit" / f).resolve() for f in cpp_files]
-    cpp_sources = [f'#include "{path}"' for path in cpp_paths]
-    cpp_sources += [_make_wrapper(tup) for tup in cpp_wrappers]
+    cpp_sources = [f'#include "{(KERNEL_PATH / "jit" / f).resolve()}"' for f in call["cpp_files"]]
+    cpp_sources += [_make_wrapper(tup) for tup in call["cpp_wrappers"]]
 
     # include cuda files
-    cuda_paths = [(KERNEL_PATH / "jit" / f).resolve() for f in cuda_files]
-    cuda_sources = [f'#include "{path}"' for path in cuda_paths]
-    cuda_sources += [_make_wrapper(tup) for tup in cuda_wrappers]
+    cuda_sources = [f'#include "{(KERNEL_PATH / "jit" / f).resolve()}"' for f in call["cuda_files"]]
+    cuda_sources += [_make_wrapper(tup) for tup in call["cuda_wrappers"]]
 
-    if is_rocm:
-        cuda_cflags = _hip_cflags(extra_cuda_cflags, arch_list)
-        runtime_ldflags = _rocm_link_flags()
-        arch_list_env = ROCM_ARCH_LIST_ENV
+    if _is_rocm():
+        cuda_cflags, runtime_ldflags = _hip_cflags(call["extra_cuda_cflags"], arch_list), _rocm_link_flags()
     else:
-        cuda_cflags = _cuda_cflags(extra_cuda_cflags, arch_list)
-        runtime_ldflags = []
-        arch_list_env = CUDA_ARCH_LIST_ENV
+        cuda_cflags, runtime_ldflags = _cuda_cflags(call["extra_cuda_cflags"], arch_list), []
 
     with _pin_tvm_ffi_arch_ctx(arch_list, arch_list_env):
-        return load_inline(
-            name,
+        return build(
+            _make_name(*call["args"]),
             cpp_sources=cpp_sources,
             cuda_sources=cuda_sources,
-            extra_cflags=DEFAULT_CFLAGS + [_sources_flag()] + extra_cflags,
+            extra_cflags=DEFAULT_CFLAGS + [jit_sources(call)] + call["extra_cflags"],
             extra_cuda_cflags=cuda_cflags,
-            extra_ldflags=DEFAULT_LDFLAGS + runtime_ldflags + extra_ldflags,
-            extra_include_paths=DEFAULT_INCLUDE + extra_include_paths,
-            build_directory=build_directory,
+            extra_ldflags=DEFAULT_LDFLAGS + runtime_ldflags + call["extra_ldflags"],
+            extra_include_paths=DEFAULT_INCLUDE + call["extra_include_paths"],
+            build_directory=call["build_directory"],
         )

@@ -69,7 +69,7 @@ class _HostBlock:
     registered coarse-grained from ``_OWN_PAGES`` on (kernel/host_pages.py), else hipHostMalloc's."""
 
     def __init__(self, nbytes: int) -> None:
-        from freetoken.moe.host_banks import _hip_register_coarse, lock_for_gpu
+        from freetoken.moe.host_banks import _hip_register_coarse, lock_as_faulted, lock_for_gpu
 
         self.ptr = ctypes.c_void_p()
         self._map = None
@@ -78,9 +78,11 @@ class _HostBlock:
             self._free = _hip().hipHostUnregister  # bound now: module globals may be gone when the last tensor dies at exit
             self._map = host_pages.anonymous(-(-nbytes // mmap.PAGESIZE) * mmap.PAGESIZE)
             addr, size = ctypes.addressof(ctypes.c_char.from_buffer(self._map)), len(self._map)
-            host_pages.populate(addr, size)
+            locked = lock_as_faulted(addr, size)
+            filled = host_pages.populate(addr, size)
             host_pages.settle(addr, size)
-            lock_for_gpu(addr, size)
+            if not (locked and filled):
+                lock_for_gpu(addr, size)
             _hip_register_coarse(addr, size)
             self.ptr.value = addr
         else:

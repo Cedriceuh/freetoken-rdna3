@@ -23,7 +23,7 @@ def _run(rank, port, results, batches="1", yields="1"):
     os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port), FREETOKEN_DMA_ALLREDUCE="out",
                       FREETOKEN_DMA_ALLREDUCE_MIN_KB="1024", FREETOKEN_DMA_ALLREDUCE_PIECE_KB="4096",
                       FREETOKEN_DMA_ALLREDUCE_SLOT_MB="112", FREETOKEN_BATCH_MEMCPY_ROCM="loop",
-                      FREETOKEN_PREFILL_EXPERT_BATCHES=batches, FREETOKEN_PREFILL_EXPERTS_YIELD=yields)
+                      FREETOKEN_PREFILL_EXPERT_BATCHES="1" if batches == "many" else batches, FREETOKEN_PREFILL_EXPERTS_YIELD=yields)
     dist.init_process_group("gloo", rank=rank, world_size=2)
     torch.cuda.set_device(rank)
     from freetoken.kernel.batch_memcpy import load_batch_memcpy
@@ -31,7 +31,7 @@ def _run(rank, port, results, batches="1", yields="1"):
     from freetoken.moe import prefill_hooks
 
     ar, copy = DmaAllReduce(rank, 2, dist.group.WORLD), load_batch_memcpy()
-    batches = prefill_hooks.EXPERT_BATCHES[0]
+    many, batches = batches == "many", prefill_hooks.EXPERT_BATCHES[0]
     assert (batches is None) == (prefill_hooks.EXPERTS_QUEUED[0] is not None)
     ok, n, row = True, 32, 4 << 20
     src = torch.randint(0, 255, (n * row,), dtype=torch.uint8).pin_memory()
@@ -48,6 +48,8 @@ def _run(rank, port, results, batches="1", yields="1"):
             with torch.cuda.stream(side):
                 tables = off + dst.data_ptr(), off + src.data_ptr(), torch.full((n,), row, dtype=torch.int64)
                 if batches is not None:
+                    if many:  # a slot-cache prompt's batches between a long one's: the messages change engines
+                        batches = (prefill_hooks.EXPERT_MANY if it % 4 == 1 else prefill_hooks.EXPERT_BATCHES)[0]
                     ticket = batches.copy(*tables)
                 else:
                     copy(*tables, side.cuda_stream)
@@ -168,7 +170,7 @@ def test_small_messages_both_ways_at_once():
     _spawn(_run_small)
 
 
-@pytest.mark.parametrize("batches, yields", [("1", "1"), ("1", "0"), ("0", "0")])
+@pytest.mark.parametrize("batches, yields", [("1", "1"), ("1", "0"), ("many", "1"), ("0", "0")])
 def test_dma_send_all_reduce_two_ranks(batches, yields):
     _spawn(_run, batches, yields)
 

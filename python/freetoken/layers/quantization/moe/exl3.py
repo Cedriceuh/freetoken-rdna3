@@ -19,7 +19,7 @@ from freetoken.layers.quantization.exl3_codec import CB_MUL1, HAD_DIM
 
 from ..registry import LayerKind, register_method
 from ..scheme import QuantKind, exl3_params
-from .base import BankSpec, ExpertView, MoEConfig, MoEKernel, MoEMethod
+from .base import BankSpec, ExpertView, MoEConfig, MoEKernel, MoEMethod, run_copies
 
 TILE = 16
 
@@ -70,17 +70,25 @@ class TritonExl3MoEKernel(MoEKernel):
             "down_svh": BankSpec((h,), torch.float16),
         }
 
-    def pack(self, pieces, cfg: MoEConfig, out):
+    def copies(self, pieces, cfg: MoEConfig, out):
         """Pieces: ``{gate,up,down}_{trellis,suh,svh}`` per expert, full width; this rank keeps its slice."""
         lo, i = cfg.local_intermediate_range
         t0, t1 = lo // TILE, (lo + i) // TILE
-        cols = slice(lo, lo + i)
-        out["gate_up"].copy_(torch.cat([pieces["gate_trellis"][:, :, t0:t1], pieces["up_trellis"][:, :, t0:t1]], dim=2))
-        out["gate_up_suh"].copy_(torch.stack([pieces["gate_suh"], pieces["up_suh"]], dim=1))
-        out["gate_up_svh"].copy_(torch.cat([pieces["gate_svh"][:, cols], pieces["up_svh"][:, cols]], dim=1))
-        out["down"].copy_(pieces["down_trellis"][:, t0:t1])
-        out["down_suh"].copy_(pieces["down_suh"][:, cols])
-        out["down_svh"].copy_(pieces["down_svh"])
+        cols, tiles = slice(lo, lo + i), t1 - t0
+        return [
+            (out["gate_up"][:, :, :tiles], pieces["gate_trellis"][:, :, t0:t1]),
+            (out["gate_up"][:, :, tiles:], pieces["up_trellis"][:, :, t0:t1]),
+            (out["gate_up_suh"][:, 0], pieces["gate_suh"]),
+            (out["gate_up_suh"][:, 1], pieces["up_suh"]),
+            (out["gate_up_svh"][:, :i], pieces["gate_svh"][:, cols]),
+            (out["gate_up_svh"][:, i:], pieces["up_svh"][:, cols]),
+            (out["down"], pieces["down_trellis"][:, t0:t1]),
+            (out["down_suh"], pieces["down_suh"][:, cols]),
+            (out["down_svh"], pieces["down_svh"]),
+        ]
+
+    def pack(self, pieces, cfg: MoEConfig, out):
+        run_copies(self.copies(pieces, cfg, out))
         return {}
 
     def prefill_workspace_bytes(self, cfg: MoEConfig, tokens: int) -> int:

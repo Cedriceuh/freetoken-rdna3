@@ -7,7 +7,8 @@ default pages.
 
 A host short of free 2 MiB blocks makes them by moving other pages, while the thread that asked waits: a server that
 fills most of the RAM then loads slower than with small pages (63 GiB of experts in 75 s instead of 35). So
-``fault_in`` leaves them once they have been slower than small pages, all steps of these counted, for ``_PATIENCE``."""
+``fault_in`` asks for them only while the kernel has that many blocks (/proc/buddyinfo), and leaves them for good once they
+have been slower than small pages, all steps of these counted, for ``_PATIENCE``."""
 
 from __future__ import annotations
 
@@ -26,6 +27,7 @@ _STEP = 64 << 20
 # registered in 8.6 to 11.5 s, and the experts of two cards come from the drive no faster
 _BREAK_EVEN = 0.45 * (1 << 30)
 _PATIENCE = 2.0  # seconds, all threads together
+_SPARE = 1 << 30  # blocks the other threads and ranks may take at the same moment
 
 _late = 0.0
 _late_lock = threading.Lock()
@@ -40,6 +42,18 @@ def _libc() -> ctypes.CDLL:
     lib = ctypes.CDLL(None, use_errno=True)
     lib.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
     return lib
+
+
+def _in_blocks() -> float:
+    """Bytes free in blocks of 2 MiB and more; no limit where the kernel does not say."""
+    first = (HUGE // mmap.PAGESIZE).bit_length() - 1
+    try:
+        with open("/proc/buddyinfo") as f:
+            zones = [line.split()[3:] for line in f]
+        return sum(int(n) * mmap.PAGESIZE << order for zone in zones if not zone[0].startswith("DMA")
+                   for order, n in enumerate(zone[1:]) if order >= first)
+    except (OSError, ValueError, IndexError):
+        return float("inf")
 
 
 def anonymous(nbytes: int) -> mmap.mmap:
@@ -65,7 +79,7 @@ def fault_in(addr: int, nbytes: int) -> bool:
     global _late
     libc = _libc()
     huge = enabled() and nbytes >= HUGE
-    if huge and _late > _PATIENCE:
+    if huge and (_late > _PATIENCE or _in_blocks() < nbytes + _SPARE):
         libc.madvise(addr, nbytes, mmap.MADV_NOHUGEPAGE)
         huge = False
     t0 = time.perf_counter()
@@ -77,18 +91,22 @@ def fault_in(addr: int, nbytes: int) -> bool:
     return done
 
 
-def populate(addr: int, nbytes: int, threads: int = 4) -> None:
-    """Faults the pages in from ``threads`` threads; a kernel that cannot leaves them to the first use. Huge pages get a
-    new chance: the memory has changed since the last large block."""
+def populate(addr: int, nbytes: int, threads: int = 8) -> bool:
+    """Faults the pages in from ``threads`` threads; False when the kernel cannot and leaves them to the first use. Huge
+    pages get a new chance: the memory has changed since the last large block. Eight threads: RAM the page cache holds
+    comes back in small pages, 11 GiB in 2.4 s where four took 4."""
     global _late
     _late = 0.0
-    offsets, lock = iter(range(0, nbytes, _STEP)), threading.Lock()
+    offsets, lock, failed = iter(range(0, nbytes, _STEP)), threading.Lock(), []
 
     def work() -> None:
         while True:
             with lock:
                 off = next(offsets, None)
-            if off is None or not fault_in(addr + off, min(_STEP, nbytes - off)):
+            if off is None:
+                return
+            if not fault_in(addr + off, min(_STEP, nbytes - off)):
+                failed.append(off)
                 return
 
     pool = [threading.Thread(target=work, name=f"populate-{i}", daemon=True) for i in range(threads)]
@@ -96,6 +114,7 @@ def populate(addr: int, nbytes: int, threads: int = 4) -> None:
         t.start()
     for t in pool:
         t.join()
+    return not failed
 
 
 def settle(addr: int, nbytes: int) -> None:

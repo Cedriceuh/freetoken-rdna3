@@ -4242,13 +4242,114 @@ The same greedy answers to five prompts on each (one start each way for EXL3). W
 
 The writing and reading speeds of Qwen3.8-Flash-Next did not change, from 8k to 259k tokens, nor its agent turns. Qwen4-35B-A3B's turns did: section 78.
 
-## 78. Still open
+## 78. A start from its first second, and two cards on one copy engine (2027-01-02)
 
-- Qwen4-35B-A3B NVFP4, two cards, 4 x 262k: since section 77, an agent's turn of ~900 new tokens waits 0.43 to 0.49 s for its first token on most starts, where the
-  release before took 0.14 to 0.22 s on each of its three; a server keeps its pace until it stops. Some reads of 6,000 to 14,000 tokens take 0.3 to 0.5 s more too. The writing speed and the answers
-  are the same. In those turns both ranks wait for their card (stacks every 50 ms: 53 samples of 73 in the wait, against 7 to 10 of 26), not for the processor. Two
-  starts of twelve were fast, one of them the only one with `FREETOKEN_EARLY_EXPERTS=0`. Ruled out: the 2 MiB pages (slow without them too) and the VRAM held by the compaction
-  (slow after its fix). To do: several starts with each switch of section 77 at 0, then a profile of one turn.
+**The slow turns of Qwen4-35B-A3B.** Since section 77 an agent's turn of ~900 tokens waited 0.43 to 0.49 s for its first token on most starts, instead of 0.14 to 0.22. Timed layer by
+layer, the wait was in the small exchanges between the cards, whose two directions held each other up for 5 ms. The thread that fills the expert banks was new, and a new thread
+sits on device 0: on the second rank it opened its queues on the first card. The driver then gave the first rank's two copy engines, asked for by name, the same physical one. The
+thread now takes the card of the one that made it, and the exchange opens both engines' queues when it is set up. Either is enough: three starts of three with each alone, three of three with both.
+Five turns on each of two servers then waited 0.13 to 0.18 s, against 0.43 to 0.46 on two servers of section 77 started between them. Qwen3.8-Flash-Next had it too: one of its two servers of section 77 took 0.78 to 0.95 s a turn instead of 0.61 to 0.77. The XTX gets 270 MiB back.
+
+**A start from its first second.** What was left of section 77's starts began with ten seconds of imports and process groups, the drive idle after the dense weights.
+
+- **The experts read from the first second** (`FREETOKEN_EARLY_READ`). What the ranks read does not change from one start to the next: it is written down, and the next start of the same command
+  on the same files begins with it, up to a third of the free RAM ahead of the ranks and as long as the machine keeps a sixth of its RAM available. They take the read over if it is the one they
+  want, and drop it if not.
+- **The ranks too** (`FREETOKEN_EARLY_WORKERS`). Each spends 4 to 5 s importing PyTorch and the engine, and did it after the server's process had done the same. Without this one, reading early
+  gained nothing on Mistral 5 Nano or Qwen4-35B-A3B.
+- **Half the drive's speed, from the 18th second on** (1.85 GB/s of 3.3). Not heat: 62 C at the most, for a limit of 83. The reader gives back the buffers it no longer needs, and Python's
+  `mmap.madvise` keeps the interpreter lock while the kernel works, 130 ms for 512 MiB: its eight reading threads stopped each time. Called through ctypes, in a thread, it stops nobody.
+  Flash-Next's last expert is read at 31 s instead of 37.
+- **The copies into the banks by four threads** (`FREETOKEN_PACK_THREADS`). Packing whole experts in several threads had been slower than in one, each of their dozen calls waiting for the interpreter lock. One
+  thread now lists the copies and hands them over 16 MiB at a time. Flash-Next, three pairs: 45.1 / 42.4 / 41.1 s against 46.3 / 52.5 / 44.3, and 89 to 90 GiB of RAM at the peak against 95
+  to 97. No difference on the two others.
+- **The draft heads' experts.** Flash-Next's are quantized at each start, by the distance of each weight to the eight levels: counting the midpoints below it gives the same codes (all 512 experts, both
+  cards) in 0.7 s instead of 2.3 to 3.3. Mistral 5 Nano's were copied to the card from a map of their file, which section 77 had stopped doing for the other weights: 1.5 to 6 s beside the
+  threads that fill the banks, and the reason why its starts took anything from 28 to 34 s.
+- **Qwen4-35B-A3B's n-gram table behind the experts.** Its 19 GiB were read once the server was up, and its first prompts read their rows from the disk meanwhile. The process that reads the experts
+  goes on with the table: it is in RAM 2.4 s after the server is ready, instead of 14.5, and the server is ready at the same second. Read any earlier, beside the dense weights, it cost the start 1.8 s.
+- **The first prompt** (`FREETOKEN_FIRST_USE`). Each start's first long prompt took 0.5 to 1 s more than the next ones. HIP loads an operation's code the first time it runs: 350 ms for `topk`, 250 for the first large product, 80 for a
+  `maximum`, about fifteen of them. A thread now runs each once on a few values while the engine waits for its experts. First prompt of ~6,500 tokens: Mistral 5 Nano 1.9 to 2.1 s -> 1.3 (the next ones 0.95),
+  Qwen4-35B-A3B 1.05 -> 0.9 (0.53), Flash-Next 3.1 -> 2.6 (2.25). Five starts of Qwen4-35B-A3B with it and four without, in turn: 25.7 and 25.5 s. What is left is in some thirty kernels of Triton's, 5 to 10 ms each.
+- **The start after an update** (`FREETOKEN_BUILD_AHEAD`). A compiled kernel was filed under a digest of all the kernels' sources: a line changed in one compiled the twenty others again, each where it is first called, ten seconds one
+  after the other. The digest is now of a kernel's own files, what they include and the shared headers. And each model keeps the list of the kernels it calls: the next start builds those that changed together. Qwen4-35B-A3B
+  with every kernel to build: ready in 44.7 s instead of 149.2, first prompt in 1.8 s instead of 29.9.
+- **Small ones.** The checkpoint's index (34 MB for Flash-Next) parsed once a process instead of at each use; the tokenizer loaded while the engine waits for its experts.
+
+**A page cache full of other files**, after a download or a copy for instance. Section 77's measurements began with free RAM; with 110 GB of other models' files in the page cache, Flash-Next took 71 to
+75 s with section 77's code, and 63 with all of the above. Three causes:
+
+- The dense weights, read in the first seconds, were dropped again before the ranks came for them, and read a second time (9.5 s) beside the experts. The process that read them keeps them locked until
+  every rank has them on its card, or until the machine is short of RAM.
+- 2 MiB pages come at 1.4 GiB/s when the kernel has to clear a place for them, from 6 threads or from 32; 4 KiB pages at 6.5 GiB/s from 16. The large ones are now asked for only while the kernel has free
+  blocks of that size (`/proc/buddyinfo`). Judged on the free RAM instead, which can be large and in pieces, the start was slower than without any check (55.7 s, against 50.2 and 53.4; 48.5 with the blocks).
+- Small pages were walked through twice, to be handed out and then to be locked: 1.6 s for the 11 GiB of K/V a rank keeps in RAM. They are now locked as they come (`mlock2`), and that K/V is asked for
+  by eight threads instead of four: 4.5 s instead of 7.
+
+Seconds until `/health` says `ok`, measured as in section 77, the two versions in turn, the kernels compiled:
+
+| | section 77 | now | RAM at the peak |
+|---|---:|---:|---:|
+| Qwen3.8-Flash-Next NVFP4, 2 x 262k | 60.7 / 54.6 | 43.6 / 48.1 | 88-89 -> 89-92 GiB |
+| Mistral 5 Nano, 4 x 262k | 40.5 / 36.3 | 31.3 / 29.2 | 66 -> 66 |
+| Qwen4-35B-A3B NVFP4, 4 x 262k | 31.3 / 30.8 | 25.5 / 25.6 | 50 -> 52 |
+| Qwen3.8-Flash-Next EXL3 3.05 bpw, 4 x 262k | 43.7 | 41.2 / 40.0 | 80 -> 80 |
+| the same on the RX 7900 XTX alone | 35.1 | 30.8 / 31.1 | 55 -> 58 |
+| *page cache full:* Qwen3.8-Flash-Next NVFP4 | 71.1 / 74.9 | 53.6 / 53.7 | 89 -> 91-93 |
+| Mistral 5 Nano | 67.6 | 43.2 / 45.1 | 66 -> 66 |
+| Qwen4-35B-A3B NVFP4 | 36.5 | 33.2 / 33.3 | 50 -> 51 |
+
+The same greedy answers to five prompts on each. Flash-Next's start depends on the state of the RAM: 41 to 45 s when it is free in large blocks, 48 to 51 when other programs have left it in pieces; Mistral 5 Nano's took 30 to 35 s in the hours after this table. Two
+starts took ten seconds more, not explained: Flash-Next 65 s, the drive giving nothing for 8 s in the middle, and Qwen4-35B-A3B 36 s, its dense weights ten seconds late. At its lowest the machine keeps 14 to 17 GiB available during Flash-Next's start, 17 to 19 before.
+
+Once the servers are up, blocks of 6,000 to 17,000 tokens of this repository read 17 to 80 % faster on Qwen4-35B-A3B (5,900 tokens at 11.6k tok/s instead of 6.5k, 16,000 at 12.4k instead of 9.6k; one of
+7,000 the same): the slow exchanges were in every chunk of a prompt. Its writing, and the two other models, unchanged. With four agents at once (20,000 to 44,000 tokens each, then turns of 300 to 6,000 new ones at temperature 0.6, two
+passes each way), a turn under 1,000 tokens starts in 0.13 s instead of 0.43, and each agent gets 144 to 148 tok/s instead of 110 to 117: the others' prompts hold its writing back for less time.
+
+**Tried, not kept.**
+
+- More threads to take RAM that is free: 11 GiB a rank in 0.65 to 0.85 s with 4, 8 or 16.
+- RAM taken back from a full page cache before the ranks need it, by a process that takes what the last start used and gives it back: 85 GiB in 7 to 14 s, and the same start to the second (58.1 and 57.7 s
+  with, 57.7 and 59.0 without).
+- Large blocks kept for the K/V when the RAM is in pieces, the banks going without: 49.9 and 50.8 s with, 49.4 and 50.0 without.
+- The expert cache's contents kept from one start to the next. After five answers Flash-Next reads 14 to 29 % faster than after a start, but filling its empty cache costs the start as much; Mistral 5 Nano fills its own already, evenly,
+  and would gain 40 ms on its first short prompts. Estimated from those figures, not built.
+- What is left of Qwen4-35B-A3B's start is not the drive: its ranks are busy from one end to the other, with the imports, the dense weights and the graphs.
+
+## 79. Mistral 5 Nano's prompts at the speed of the bus (2027-01-02)
+
+On two cards, a new prompt of 1,000 to 3,500 tokens brings 6,400 to 7,300 of the 14,336 experts into VRAM: 12 to 13 GB on the XTX, whatever its length. Section 75 had them copied while the block's mixer runs. Timed block
+by block, the experts were there when they were needed, but the mixer took twice as long as alone (203 ms instead of 96 at 950 tokens, the whole prompt 500): the copies were made by a kernel, which keeps waves and memory busy
+beside it. The copy engines had been tried then and dropped, because a batch on them held back the exchange between the cards.
+
+- **Why an engine was slow.** Asked for by name, an engine takes one call a copy, and each call costs it 8 us of cache flushes and signals: 15 GB/s with pieces of 256 KiB, where HIP's batch call gives 28. HIP's call
+  takes both engines, and the exchange waits behind it, except when every piece is between 16 and 64 KiB: the runtime then sends them back to back on the first engine only.
+- **What is done.** The runtime's batch call, directly, with the experts cut to that size and sent in groups of 8 MiB that pause while an exchange is under way: 25.6 GB/s at every size, on one engine, the exchanges on the
+  other. The host reads the list of copies once the mixer is queued: the GPU has work meanwhile.
+- **What limits it now.** 12 GB at 25.6 GB/s are 470 ms: up to ~1,900 tokens the prompt takes what the bus takes.
+
+Time to the first token of a new prompt (ms, medians of 12, of 6 past 4,000 tokens; two starts of each version in turn, 4 x 262k):
+
+| Tokens | 489 | 737 | 956 | 1,829 | 2,558 | 3,213 | 3,694 | 4,654 | 6,057 | 8,794 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| before | 383 | 466 | 485 | 578 | 682 | 781 | 880 | 911 | 964 | 1,140 |
+| now | 383 | 442 | 452 | 501 | 547 | 596 | 643 | 687 | 841 | 1,133 |
+
+An agent's turn of ~1,000 tokens: 0.50 -> 0.43 s. Writing is unchanged, and so are the greedy answers to 13 prompts of 757 to 8,587 tokens.
+
+- A prompt under 640 tokens keeps the kernel: its copies start with the plan, before the host has read it (489 tokens: 383 ms, 397 with the engine).
+- This path is now the faster one up to ~6,900 tokens (`FREETOKEN_PREFILL_CACHED_MAX`, 6,656 instead of 3,584). From 4,096 on, the exchanges run under the experts, as in longer chunks: 2 to 4 % there, nothing below, where the
+  experts are what the prompt waits for.
+
+**Tried, not kept.**
+
+- The batch call for the longer chunks, which stream whole layers: 4,771 tokens 914 -> 1,029 ms, 8,817 1,170 -> 1,423. Their experts are long runs already, and their exchanges lose the bus.
+- On one card: 23 GB a prompt, the bus is the limit from the first token on. Same times within 2 % with both engines, 3 % longer with one.
+- Another threshold for the experts predicted for the next block (2, 6, 8, 11 or 16 votes instead of 4): 8 looked 4 % better on two starts. Three more starts of each in turn gave the same times: two starts of one version
+  differ by up to 4 % from beginning to end, for a reason not found.
+
+## 80. Still open
+
 - Qwen3.8-Flash-Next EXL3 3.05 bpw, two cards, `--low-ram`: an answer made of `!!!!` alone (2026-12-30), the token a NaN gives. Three runs of
   the same 16 prompts failed within twenty minutes, all at the last one, 1,723 tokens read right after 58,000; with the release's
   code and with section 74's. The text's saved start stayed bad: asked again, `!!!!` again. A fourth run answered right, but one

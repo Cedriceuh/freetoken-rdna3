@@ -24,6 +24,10 @@ _FUSED_COPY = os.getenv("FREETOKEN_FUSED_COPY", "1").strip().lower() not in {"0"
 # whole layer is tiny) and are excluded from the hit gather, so every per-run
 # entry the batch sees is >= this size.
 _SMALL_BANK_FEAT_BYTES = 256 * 1024
+# FREETOKEN_PREFILL_ENGINE_ROWS (default 640; 0: never): a slot-cache prefill chunk of at least n tokens gets its experts from
+# the copy engine where kernel/dma_allreduce.py keeps one for them (prefill_hooks.EXPERT_MANY). The copy kernel slows the
+# mixer that runs beside it two to three times; a shorter chunk ends sooner with it, its copies start with the plan
+_ENGINE_ROWS = int(os.environ.get("FREETOKEN_PREFILL_ENGINE_ROWS", "640"))
 # FREETOKEN_PREFILL_PREFETCH_DEFER (default 1): the copy engine's host pointer lists for a slot-cache prefill's
 # predicted experts are read once the layer's GEMMs are queued (an async copy of the plan to pinned memory, then its
 # event) instead of right after the plan (a sync that drained the GPU queue at every layer); the same copies into the
@@ -413,6 +417,8 @@ class OffloadMoeCache:
         self.prefetch_dma = True  # a prefetch's big banks on the copy engine; False: all of it in the copy kernel
         self._prefetch_deferred = None  # FREETOKEN_PREFILL_PREFETCH_DEFER: the plan copy not yet read (_flush_prefetch)
         self._prefetch_plan_host: torch.Tensor | None = None
+        self._engine_plan, self._engine_plan_host = None, None  # FREETOKEN_PREFILL_ENGINE_ROWS: the plan on its way to the host
+        self._engine_last = 0  # the last ticket no stream has waited for yet
         self._plan_on_host = False  # the plan's launch wrote _prefetch_plan_host itself (FREETOKEN_PROMPT_PLAN)
         # the slots a prefill layer filled, until the next layer's plan or drain_prefill_prefetch demotes them
         self._demote_next: list = []
@@ -1443,6 +1449,8 @@ class OffloadMoeCache:
         for stream in (getattr(self, "_copy_side_stream", None), self.prefill_copy_stream):
             if stream is not None:
                 cur.wait_stream(stream)
+        if self._engine_last:
+            self._wait_copied(self._engine_last)
 
     def prefill_cached_all_ok(self) -> bool:
         """``prefill_cached_ok`` for every layer (the MTP head's included): the path is taken by all of them or none."""
@@ -1496,10 +1504,14 @@ class OffloadMoeCache:
             return self.slot_for_id[layer_id]
         pending = self._prefill_prefetch.pop(layer_id, None)
         loaded = []
+        by_engine = async_copy and 0 < _ENGINE_ROWS <= topk_ids.shape[0] and prefill_hooks.EXPERT_MANY[0] is not None
         if pending is not None:
             event, slot_of = pending
-            if not async_copy:  # else the fix-up copy queued behind it on the same stream is waited for, before the GEMMs
-                torch.cuda.current_stream(self.device).wait_event(event)
+            if by_engine:
+                self._prefill_fix_event = event  # the copies of this layer's own misses, if any, take its place
+            # else the fix-up copy queued behind it on the same stream is waited for, before the GEMMs
+            elif not async_copy or isinstance(event, int):
+                self._wait_copied(event)
             loaded.append(slot_of)
         nxt, pred_ids = predicted if predicted is not None and self._prefetch_ok(predicted[0]) else (-1, None)
         slot_of_fix = torch.empty(self.num_experts, dtype=torch.int32, device=self.device)
@@ -1518,6 +1530,12 @@ class OffloadMoeCache:
             prefill_routed_plan(self, layer_id, topk_ids, nxt, pred_ids, slot_of_fix, slot_of_pf)
         self._pending_src_layer = layer_id
         self._pending_whole_layer = False
+        if by_engine:
+            if pending is None:
+                self._prefill_fix_event = None
+            self._stage_engine_plan(layer_id, nxt, slot_of_pf)
+            self._prefill_loaded = loaded + [slot_of_fix]
+            return self.slot_for_id[layer_id]
         if async_copy:  # FREETOKEN_PREFILL_COPY_OVERLAP: the caller runs the shared expert, then wait_prefill_fix()
             cur = torch.cuda.current_stream(self.device)
             self.prefill_copy_stream.wait_stream(cur)
@@ -1532,6 +1550,59 @@ class OffloadMoeCache:
         if nxt >= 0:
             self._launch_prefetch(nxt, slot_of_pf)
         return self.slot_for_id[layer_id]
+
+    def _stage_engine_plan(self, layer_id: int, nxt: int, slot_of: torch.Tensor) -> None:
+        """Send the plan's two lists (this layer's misses, the next one's) to host memory; ``start_engine_copies`` reads them."""
+        E = self.num_experts
+        if self._engine_plan_host is None:
+            self._engine_plan_host = torch.empty(2 + 4 * E, dtype=torch.int32, pin_memory=True)
+        pf = (self._prefill_pf_num.to(torch.int32), self._prefill_pf_idx) if nxt >= 0 else (self.num_indices.new_zeros(1, dtype=torch.int32),)
+        plan = torch.cat((self.num_indices.to(torch.int32), self.evict_slots[:E], self.src_indices[:E], *pf))
+        self._engine_plan_host[:plan.numel()].copy_(plan, non_blocking=True)
+        self._engine_plan = (layer_id, nxt, slot_of, torch.cuda.current_stream(self.device).record_event())
+
+    def start_engine_copies(self) -> None:
+        """Queue the staged copies on the copy engine. The host waits for the plan here: called once the GPU has the mixer
+        queued behind it."""
+        staged, self._engine_plan = self._engine_plan, None
+        if staged is None:
+            return
+        layer_id, nxt, slot_of, plan = staged
+        plan.synchronize()
+        batches, E, host = prefill_hooks.EXPERT_MANY[0], self.num_experts, self._engine_plan_host.numpy()
+        with torch.cuda.stream(self.prefill_copy_stream):
+            self.prefill_copy_stream.wait_event(plan)
+            for layer, at in ((layer_id, 0), (nxt, 1 + 2 * E)) if nxt >= 0 else ((layer_id, 0),):
+                n, ticket = int(host[at]), None
+                if n:
+                    ticket = batches.copy(*self._engine_tables(layer, host[at + 1:at + 1 + n], host[at + 1 + E:at + 1 + E + n]))
+                    self._engine_last = ticket
+                if at == 0 and ticket is not None:
+                    self._prefill_fix_event = ticket
+                elif at:
+                    self._prefill_prefetch[nxt] = (ticket, slot_of)
+
+    def _engine_tables(self, layer_id: int, slots, experts) -> list[torch.Tensor]:
+        """(destination, source, bytes) of every bank of ``experts`` of a layer into ``slots`` of its pool."""
+        import numpy as np
+
+        p, slots, experts = self.pool_of_layer[layer_id], slots.astype(np.int64), experts.astype(np.int64)
+        dst, src, size = [], [], []
+        for k, feat in enumerate(self._row_bytes[self.layer_layout[layer_id]]):
+            if feat:
+                dst.append(self._copy_dst_ptrs_host[k] + self._pool_offsets[k][p] + slots * feat)
+                src.append(self._copy_src_ptrs_host[layer_id][k] + experts * feat)
+                size.append(np.full(len(slots), feat, dtype=np.int64))
+        return [torch.from_numpy(np.concatenate(t)) for t in (dst, src, size)]
+
+    def _wait_copied(self, ready) -> None:
+        """The current stream waits for copies: an event, or a ticket of the copy engine's batches."""
+        if isinstance(ready, int):
+            prefill_hooks.EXPERT_MANY[0].wait(ready)
+            if ready >= self._engine_last:
+                self._engine_last = 0
+        elif ready is not None:
+            torch.cuda.current_stream(self.device).wait_event(ready)
 
     def _subset_copy_plan(self, layer_id: int, banks: tuple[int, ...]) -> tuple[torch.Tensor, ...]:
         """Device (destination, source, row bytes) of ``banks`` for ``layer_id``'s pool, layer and layout, for the shader
@@ -1632,6 +1703,7 @@ class OffloadMoeCache:
 
     def _flush_prefetch(self) -> None:
         """Queue a deferred prefetch's copy-engine part (waits for its plan, not for the GPU queue to drain)."""
+        self.start_engine_copies()
         deferred = self._prefetch_deferred
         if deferred is None:
             return
@@ -1662,9 +1734,8 @@ class OffloadMoeCache:
         """Wait on the compute stream for prefetches no layer consumed (a prediction for a layer that did not run)."""
         self._flush_prefetch()
         self._demote_now()
-        cur = torch.cuda.current_stream(self.device)
-        for event, _ in self._prefill_prefetch.values():
-            cur.wait_event(event)
+        for ready, _ in self._prefill_prefetch.values():
+            self._wait_copied(ready)
         self._prefill_prefetch.clear()
 
     def demote_prefill_slots(self) -> None:
@@ -1858,8 +1929,8 @@ class OffloadMoeCache:
     def wait_prefill_fix(self) -> None:
         """The current stream waits for ``ensure_prefill_routed(async_copy=True)``'s copy (not for the prefetch queued
         after it on the same stream)."""
-        if self._prefill_fix_event is not None:
-            torch.cuda.current_stream(self.device).wait_event(self._prefill_fix_event)
+        self.start_engine_copies()
+        self._wait_copied(self._prefill_fix_event)
 
     def wait_copy(self) -> None:
         torch.cuda.current_stream(self.device).wait_stream(self._copy_side_stream)

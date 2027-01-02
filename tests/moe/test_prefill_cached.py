@@ -333,16 +333,29 @@ def test_prefill_split_copy_matches_sources():
 
 @cuda
 @pytest.mark.parametrize("defer", [False, True])
-@pytest.mark.parametrize("async_copy", [False, True])
+@pytest.mark.parametrize("async_copy", [False, True, "engine"])
 def test_predicted_prefetch_then_fixup_keeps_every_routed_expert(async_copy, defer, monkeypatch):
     """A layer's routed experts are resident with their bytes after the predicted prefetch (copy stream) and the
     fixup copy of what the prediction missed (in stream, or on the copy stream with ``async_copy`` until
     ``wait_prefill_fix``: FREETOKEN_PREFILL_COPY_OVERLAP); the prefetch never takes a slot of the layer still
     computing; the prefill's own slots end demoted, and the maps stay each other's inverse. ``defer``
-    (FREETOKEN_PREFILL_PREFETCH_DEFER): the copy engine's part is queued once the layer's GEMMs are."""
+    (FREETOKEN_PREFILL_PREFETCH_DEFER): the copy engine's part is queued once the layer's GEMMs are. ``engine``: both
+    copies in the copy engine's batches (FREETOKEN_PREFILL_ENGINE_ROWS)."""
     from freetoken.moe import offload_cache as oc
 
     monkeypatch.setattr(oc, "_PREFETCH_DEFER", defer)
+    engine = async_copy == "engine"
+    if engine:
+        if torch.version.hip is None:
+            pytest.skip("ROCm only")
+        from freetoken.kernel.ordered_copy import ManyCopies, OrderedCopier
+
+        flags = torch.zeros(64, dtype=torch.int64).pin_memory()
+        many = ManyCopies(flags.data_ptr() + 128, flags.data_ptr() + 128, OrderedCopier(flags.data_ptr()))
+        if not many.ok:
+            pytest.skip("no batch call in this runtime")
+        monkeypatch.setattr(oc, "_ENGINE_ROWS", 1)
+        monkeypatch.setattr(oc.prefill_hooks, "EXPERT_MANY", [many])
 
     dev = torch.device("cuda")
     L, E, S = 3, 16, 40
@@ -380,10 +393,10 @@ def test_predicted_prefetch_then_fixup_keeps_every_routed_expert(async_copy, def
 
     routed0 = [0, 1, 2, 3, 5, 8, 13]
     predicted = torch.tensor([[1, 2, 4, 6, 7], [9, 10, 11, 12, 14]], dtype=torch.int64, device=dev)
-    row0 = cache.ensure_prefill_routed(0, ids(routed0), (1, predicted), async_copy=async_copy)
+    row0 = cache.ensure_prefill_routed(0, ids(routed0), (1, predicted), async_copy=bool(async_copy))
     if async_copy:
         cache.wait_prefill_fix()  # the checks below read on the current stream
-    if defer:
+    if defer and not engine:
         assert cache._prefetch_deferred is not None and 1 not in cache._prefill_prefetch
         cache._flush_prefetch()  # what demote_prefill_slots does once the layer's GEMMs are queued
     slots0 = {int(row0[e]) for e in routed0}
@@ -393,7 +406,9 @@ def test_predicted_prefetch_then_fixup_keeps_every_routed_expert(async_copy, def
     check(0, routed0)
     cache.demote_prefill_slots()
     routed1 = [1, 2, 3, 4, 7, 15]  # 3 and 15 were not predicted
-    cache.ensure_prefill_routed(1, ids(routed1), async_copy=async_copy)
+    cache.ensure_prefill_routed(1, ids(routed1), async_copy=bool(async_copy))
+    if engine:
+        assert isinstance(cache._prefill_prefetch.get(1, cache._prefill_fix_event), int)
     if async_copy:
         cache.wait_prefill_fix()
     assert int(cache.num_indices) == 2

@@ -12,12 +12,14 @@ The processes meet on a control page (a memfd too) and poll it: no collective ru
 while the engine uses the process groups. One that fails says so on the page and one that dies is seen missing from
 /proc: the others raise instead of waiting for it.
 
+The read may be under way before the ranks exist, repeated from the last start (early_read.py), each of its reads on a
+control page of its own: the ranks that ask for the same bytes go on with it, and end it when they ask for others.
+
 FREETOKEN_SHARED_EXPERT_READ=0 gives every rank its own reader thread again."""
 
 from __future__ import annotations
 
 import hashlib
-import json
 import mmap
 import os
 import platform
@@ -27,10 +29,9 @@ import threading
 from contextlib import contextmanager
 from typing import Iterator
 
+from freetoken import early_read
+from freetoken.expert_reader import BLK, DECISIONS, MAX_BUFFERS, MAX_SEGMENTS, Page, PeerFailed, alive
 from freetoken.utils import init_logger
-
-from . import expert_reader
-from .expert_reader import BLK, DECISIONS, MAX_BUFFERS, MAX_SEGMENTS, Page, PeerFailed
 
 logger = init_logger(__name__)
 
@@ -69,14 +70,31 @@ def segments_of(files: list[tuple[str, list[tuple[str, int, int]]]], limit: int 
 class SharedRead:
     """The control page as one rank sees it; ``connect`` builds it."""
 
-    def __init__(self, page: mmap.mmap, rank: int, size: int, fd: int | None):
+    def __init__(self, page: mmap.mmap, rank: int, size: int, fd: int | None, early: list[tuple[mmap.mmap, int]] = []):
         self.page, self.rank, self.size = Page(page, size), rank, size
         self._fd = fd  # rank 0 hands it to the reader
+        self._early = [(Page(given, size), digest) for given, digest in early]  # the reads under way, in order
+        self._planned = [digest for _, digest in early]
+        self._first = self._early[0][0] if early else None
+        self._done: list[tuple[dict, int]] = []
         self._rounds = self._decided = 0
-        self.say(Page.PID, os.getpid())
+        for p in (self.page, *(p for p, _ in self._early)):
+            p.say(rank, Page.PID, os.getpid())
 
-    def say(self, word: int, value: int) -> None:
-        self.page.words[self.rank * Page.RANK_WORDS + word] = value
+    @property
+    def under_way(self) -> bool:
+        """The experts are being read since the server's first second: what they take of the RAM is not to be counted twice."""
+        return bool(self._early)
+
+    def dense_loaded(self) -> None:
+        """Every rank has the dense weights on its card: the reader under way gives their RAM back."""
+        if self.rank == 0 and self._first is not None:
+            self._first.words[self._first.reader + Page.DENSE_LOADED] = 1
+
+    def fail(self) -> None:
+        """This rank stops: the others and the reader are told, whichever page they look at."""
+        for p in (self.page, *(p for p, _ in self._early)):
+            p.say(self.rank, Page.FAILED, 1)
 
     def same(self, value: bool) -> bool:
         """Rank 0's ``value``, on every rank: what each would decide from its own reading of the host's memory. Called
@@ -95,47 +113,71 @@ class SharedRead:
         self._rounds += 1
         page, ranks = self.page, range(self.size)
         parts = segments_of(files)
-        digest = hashlib.blake2b(repr([(files[p[0]][0], p[1:]) for p in parts]).encode(), digest_size=7).digest()
+        digest = int.from_bytes(hashlib.blake2b(repr([(files[p[0]][0], p[1:]) for p in parts]).encode(), digest_size=7).digest(), "little")
         for word in (Page.ATTACHED, Page.FINISHED):
-            self.say(word, 0)
+            page.say(self.rank, word, 0)
         for b in range(MAX_BUFFERS):
             page.words[page.released + self.rank * MAX_BUFFERS + b] = 0
-        self.say(Page.DIGEST, int.from_bytes(digest, "little"))
-        self.say(Page.JOIN, self._rounds)
+        page.say(self.rank, Page.DIGEST, digest)
+        page.say(self.rank, Page.JOIN, self._rounds)
         page.wait(lambda: all(page.rank(r, Page.JOIN) >= self._rounds for r in ranks), "start", self.rank, _JOIN_PATIENCE)
         agreed = len({page.rank(r, Page.DIGEST) for r in ranks}) == 1 and 0 < len(parts) <= MAX_SEGMENTS
-        reader = None
+        reader, repeated = None, False
         if self.rank == 0:
+            repeated = agreed and self._offered(digest)
+            if not repeated:
+                self._end_early()
             for word in (Page.HEAD, Page.READER_FAILED, Page.READER_PID):
                 page.words[page.reader + word] = 0
             if agreed:
-                reader = self._start(files, parts, workers, chunk)
-                page.words[page.reader + Page.READER_PID] = reader.pid
-            page.words[page.reader + Page.OPEN] = self._rounds
+                capacity = max(max((hi for _, hi in spans), default=first) - first for _, first, spans, _ in parts) or BLK
+                job = {"files": [os.path.abspath(path) for path, _ in files], "segments": [p[:3] for p in parts],
+                       "capacity": capacity, "workers": workers, "chunk": chunk}
+                self._done.append((job, digest))
+                if not repeated:
+                    reader = self._start(job)
+            page.words[page.reader + Page.OPEN] = self._rounds * 2 + repeated
         else:
-            page.wait(lambda: page.words[page.reader + Page.OPEN] >= self._rounds, "start", self.rank, _JOIN_PATIENCE)
+            page.wait(lambda: page.words[page.reader + Page.OPEN] >> 1 >= self._rounds, "start", self.rank, _JOIN_PATIENCE)
+            repeated = bool(page.words[page.reader + Page.OPEN] & 1)
+        if repeated:
+            return Round(self, self._early.pop(0)[0], parts, None)
+        self._early = []
         if not agreed:
             if parts:
                 logger.warning("the ranks ask for different expert tensors, or for too many parts: each reads its own")
             return None
-        return Round(self, parts, reader)
+        return Round(self, page, parts, reader)
 
-    def _start(self, files, parts, workers: int, chunk: int) -> subprocess.Popen:
-        capacity = max(max((hi for _, hi in spans), default=first) - first for _, first, spans, _ in parts) or BLK
-        job = {"files": [os.path.abspath(path) for path, _ in files], "segments": [p[:3] for p in parts], "capacity": capacity,
-               "workers": workers, "chunk": chunk, "ahead": _AHEAD}
-        reader = subprocess.Popen([sys.executable, "-I", "-S", expert_reader.__file__, str(self._fd), str(self.size)],
-                                  stdin=subprocess.PIPE, pass_fds=[self._fd])
-        with reader.stdin as pipe:
-            pipe.write(json.dumps(job).encode())
-        return reader
+    def _start(self, job: dict) -> subprocess.Popen:
+        return early_read.launch(self.size, [self._fd], {"reads": [job], "ahead": _AHEAD})
+
+    def _offered(self, digest: int) -> bool:
+        """The next read under way is this one, and its reader is well."""
+        if not self._early or self._early[0][1] != digest:
+            return False
+        words, at = self._early[0][0].words, self._early[0][0].reader
+        return not words[at + Page.READER_FAILED] and alive(words[at + Page.READER_PID])
+
+    def _end_early(self) -> None:
+        for p, _ in self._early:
+            p.words[p.reader + Page.DROPPED] = 1
+
+    def finish(self, model_path: str | None) -> None:
+        """The experts are loaded: a read under way that nobody asked for ends, and the reads of this start are kept for
+        the next one (``model_path``: None when they are not to be repeated)."""
+        if self.rank == 0:
+            self._end_early()
+            if model_path is not None and [digest for _, digest in self._done] != self._planned:
+                early_read.remember(model_path, self.size, self._done)
+        self._early = []
 
 
 class Round:
     """One read, as one rank sees it: iterate ``parts()``."""
 
-    def __init__(self, shared: SharedRead, parts: list[tuple], reader: subprocess.Popen | None):
-        self._shared, self._page, self._parts, self._reader = shared, shared.page, parts, reader
+    def __init__(self, shared: SharedRead, page: Page, parts: list[tuple], reader: subprocess.Popen | None):
+        self._shared, self._page, self._parts, self._reader = shared, page, parts, reader
         self._maps: dict[int, mmap.mmap] = {}  # buffer -> this rank's mapping
         self._pending: list[tuple[int, int]] = []  # (part, buffer) this rank is done with, but may hold a tensor of
         self._taken = 0
@@ -166,20 +208,21 @@ class Round:
             b = page.words[page.segments + i]
             if b not in self._maps:
                 at = page.buffers + 2 * b
-                self._maps[b] = _map_peer(page.words[page.reader + Page.READER_PID], page.words[at], page.words[at + 1])
-            self._shared.say(Page.ATTACHED, i + 1)
+                self._maps[b] = early_read.map_peer(page.words[page.reader + Page.READER_PID], page.words[at], page.words[at + 1])
+            page.say(self._shared.rank, Page.ATTACHED, i + 1)
             view = memoryview(self._maps[b])
             yield view, first, names
             del view
             self._pending.append((i, b))
             self._taken = i + 1
-            self._shared.say(Page.FINISHED, i + 1)
+            page.say(self._shared.rank, Page.FINISHED, i + 1)
             self._sweep()
 
     def close(self) -> None:
         """A rank that stops before the end tells the others. The buffers are unmapped in a thread: gigabytes each."""
         if self._taken < len(self._parts):
-            self._shared.say(Page.FAILED, 1)
+            self._page.say(self._shared.rank, Page.FAILED, 1)
+            self._shared.fail()
         maps, self._maps, self._pending = list(self._maps.values()), {}, []
 
         def unmap() -> None:
@@ -192,14 +235,6 @@ class Round:
                 self._reader.wait()
 
         threading.Thread(target=unmap, name="expert-buffers-close", daemon=True).start()
-
-
-def _map_peer(pid: int, fd: int, size: int) -> mmap.mmap:
-    mine = os.open(f"/proc/{pid}/fd/{fd}", os.O_RDWR | os.O_CLOEXEC)
-    try:
-        return mmap.mmap(mine, size)
-    finally:
-        os.close(mine)
 
 
 def _possible() -> bool:
@@ -217,8 +252,12 @@ def connect(rank: int, size: int, group) -> SharedRead | None:
         fd = os.memfd_create("freetoken-expert-read", os.MFD_CLOEXEC)
         os.ftruncate(fd, nbytes)
         page = mmap.mmap(fd, nbytes)
+    try:
+        early = early_read.pages(size) if possible else []
+    except OSError:
+        early = []
     if size == 1:
-        return SharedRead(page, 0, 1, fd) if possible else None
+        return SharedRead(page, 0, 1, fd, early) if possible else None
     import torch.distributed as dist
 
     def gather(value) -> list:
@@ -229,10 +268,14 @@ def connect(rank: int, size: int, group) -> SharedRead | None:
     offers = gather((os.getpid(), fd) if possible else None)
     try:
         if None not in offers and rank != 0:
-            page = _map_peer(*offers[0], nbytes)
+            page = early_read.map_peer(*offers[0], nbytes)
     except OSError as exc:
         logger.warning(f"rank {rank} cannot map rank 0's memory ({exc}): each rank reads the experts for itself")
-    return SharedRead(page, rank, size, fd) if all(gather(None not in offers and page is not None)) else None
+    seen = gather((page is not None, len(early)))
+    shared = SharedRead(page, rank, size, fd, early) if page is not None else None
+    if shared is not None and len(set(seen)) != 1:
+        shared.finish(None)  # a read under way that one of the ranks cannot see
+    return shared if all(mapped for mapped, _ in seen) else None
 
 
 _local = threading.local()

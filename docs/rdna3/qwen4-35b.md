@@ -70,8 +70,7 @@ this repository's source and documentation, with a value planted in each block a
 - With 90 GiB and more locked, the 126 GiB machine keeps 18-19 GiB available and the XTX 2-3 GiB of VRAM: little room
   for a desktop and other programs.
 - While several conversations are being read, the others barely decode (0.7-10 tok/s) and a turn can wait 19-37 s for
-  its first token; alone, a turn on a cached conversation starts in 0.2-0.3 s at any of these depths
-  (0.45 s on most starts of two cards with 4 x 262k: [journey.md](journey.md#78-still-open)).
+  its first token; alone, a turn on a cached conversation starts in 0.2-0.3 s at any of these depths.
 - Two runs out of about ten ended with a GPU fault on the XTX at the moment every request started decoding together on
   a server just started (once with three 1M conversations, once with six requests); the server had to be started
   again. The same runs passed every other time and the cause is not known.

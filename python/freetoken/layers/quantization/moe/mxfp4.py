@@ -8,7 +8,7 @@ import torch
 
 from ..registry import LayerKind, register_method
 from ..scheme import MX_GROUP as GROUP, QuantKind
-from .base import BankSpec, ExpertView, fused_piece, is_resident, limit_or_inf, MoEConfig, MoEKernel, MoEMethod
+from .base import BankSpec, ExpertView, fused_piece, is_resident, limit_or_inf, MoEConfig, MoEKernel, MoEMethod, run_copies
 from .shard import COLS, GATE_UP_ROWS, ONCE, ROWS, IntermediateAxis
 
 E8M0 = torch.float8_e8m0fnu
@@ -167,16 +167,17 @@ class TritonMistralMxfp4MoEKernel(MoEKernel):
             "w2_scale": BankSpec((h, i // GROUP), torch.uint8),
         }
 
-    def pack(self, pieces, cfg: MoEConfig, out):
+    def copies(self, pieces, cfg: MoEConfig, out):
         lo, n = cfg.local_intermediate_range
-        w1 = pieces["w1"][:, lo:lo + n, :]
-        w1_scale = pieces["w1_scale"][:, lo:lo + n, :]
-        w2 = pieces["w2"][:, :, lo // 2:(lo + n) // 2]
-        w2_scale = pieces["w2_scale"][:, :, lo // GROUP:(lo + n) // GROUP]
-        out["w1"].copy_(w1)
-        out["w1_scale"].copy_(w1_scale)
-        out["w2"].copy_(w2)
-        out["w2_scale"].copy_(w2_scale)
+        return [
+            (out["w1"], pieces["w1"][:, lo:lo + n, :]),
+            (out["w1_scale"], pieces["w1_scale"][:, lo:lo + n, :]),
+            (out["w2"], pieces["w2"][:, :, lo // 2:(lo + n) // 2]),
+            (out["w2_scale"], pieces["w2_scale"][:, :, lo // GROUP:(lo + n) // GROUP]),
+        ]
+
+    def pack(self, pieces, cfg: MoEConfig, out):
+        run_copies(self.copies(pieces, cfg, out))
         return {}
 
     def apply(self, layer, x, topk_weights, topk_ids, view: ExpertView, *, is_prefill: bool):

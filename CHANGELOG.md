@@ -17,7 +17,7 @@ What each change measured, and how it was found: [docs/rdna3/journey.md](docs/rd
 - `rdna3/serve.sh --max-ram GIB`: the most RAM the server may take, less to keep room for other programs, more on a
   machine kept for it. `--check` lists how many requests fit, by context.
 - Mistral 5 Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, 95B, text and images), on two cards or on one, with five profiles
-  of its own, its MTP draft head on: 137-144 tok/s decode and 6,050-7,380 tok/s of prompt from 8k to 250k tokens on the
+  of its own, its MTP draft head on: 133-148 tok/s decode and 6,250-7,570 tok/s of prompt from 8k to 259k tokens on the
   XTX + XT, 52 GiB of RAM; four conversations of 262k in 61 GiB; up to 1M tokens. Agentic benchmark: 18 of 29 in one run
   ([mistral5-nano.md](docs/rdna3/mistral5-nano.md)). `rdna3/serve.sh --check` suggests its profiles; `--vision` serves its image encoder (+3 GiB of RAM).
 - Qwen4-35B-A3B answers sooner and writes faster than the release before: four conversations of 262k on two cards, new prompts' first
@@ -51,6 +51,9 @@ What each change measured, and how it was found: [docs/rdna3/journey.md](docs/rd
   every turn). New prompts give their first token 11 to 22 % sooner up to 2,800 tokens on two cards, 7 to 22 % up to 5,500 on one
   (`FREETOKEN_MISTRAL_PROMPT_EARLY`). One card reads long prompts in chunks of 16,384 tokens instead of 8,192, each token taking half the VRAM: 26,500 tokens in
   4.7 s instead of 6.3 on an RX 7900 XTX, 5.4 instead of 6.8 on an XT (`FREETOKEN_MISTRAL_EXPERT_PART_MIB`, `FREETOKEN_GDP_PIECE`).
+- Mistral 5 Nano on two cards: new prompts of 700 to 6,000 tokens give their first token 5 to 27 % sooner (3,700 tokens 0.88 -> 0.64 s), an agent's turn of ~1,000
+  tokens 0.50 -> 0.43 s: the missing experts come through a copy engine at the speed of the bus (`FREETOKEN_PREFILL_ENGINE_ROWS`)
+  ([journey.md](docs/rdna3/journey.md#79-mistral-5-nanos-prompts-at-the-speed-of-the-bus-2027-01-02)).
 - Qwen3.8-Flash-Next EXL3 on one card writes 4 to 13 % faster on the RX 7900 XTX, 1 to 9 % on the XT: the plan of the expert cache read the free VRAM 1.2 GiB short, just after the
   start had given it back
   ([journey.md](docs/rdna3/journey.md#76-a-bench-that-taught-the-model-to-stop-and-12-gib-the-plan-did-not-see-2026-12-31)).
@@ -138,14 +141,16 @@ What each change measured, and how it was found: [docs/rdna3/journey.md](docs/rd
 
 ### Faster, the same bits
 
-- Servers start in about half the time: Qwen3.8-Flash-Next NVFP4 in 62-70 s instead of 110-121, Mistral 5 Nano in 36-38 s instead of 110-113,
-  Qwen4-35B-A3B in 31-38 s instead of 62-68, EXL3 3.05 bpw in 79 s instead of 127 (60 instead of 99 on one card). The experts are read once for both cards
-  (`FREETOKEN_SHARED_EXPERT_READ`), while the dense weights load (`FREETOKEN_EARLY_EXPERTS`), which are themselves read during the
-  imports (`FREETOKEN_WARM_DENSE`, `FREETOKEN_DENSE_READ`); the memory the cards read uses 2 MiB pages (`FREETOKEN_HUGE_PAGES`)
-  ([journey.md](docs/rdna3/journey.md#77-a-start-in-half-the-time-2027-01-01)).
-  Known defect: on most starts, Qwen4-35B-A3B on two cards then answers a short agent turn in 0.45 s instead of 0.15-0.2
-  ([journey.md](docs/rdna3/journey.md#78-still-open)).
-- A rebuilt image no longer compiles every GPU kernel again: the images on one ROCm base share their kernel cache.
+- Servers start in less than half the time: Qwen3.8-Flash-Next NVFP4 in 44-50 s instead of 110-121, Mistral 5 Nano in 29-35 s instead of 110-113,
+  Qwen4-35B-A3B in 26 s instead of 62-68, EXL3 3.05 bpw in 40-41 s instead of 127 (31 instead of 99 on one card). The experts are read once for both cards
+  (`FREETOKEN_SHARED_EXPERT_READ`), from the command's first second when it has run before (`FREETOKEN_EARLY_READ`), and fill the banks while the dense weights
+  load (`FREETOKEN_EARLY_EXPERTS`, `FREETOKEN_PACK_THREADS`, `FREETOKEN_WARM_DENSE`, `FREETOKEN_DENSE_READ`); the ranks start with the server
+  (`FREETOKEN_EARLY_WORKERS`); the memory the cards read uses 2 MiB pages (`FREETOKEN_HUGE_PAGES`)
+  ([journey.md](docs/rdna3/journey.md#78-a-start-from-its-first-second-and-two-cards-on-one-copy-engine-2027-01-02)).
+- A rebuilt image no longer compiles every GPU kernel again: the images on one ROCm base share their kernel cache, and only the kernels whose sources changed are
+  built, together (`FREETOKEN_BUILD_AHEAD`: Qwen4-35B-A3B with all of them to build starts in 45 s instead of 149).
+- The first prompt after a start: ~6,500 tokens in 1.3 s instead of 1.9-2.1 on Mistral 5 Nano, 2.6 instead of 3.1 on Qwen3.8-Flash-Next NVFP4, 0.9 instead of 1.05 on
+  Qwen4-35B-A3B (`FREETOKEN_FIRST_USE`).
 
 - A Triton launch costs 9.5 us of host time instead of 14.5; the small all-reduces between two cards go through host
   memory in parts, the second card reading the first while the last is still written.

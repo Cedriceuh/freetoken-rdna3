@@ -493,8 +493,10 @@ def iter_mtp_weights(model_path: str, device: torch.device, config: Any | None =
         reader.close()
 
 
-def iter_mtp_expert_pieces(model_path: str, config: Any | None = None):
-    """Routed MXFP4 experts of the MTP block (``mtp_layers.0.experts.*``) as bank layer 0 pieces."""
+def iter_mtp_expert_pieces(model_path: str, config: Any | None = None, device: torch.device | str = "cpu"):
+    """Routed MXFP4 experts of the MTP block (``mtp_layers.0.experts.*``) as bank layer 0 pieces, on ``device``: read there
+    like the dense weights. Copied from a map of the file, beside the threads that fill the main experts' banks, they took
+    2 to 6 s (models/dense_read.py)."""
     from freetoken.moe.expert_pieces import per_expert_pieces
 
     def locate(raw_name: str):
@@ -504,38 +506,16 @@ def iter_mtp_expert_pieces(model_path: str, config: Any | None = None):
         role = match["proj"] + ("" if match["kind"] == "weight" else "_scale")
         return 0, int(match["expert"]), role
 
-    def _serial():
-        import mmap
+    def tensors():
+        reader = ShardReader(model_path, device)
+        try:
+            for raw_name in reader.names():
+                if locate(raw_name) is not None:
+                    yield raw_name, reader.get_tensor(raw_name)
+        finally:
+            reader.close()
 
-        from freetoken.models.weight import _ST_DTYPE
-
-        folder = download_hf_weight(model_path)
-        by_shard: dict[str, list[str]] = {}
-        for raw_name, shard in safetensors_weight_map(folder).items():
-            if locate(raw_name) is not None:
-                by_shard.setdefault(shard, []).append(raw_name)
-        held = []
-        for shard in sorted(by_shard):
-            path = os.path.join(folder, shard)
-            fd = os.open(path, os.O_RDONLY)
-            try:
-                buf = mmap.mmap(fd, 0, access=mmap.ACCESS_READ)
-            finally:
-                os.close(fd)
-            held.append(buf)
-            header_len = struct.unpack("<Q", buf[:8])[0]
-            header = json.loads(buf[8:8 + header_len])
-            base = 8 + header_len
-            names = sorted(by_shard[shard], key=lambda n: header[n]["data_offsets"][0])
-            for raw_name in names:
-                meta = header[raw_name]
-                b, e = meta["data_offsets"]
-                dtype = _ST_DTYPE[meta["dtype"]]
-                count = (e - b) // torch.empty((), dtype=dtype).element_size()
-                t = torch.frombuffer(buf, dtype=dtype, count=count, offset=base + b)
-                yield raw_name, t.view(*meta["shape"]) if meta["shape"] else t
-
-    return per_expert_pieces(_serial(), locate, tensors_per_expert=4)
+    return per_expert_pieces(tensors(), locate, tensors_per_expert=4)
 
 
 __all__ = [

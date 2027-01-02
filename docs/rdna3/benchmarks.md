@@ -323,7 +323,7 @@ Mistral 5 Nano's tower, larger, is timed on [its page](mistral5-nano.md#images--
 - **Repeated image and follow-up turn.** The same image twice in one prompt was answered correctly. A follow-up turn
   reused the cached image prefix (2048 cached tokens, 52 new).
 - **Latency.** The first image request after a start took 3.7 s; later ones took 1.8-2.0 s for a 1034-token prompt.
-  The first request of any kind after a start takes 1.3-1.9 s, the JIT modules being kept in the kernel-cache volume.
+  The first request of any kind after a start takes about 0.4 s more, the JIT modules being kept in the kernel-cache volume.
 
 ## Memory while serving (`xtx-xt`)
 

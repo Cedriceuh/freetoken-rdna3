@@ -38,6 +38,7 @@ from freetoken.utils import init_logger
 logger = init_logger(__name__)
 
 _BLK = 4096  # O_DIRECT alignment (page size)
+_MLOCK_ONFAULT = 1  # sys/mman.h
 
 
 class PinFailed(RuntimeError):
@@ -122,16 +123,25 @@ def lock_for_gpu(addr: int, nbytes: int) -> None:
     of a bank already registered stops the load (measured: queues stopped 200 s of a 298 s start). With
     vm.compact_unevictable_allowed=0 a locked range stays where it is. Needs an unlimited RLIMIT_MEMLOCK, like the
     final lock; a failure is left to that one to report."""
-    if torch.version.hip is None or nbytes <= 0:
-        return
+    if _locks_early() and nbytes > 0:
+        ctypes.CDLL(None, use_errno=True).mlock(ctypes.c_void_p(addr), ctypes.c_size_t(nbytes))
+
+
+def lock_as_faulted(addr: int, nbytes: int) -> bool:
+    """Before the fill of a range ``lock_for_gpu`` would lock after it: each page is locked as it comes, without a second
+    walk over them all (1.6 s for 11 GiB of 4 KiB pages). False when it is left to ``lock_for_gpu``."""
+    mlock2 = getattr(ctypes.CDLL(None, use_errno=True), "mlock2", None)  # Linux 4.4
+    return bool(mlock2 and nbytes > 0 and _locks_early()) and mlock2(ctypes.c_void_p(addr), ctypes.c_size_t(nbytes), _MLOCK_ONFAULT) == 0
+
+
+def _locks_early() -> bool:
+    if torch.version.hip is None:
+        return False
     if os.environ.get("FREETOKEN_MLOCK", "1") == "0" or os.environ.get("FREETOKEN_MLOCK_EARLY", "1") == "0":
-        return
+        return False
     import resource
 
-    if resource.getrlimit(resource.RLIMIT_MEMLOCK)[0] != resource.RLIM_INFINITY:
-        return
-    ctypes.CDLL(None, use_errno=True).mlock(ctypes.c_void_p(addr), ctypes.c_size_t(nbytes))
-
+    return resource.getrlimit(resource.RLIMIT_MEMLOCK)[0] == resource.RLIM_INFINITY
 
 
 
@@ -153,7 +163,9 @@ class Prefault:
     _STEP = 64 << 20
     _AHEAD = 2
 
-    def __init__(self, groups: list[list["HostBank"]]):
+    def __init__(self, groups: list[list["HostBank"]], lock: bool = False):
+        """``lock``: the banks are all to be pinned, so their pages are locked as they come."""
+        lock = lock and (_requested_residency is None or not _requested_residency.has_unpinned)
         try:
             threads = max(0, int(os.environ.get("FREETOKEN_BANK_PREFAULT", "4")))
         except ValueError:
@@ -169,6 +181,8 @@ class Prefault:
                 # a bank of a shared arena (moe/shared_banks.py) has no map of its own: the fill faults its pages in
                 if isinstance(getattr(b, "_buf", None), mmap.mmap) and not b._pinned:
                     nbytes = len(b._buf)
+                    if lock and threads:
+                        b.lock_ahead()
                     self._work.extend((g, b.addr + off, min(self._STEP, nbytes - off)) for off in range(0, nbytes, self._STEP))
         if not threads or not self._work or not sys.platform.startswith("linux"):
             return
@@ -228,7 +242,7 @@ class HostBank:
 
     The buffer is rounded up to the O_DIRECT block; ``tensor`` views exactly ``nbytes``. ``backing=None`` follows ``FREETOKEN_BANK_CUDA_ALLOC``."""
 
-    __slots__ = ("tensor", "addr", "nbytes", "_buf", "_pinned", "_locked", "_held")
+    __slots__ = ("tensor", "addr", "nbytes", "_buf", "_pinned", "_locked", "_held", "_ahead")
 
     def __init__(self, shape: tuple[int, ...], dtype: torch.dtype,
                  *, backing: str | None = None):
@@ -259,7 +273,7 @@ class HostBank:
             self.addr = ctypes.addressof(ctypes.c_char.from_buffer(self._buf))
             self._pinned = False
         self.tensor = torch.frombuffer(self._buf, dtype=dtype, count=self.nbytes // elsize).view(*shape)
-        self._locked = self._held = False
+        self._locked = self._held = self._ahead = False
 
     @property
     def residency(self) -> HostResidency:
@@ -272,11 +286,16 @@ class HostBank:
     def memoryview(self) -> memoryview:
         return memoryview(self._buf)
 
+    def lock_ahead(self) -> None:
+        """Before the fill of a bank to be pinned: what ``hold`` would lock is locked page by page as it comes."""
+        self._ahead = isinstance(self._buf, mmap.mmap) and not self._pinned and lock_as_faulted(self.addr, len(self._buf))
+
     def hold(self) -> None:
         """What ``pin()`` does before the driver: the filled pages locked in RAM."""
         if isinstance(self._buf, mmap.mmap) and not self._held and not self._pinned:
             host_pages.settle(self.addr, len(self._buf))
-            lock_for_gpu(self.addr, len(self._buf))
+            if not self._ahead:
+                lock_for_gpu(self.addr, len(self._buf))
             self._held = True
 
     def pin(self) -> None:
@@ -317,6 +336,9 @@ class HostBank:
         For buffers that are done being read (the converter). No-op for born-pinned banks: registered pages cannot be dropped."""
         if self._pinned:
             return
+        if self._ahead:  # locked pages are not given back
+            ctypes.CDLL(None).munlock(ctypes.c_void_p(self.addr), ctypes.c_size_t(len(self._buf)))
+            self._ahead = False
         self._buf.madvise(mmap.MADV_DONTNEED)
 
     def lock(self) -> None:
